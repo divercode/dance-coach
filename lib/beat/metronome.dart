@@ -260,6 +260,21 @@ class ClickSound extends ChangeNotifier {
     unawaited(_playBeat(number, level, volume));
   }
 
+  /// 不管选的是报数还是嗒嗒声，都响一声嗒嗒声（声音提前量校准用，FEAT-03 2.6）。
+  void playClick(ClickLevel level, double volume) {
+    if (volume <= 0) return;
+    if (_status != ClickStatus.ready) {
+      _onPlayFailed('声音没有载入（$_status）');
+      return;
+    }
+    unawaited(
+      _playNow(
+        ClickLevel.values.indexOf(level),
+        (volume * _gain[level]!).clamp(0.0, 1.0),
+      ),
+    );
+  }
+
   Future<bool> _playBeat(int number, ClickLevel level, double volume) {
     final sound = effectiveSound;
     final voice = sound == MetronomeSound.voice;

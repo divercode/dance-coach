@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import 'beat/beat_grid.dart';
+import 'beat/eights.dart';
 import 'models.dart';
 
 /// 引擎对播放器的全部要求。界面里由 video_player 实现，测试里由假播放器实现。
@@ -58,6 +60,55 @@ class PracticeEngine extends ChangeNotifier {
   double? _bpm;
   double? get bpm => _bpm;
 
+  /// 节拍网格（FEAT-03）：分解练习按它切八拍，按拍倒计时按它对齐 A 点那一拍。
+  BeatGrid? _grid;
+  BeatGrid? get grid => _grid;
+
+  /// 需要告诉用户的事（"这段练完了""节拍改了，从头开始"……），界面弹提示。
+  void Function(String message)? onNotice;
+
+  /// 分解练习当前是第几步（从 0 开始）。
+  int _stepIndex = 0;
+  int get drillStepIndex => _stepIndex;
+
+  /// 重复次数是"无限"时每步练完默认遍数后停下，等用户点"下一步"。
+  bool _waitingNext = false;
+  bool get waitingNextStep => _waitingNext;
+
+  /// 重复次数为"无限"时，分解练习每步练几遍后停下。
+  static const int manualDrillRepeat = 3;
+
+  /// 段落按八拍切成的组；没有网格、没在练习模式时为空。
+  List<EightRange> get eights {
+    final g = _grid;
+    if (g == null || !practiceMode) return const [];
+    return splitEights(g, effectiveA, effectiveB);
+  }
+
+  /// 分解练习的步骤；分解练习关着或用不了（没网格、段落太短）时为空。
+  List<DrillStep> get drillPlan => _config.drillMode == DrillMode.off
+      ? const []
+      : drillSteps(eights.length, _config.drillMode);
+
+  bool get drilling => drillPlan.isNotEmpty;
+
+  /// 分解练习每步练几遍。
+  int get drillRepeat =>
+      _config.repeatCount == 0 ? manualDrillRepeat : _config.repeatCount;
+
+  /// 当前这一步的范围；不在分解练习时为 null。
+  EightRange? get drillRange {
+    final plan = drillPlan;
+    if (plan.isEmpty) return null;
+    final e = eights;
+    final s = plan[_stepIndex.clamp(0, plan.length - 1)];
+    return EightRange(e[s.first].start, e[s.last].end);
+  }
+
+  /// 这一遍循环的起点、终点：分解练习时是当前这一步，否则是 A、B 点。
+  Duration get loopA => drillRange?.start ?? effectiveA;
+  Duration get loopB => drillRange?.end ?? effectiveB;
+
   PracticePhase _phase = PracticePhase.idle;
   PracticePhase get phase => _phase;
 
@@ -89,6 +140,12 @@ class PracticeEngine extends ChangeNotifier {
 
   Duration _deadline = Duration.zero;
   Duration _countInterval = const Duration(seconds: 1);
+
+  /// 按拍倒计时：起点不在拍子上时，最后一下到开始播放要少等这么久，让第一拍正好隔一拍（FEAT-03 2.4）。
+  Duration _countLastGap = Duration.zero;
+  Duration _countStart = Duration.zero;
+  int _countdownTotal = 0;
+  bool _countByBeats = false;
   Duration _ignoreEndUntil = Duration.zero;
   bool _freeRun = false;
   bool _disposed = false;
@@ -112,7 +169,7 @@ class PracticeEngine extends ChangeNotifier {
   /// 每遍实际开始播放的位置（A 点减去提前量）。
   Duration get startPoint {
     final lead = Duration(milliseconds: (_config.leadInSeconds * 1000).round());
-    final s = effectiveA - lead;
+    final s = loopA - lead;
     return s < Duration.zero ? Duration.zero : s;
   }
 
@@ -190,7 +247,7 @@ class PracticeEngine extends ChangeNotifier {
 
   Future<void> _tickPlaying() async {
     final free = _freeRun || !practiceMode;
-    final end = free ? player.duration - _endGuard : effectiveB;
+    final end = free ? player.duration - _endGuard : loopB;
     final (pos, exact) = await _playingPosition(end);
     if (_phase != PracticePhase.playing) return;
     position.value = pos > player.duration ? player.duration : pos;
@@ -206,7 +263,7 @@ class PracticeEngine extends ChangeNotifier {
       return;
     }
     // 查询期间用户可能改了 B 点，用最新的。
-    if (pos >= effectiveB) {
+    if (pos >= loopB) {
       // 刚跳回起点的一小段时间里，播放器可能还报着旧位置，不能算又到了一次 B 点。
       if (_now < _ignoreEndUntil) return;
       await _onLoopEnd();
@@ -222,6 +279,7 @@ class PracticeEngine extends ChangeNotifier {
       return;
     }
     _deadline += _countInterval;
+    if (_countdownRemaining == 1) _deadline -= _countLastGap;
     onCountTick?.call(_countdownRemaining);
     _notify();
   }
@@ -260,13 +318,28 @@ class PracticeEngine extends ChangeNotifier {
       final beatMs = 60000 / (_bpm! * _currentSpeed);
       _countInterval = Duration(microseconds: (beatMs * 1000).round());
       _countdownRemaining = _config.countdownBeats;
+      // 有网格时，最后一下之后正好一拍就是起点之后的第一拍（FEAT-03 2.4）。
+      final g = _grid;
+      _countLastGap = g == null
+          ? Duration.zero
+          : Duration(
+              microseconds:
+                  (gapToFirstBeat(g, startPoint).inMicroseconds / _currentSpeed)
+                      .round(),
+            );
+      if (_countLastGap >= _countInterval) _countLastGap = Duration.zero;
     } else {
       _countInterval = const Duration(seconds: 1);
       _countdownRemaining = _config.countdownSeconds;
+      _countLastGap = Duration.zero;
     }
     if (_countdownRemaining <= 0) _countdownRemaining = 1;
+    _countByBeats = byBeats;
+    _countdownTotal = _countdownRemaining;
     _phase = PracticePhase.countdown;
+    _countStart = _now;
     _deadline = _now + _countInterval;
+    if (_countdownRemaining == 1) _deadline -= _countLastGap;
     onCountTick?.call(_countdownRemaining);
     _notify();
   }
@@ -294,6 +367,8 @@ class PracticeEngine extends ChangeNotifier {
   Future<void> _startPractice() async {
     _freeRun = false;
     _loopIndex = 1;
+    _waitingNext = false;
+    if (_stepIndex >= drillPlan.length) _stepIndex = 0;
     await player.pause();
     await _applyLoopSpeed();
     final start = startPoint;
@@ -320,12 +395,62 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   Future<void> _onLoopEnd() async {
+    if (drilling) {
+      await _onDrillLoopEnd();
+      return;
+    }
     final repeat = _config.repeatCount;
     if (repeat != 0 && _loopIndex >= repeat) {
       await _finish();
       return;
     }
     _loopIndex++;
+    await _beginLoop();
+  }
+
+  /// 分解练习一遍结束：这一步还没练够就再来一遍，练够了进下一步，最后一步练完就结束。
+  Future<void> _onDrillLoopEnd() async {
+    final plan = drillPlan;
+    if (_loopIndex < drillRepeat) {
+      _loopIndex++;
+      await _beginLoop();
+      return;
+    }
+    if (_config.repeatCount == 0) {
+      // 重复次数"无限"：每步练 3 遍后停在这一步开头，等用户点"下一步"。
+      await player.pause();
+      _phase = PracticePhase.idle;
+      _waitingNext = true;
+      final start = startPoint;
+      await player.seekTo(start);
+      _markSeek(start);
+      onNotice?.call(
+        _stepIndex >= plan.length - 1
+            ? '最后一步练了 $manualDrillRepeat 遍，点"下一步"结束，或按播放再练'
+            : '这一步练了 $manualDrillRepeat 遍，点"下一步"继续，或按播放再练',
+      );
+      _notify();
+      return;
+    }
+    if (_stepIndex >= plan.length - 1) {
+      await _finishDrill();
+      return;
+    }
+    _stepIndex++;
+    _loopIndex = 1;
+    await _beginLoop();
+  }
+
+  Future<void> _finishDrill() async {
+    await player.pause();
+    _phase = PracticePhase.finished;
+    _waitingNext = false;
+    onNotice?.call('这段练完了');
+    _notify();
+  }
+
+  /// 开始新的一遍（[_loopIndex] 已经更新）：按设置休息、倒计时，或直接跳回起点接着播。
+  Future<void> _beginLoop() async {
     final start = startPoint;
     final needCountdown = _countdownActiveFor(_loopIndex);
 
@@ -395,6 +520,8 @@ class PracticeEngine extends ChangeNotifier {
         await _cancelToIdle();
       case PracticePhase.idle:
       case PracticePhase.finished:
+        // 练完以后再按播放，分解练习从第一步开始；切后台停下的从当前这一步开头继续。
+        if (_phase == PracticePhase.finished) _resetDrill();
         if (practiceMode) {
           await _startPractice();
         } else {
@@ -406,6 +533,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 从头再来：练习模式回到第 1 遍（含倒计时），否则回到视频开头。
   Future<void> restart() => _serial(() async {
+    _resetDrill();
     if (practiceMode) {
       await _startPractice();
     } else {
@@ -477,6 +605,7 @@ class PracticeEngine extends ChangeNotifier {
   /// 更新练习设置。速度变化立即生效；渐进加速在下一遍开始时接管速度。
   Future<void> updateConfig(PracticeConfig next) => _serial(() async {
     final speedChanged = next.speed != _config.speed;
+    if (next.drillMode != _config.drillMode) _resetDrill();
     _config = next;
     if (speedChanged) await _applySpeed(next.speed);
     _notify();
@@ -488,12 +617,14 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   void setA(Duration value) {
+    _resetDrill();
     _a = _clamp(value);
     _normalizeAB();
     _notify();
   }
 
   void setB(Duration value) {
+    _resetDrill();
     _b = _clamp(value);
     _normalizeAB();
     _notify();
@@ -508,6 +639,7 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   void clearAB() {
+    _resetDrill();
     _a = null;
     _b = null;
     _notify();
@@ -520,6 +652,7 @@ class PracticeEngine extends ChangeNotifier {
     PracticeConfig? config,
     bool loopEnabled = true,
     double? bpm,
+    BeatGrid? grid,
   }) => _serial(() async {
     _a = a == null ? null : _clamp(a);
     _b = b == null ? null : _clamp(b);
@@ -527,6 +660,8 @@ class PracticeEngine extends ChangeNotifier {
     if (config != null) _config = config;
     _loopEnabled = loopEnabled;
     _bpm = (bpm != null && bpm > 0) ? bpm : null;
+    _grid = grid;
+    _resetDrill();
     await _applySpeed(_config.speed);
     if (_a != null) {
       final start = startPoint;
@@ -545,6 +680,7 @@ class PracticeEngine extends ChangeNotifier {
     _config = s.config;
     _loopEnabled = true;
     _loopIndex = 0;
+    _resetDrill();
     await _applySpeed(_config.speed);
     final start = startPoint;
     await player.seekTo(start);
@@ -565,6 +701,104 @@ class PracticeEngine extends ChangeNotifier {
       if (avg > 0) _bpm = 60000 / avg;
     }
     _notify();
+  }
+
+  /// 节拍网格变了（FEAT-03）。分解练习进行中时停下、回到第一步，并提示。
+  void setGrid(BeatGrid? grid) {
+    if (grid == _grid) return;
+    final wasDrilling =
+        drilling &&
+        !_freeRun &&
+        (_phase == PracticePhase.playing ||
+            _phase == PracticePhase.paused ||
+            _phase == PracticePhase.countdown ||
+            _phase == PracticePhase.resting);
+    _grid = grid;
+    _bpm = grid?.bpm;
+    _taps.clear();
+    _resetDrill();
+    if (wasDrilling) {
+      _serial(() async {
+        await _cancelToIdle();
+        final start = startPoint;
+        await player.seekTo(start);
+        _markSeek(start);
+        _notify();
+      });
+      onNotice?.call('节拍改了，从头开始');
+    }
+    _notify();
+  }
+
+  /// 分解练习跳到上一步（−1）或下一步（+1）。正在练时直接开始那一步（按设置倒计时），
+  /// 没在练时停在那一步的开头。在最后一步点"下一步"等于练完。
+  Future<void> jumpStep(int delta) => _serial(() async {
+    final plan = drillPlan;
+    if (plan.isEmpty) return;
+    final running =
+        _waitingNext ||
+        _phase == PracticePhase.playing ||
+        _phase == PracticePhase.countdown ||
+        _phase == PracticePhase.resting;
+    final target = _stepIndex + delta;
+    if (target >= plan.length) {
+      if (running) await _finishDrill();
+      return;
+    }
+    if (target < 0) return;
+    _stepIndex = target;
+    _waitingNext = false;
+    _loopIndex = running ? 1 : 0;
+    _freeRun = false;
+    await player.pause();
+    if (running) {
+      await _applyLoopSpeed();
+      final start = startPoint;
+      await player.seekTo(start);
+      _markSeek(start);
+      _ignoreEndUntil = Duration.zero;
+      if (_countdownActiveFor(1)) {
+        _beginCountdown();
+      } else {
+        await _play();
+      }
+    } else {
+      _phase = PracticePhase.idle;
+      final start = startPoint;
+      await player.seekTo(start);
+      _markSeek(start);
+    }
+    _notify();
+  });
+
+  void _resetDrill() {
+    _stepIndex = 0;
+    _waitingNext = false;
+  }
+
+  // ---------------------------------------------------------------- 倒计时（给界面用）
+
+  /// 这次倒计时是按拍走的。
+  bool get countdownByBeats => _countByBeats;
+
+  /// 这次倒计时一共几下。
+  int get countdownTotal => _countdownTotal;
+
+  /// 倒计时每一下的时刻（和 [clock] 同一个时钟）。最后一下之后到开始播放可能少于一拍（起点不在拍子上时）。
+  List<Duration> get countdownTimes => [
+    for (var k = 0; k < _countdownTotal; k++) _countStart + _countInterval * k,
+  ];
+
+  /// 开始播放的时刻。
+  Duration get countdownPlayAt =>
+      _countStart + _countInterval * _countdownTotal - _countLastGap;
+
+  /// 按拍倒计时时，现在显示 / 念的数（4 拍是 5～8，8 拍是 1～8）；不是按拍倒计时为 null。
+  int? get countdownNumber {
+    if (_phase != PracticePhase.countdown || !_countByBeats) return null;
+    final nums = countdownNumbers(_countdownTotal);
+    final i = (_countdownTotal - _countdownRemaining).clamp(0, nums.length - 1);
+    return nums[i];
   }
 
   void setBpm(double? value) {

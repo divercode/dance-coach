@@ -71,7 +71,9 @@ class BeatGrid {
   }
 
   /// [position] 所在的那一拍（不晚于 position 的最后一拍）。
-  BeatInfo at(Duration position) => beat(beatIndexAt(position).floor());
+  /// 拍子位置换算成微秒有舍入，正好停在拍子上时算出来可能是 39.9999…，加一点余量（FEAT-03）。
+  BeatInfo at(Duration position) =>
+      beat((beatIndexAt(position) + 1e-4).floor());
 
   /// 离 [position] 最近的一拍。
   BeatInfo nearest(Duration position) => beat(beatIndexAt(position).round());

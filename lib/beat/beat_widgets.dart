@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -5,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 import '../practice_engine.dart';
 import '../skin/skin.dart';
 import 'beat_grid.dart';
+import 'eights.dart';
 import 'metronome.dart';
 
 /// 画面上的当前拍："第 3 个八拍 · 5"，"1"高亮。
@@ -14,6 +17,7 @@ class BeatBadge extends StatelessWidget {
     required this.grid,
     required this.position,
     this.compact = false,
+    this.countdown,
   });
 
   final BeatGrid grid;
@@ -21,6 +25,9 @@ class BeatBadge extends StatelessWidget {
 
   /// 全屏控件隐藏时：缩小、半透明。
   final bool compact;
+
+  /// 按拍倒计时时念到的数（FEAT-03 2.4），显示它而不是视频位置上的拍号。
+  final int? countdown;
 
   @override
   Widget build(BuildContext context) {
@@ -30,7 +37,8 @@ class BeatBadge extends StatelessWidget {
         valueListenable: position,
         builder: (context, pos, _) {
           final b = grid.at(pos);
-          final one = b.number == 1;
+          final number = countdown ?? b.number;
+          final one = number == 1;
           final groupName = grid.beatsPerBar == 8 ? '八拍' : '四拍';
           final numberStyle = TextStyle(
             color: one ? Colors.black : Colors.white,
@@ -66,12 +74,12 @@ class BeatBadge extends StatelessWidget {
                         color: one ? skin.colorB : Colors.transparent,
                         borderRadius: BorderRadius.circular(10),
                       ),
-                      child: Text('${b.number}', style: numberStyle),
+                      child: Text('$number', style: numberStyle),
                     ),
-                    if (b.bar >= 1) ...[
+                    if (countdown != null || b.bar >= 1) ...[
                       const SizedBox(width: 8),
                       Text(
-                        '第 ${b.bar} 个$groupName',
+                        countdown != null ? '预备' : '第 ${b.bar} 个$groupName',
                         style: TextStyle(
                           color: Colors.white,
                           fontSize: compact ? 11 : 13,
@@ -175,11 +183,13 @@ class _TapAlongPanelState extends State<TapAlongPanel> {
     } else if (fit is TapFitUnstable) {
       status = '节奏不稳定，停 3 秒后重新敲';
     } else if (result != null && !_resultInRange) {
-      status = 'BPM ${result.bpm.toStringAsFixed(1)} 超出 40～240，'
+      status =
+          'BPM ${result.bpm.toStringAsFixed(1)} 超出 40～240，'
           '可能敲成了半拍或双拍，试试 ×2 或 ÷2';
     } else if (result != null) {
       final ok = fit as TapFitOk;
-      status = 'BPM ${result.bpm.toStringAsFixed(1)}　'
+      status =
+          'BPM ${result.bpm.toStringAsFixed(1)}　'
           '已敲 ${_taps.length} 下'
           '${ok.dropped > 0 ? '（${ok.dropped} 下敲偏了，已忽略）' : ''}';
     } else {
@@ -202,7 +212,9 @@ class _TapAlongPanelState extends State<TapAlongPanel> {
           SizedBox(
             height: 150,
             child: Material(
-              color: _flash ? skin.primary : skin.primary.withValues(alpha: 0.18),
+              color: _flash
+                  ? skin.primary
+                  : skin.primary.withValues(alpha: 0.18),
               borderRadius: BorderRadius.circular(skin.radius + 6),
               child: InkWell(
                 borderRadius: BorderRadius.circular(skin.radius + 6),
@@ -227,12 +239,16 @@ class _TapAlongPanelState extends State<TapAlongPanel> {
           Row(
             children: [
               OutlinedButton(
-                onPressed: fit is TapFitOk ? () => setState(() => _factor /= 2) : null,
+                onPressed: fit is TapFitOk
+                    ? () => setState(() => _factor /= 2)
+                    : null,
                 child: const Text('÷2'),
               ),
               const SizedBox(width: 8),
               OutlinedButton(
-                onPressed: fit is TapFitOk ? () => setState(() => _factor *= 2) : null,
+                onPressed: fit is TapFitOk
+                    ? () => setState(() => _factor *= 2)
+                    : null,
                 child: const Text('×2'),
               ),
               const Spacer(),
@@ -347,44 +363,47 @@ class BeatSettingsSection extends StatelessWidget {
               ),
             ],
           ),
-          _row(
-            'BPM',
-            [
-              _small('−1', () => setGrid(grid.withBpm(grid.bpm - 1))),
-              _small('−0.1', () => setGrid(grid.withBpm(grid.bpm - 0.1))),
-              TextButton(
-                onPressed: () => _editBpm(context, grid),
-                child: Text(grid.bpm.toStringAsFixed(1)),
-              ),
-              _small('+0.1', () => setGrid(grid.withBpm(grid.bpm + 0.1))),
-              _small('+1', () => setGrid(grid.withBpm(grid.bpm + 1))),
-            ],
-          ),
-          _row(
-            '拍子位置',
-            [
-              _small('−50ms', () => setGrid(grid.nudge(const Duration(milliseconds: -50)))),
-              _small('−10', () => setGrid(grid.nudge(const Duration(milliseconds: -10)))),
-              _small('+10', () => setGrid(grid.nudge(const Duration(milliseconds: 10)))),
-              _small('+50ms', () => setGrid(grid.nudge(const Duration(milliseconds: 50)))),
-            ],
-          ),
-          _row(
-            '每组',
-            [
-              ChoiceChip(
-                label: const Text('8 拍'),
-                selected: grid.beatsPerBar == 8,
-                onSelected: (_) => setGrid(grid.copyWith(beatsPerBar: 8)),
-              ),
-              const SizedBox(width: 8),
-              ChoiceChip(
-                label: const Text('4 拍'),
-                selected: grid.beatsPerBar == 4,
-                onSelected: (_) => setGrid(grid.copyWith(beatsPerBar: 4)),
-              ),
-            ],
-          ),
+          _row('BPM', [
+            _small('−1', () => setGrid(grid.withBpm(grid.bpm - 1))),
+            _small('−0.1', () => setGrid(grid.withBpm(grid.bpm - 0.1))),
+            TextButton(
+              onPressed: () => _editBpm(context, grid),
+              child: Text(grid.bpm.toStringAsFixed(1)),
+            ),
+            _small('+0.1', () => setGrid(grid.withBpm(grid.bpm + 0.1))),
+            _small('+1', () => setGrid(grid.withBpm(grid.bpm + 1))),
+          ]),
+          _row('拍子位置', [
+            _small(
+              '−50ms',
+              () => setGrid(grid.nudge(const Duration(milliseconds: -50))),
+            ),
+            _small(
+              '−10',
+              () => setGrid(grid.nudge(const Duration(milliseconds: -10))),
+            ),
+            _small(
+              '+10',
+              () => setGrid(grid.nudge(const Duration(milliseconds: 10))),
+            ),
+            _small(
+              '+50ms',
+              () => setGrid(grid.nudge(const Duration(milliseconds: 50))),
+            ),
+          ]),
+          _row('每组', [
+            ChoiceChip(
+              label: const Text('8 拍'),
+              selected: grid.beatsPerBar == 8,
+              onSelected: (_) => setGrid(grid.copyWith(beatsPerBar: 8)),
+            ),
+            const SizedBox(width: 8),
+            ChoiceChip(
+              label: const Text('4 拍'),
+              selected: grid.beatsPerBar == 4,
+              onSelected: (_) => setGrid(grid.copyWith(beatsPerBar: 4)),
+            ),
+          ]),
         ],
         const SizedBox(height: 8),
         SwitchListTile(
@@ -399,27 +418,26 @@ class BeatSettingsSection extends StatelessWidget {
             padding: const EdgeInsets.only(bottom: 4),
             child: Text(
               ClickSound.failedMessage,
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.error,
+              ),
             ),
           )
         else if (click.status == ClickStatus.loading)
           _hint('节拍器声音载入中…', muted, theme),
-        _row(
-          '声音',
-          [
-            ChoiceChip(
-              label: const Text('报数'),
-              selected: s.sound == MetronomeSound.voice,
-              onSelected: (_) => setS(s.copyWith(sound: MetronomeSound.voice)),
-            ),
-            const SizedBox(width: 8),
-            ChoiceChip(
-              label: const Text('嗒嗒声'),
-              selected: s.sound == MetronomeSound.click,
-              onSelected: (_) => setS(s.copyWith(sound: MetronomeSound.click)),
-            ),
-          ],
-        ),
+        _row('声音', [
+          ChoiceChip(
+            label: const Text('报数'),
+            selected: s.sound == MetronomeSound.voice,
+            onSelected: (_) => setS(s.copyWith(sound: MetronomeSound.voice)),
+          ),
+          const SizedBox(width: 8),
+          ChoiceChip(
+            label: const Text('嗒嗒声'),
+            selected: s.sound == MetronomeSound.click,
+            onSelected: (_) => setS(s.copyWith(sound: MetronomeSound.click)),
+          ),
+        ]),
         if (s.sound == MetronomeSound.voice &&
             click.status == ClickStatus.ready &&
             !click.hasVoice)
@@ -427,51 +445,60 @@ class BeatSettingsSection extends StatelessWidget {
         else if (s.sound == MetronomeSound.voice)
           _hint('每拍念出拍号："一、二……八"（4 拍一组念到"四"）。', muted, theme),
         _percentRow('节拍器音量', s.volume, (v) => setS(s.copyWith(volume: v))),
-        _percentRow('音乐音量', s.musicVolume, (v) => setS(s.copyWith(musicVolume: v))),
+        _percentRow(
+          '音乐音量',
+          s.musicVolume,
+          (v) => setS(s.copyWith(musicVolume: v)),
+        ),
         _hint('节拍器开着时视频声音的大小。听不清拍子就把音乐调小。', muted, theme),
         ClickPreviewButton(click: click, volume: s.volume),
-        _row(
-          '重音',
-          [
-            ChoiceChip(
-              label: const Text('"1"和"5"'),
-              selected: s.accent == AccentMode.oneAndFive,
-              onSelected: (_) => setS(s.copyWith(accent: AccentMode.oneAndFive)),
+        _row('重音', [
+          ChoiceChip(
+            label: const Text('"1"和"5"'),
+            selected: s.accent == AccentMode.oneAndFive,
+            onSelected: (_) => setS(s.copyWith(accent: AccentMode.oneAndFive)),
+          ),
+          const SizedBox(width: 8),
+          ChoiceChip(
+            label: const Text('只有"1"'),
+            selected: s.accent == AccentMode.oneOnly,
+            onSelected: (_) => setS(s.copyWith(accent: AccentMode.oneOnly)),
+          ),
+        ]),
+        _row(soundEngine == 'track' ? '提前·兼容' : '声音提前', [
+          IconButton(
+            icon: const Icon(Icons.remove),
+            tooltip: '晚 10 毫秒',
+            onPressed: lead <= -200
+                ? null
+                : () => setS(s.withLeadFor(soundEngine, lead - 10)),
+          ),
+          SizedBox(
+            width: 70,
+            child: Text(
+              '${lead > 0 ? '+' : ''}$lead ms',
+              textAlign: TextAlign.center,
             ),
-            const SizedBox(width: 8),
-            ChoiceChip(
-              label: const Text('只有"1"'),
-              selected: s.accent == AccentMode.oneOnly,
-              onSelected: (_) => setS(s.copyWith(accent: AccentMode.oneOnly)),
-            ),
-          ],
-        ),
-        _row(
-          soundEngine == 'track' ? '提前·兼容' : '声音提前',
-          [
-            IconButton(
-              icon: const Icon(Icons.remove),
-              tooltip: '晚 10 毫秒',
-              onPressed: lead <= -200
-                  ? null
-                  : () => setS(s.withLeadFor(soundEngine, lead - 10)),
-            ),
-            SizedBox(
-              width: 70,
-              child: Text(
-                '${lead > 0 ? '+' : ''}$lead ms',
-                textAlign: TextAlign.center,
-              ),
-            ),
-            IconButton(
-              icon: const Icon(Icons.add),
-              tooltip: '提前 10 毫秒',
-              onPressed: lead >= 200
-                  ? null
-                  : () => setS(s.withLeadFor(soundEngine, lead + 10)),
-            ),
-          ],
-        ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.add),
+            tooltip: '提前 10 毫秒',
+            onPressed: lead >= 200
+                ? null
+                : () => setS(s.withLeadFor(soundEngine, lead + 10)),
+          ),
+          TextButton(
+            onPressed: () {
+              engine.stop(); // 校准时不播视频
+              showDialog<void>(
+                context: context,
+                barrierDismissible: false,
+                builder: (_) => CalibrateDialog(beat: beat, click: click),
+              );
+            },
+            child: const Text('校准'),
+          ),
+        ]),
         _hint('节拍器听起来比画面晚，就往 + 调（蓝牙耳机通常要多调一些）。标准方式和兼容方式分别记住。', muted, theme),
         if (click.switchedEngine)
           Padding(
@@ -480,7 +507,9 @@ class BeatSettingsSection extends StatelessWidget {
               click.engine == 'track'
                   ? '已换用兼容发声，节拍如果对不准，请重新调“声音提前量”'
                   : '已换用标准发声，节拍如果对不准，请重新调“声音提前量”',
-              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.tertiary),
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.tertiary,
+              ),
             ),
           ),
         SwitchListTile(
@@ -503,13 +532,22 @@ class BeatSettingsSection extends StatelessWidget {
     );
   }
 
-  Widget _percentRow(String label, double value, ValueChanged<double> onChanged) {
+  Widget _percentRow(
+    String label,
+    double value,
+    ValueChanged<double> onChanged,
+  ) {
     final text = '${(value * 100).round()}%';
     return Row(
       children: [
         SizedBox(width: 72, child: Text(label)),
         Expanded(
-          child: Slider(value: value, divisions: 20, label: text, onChanged: onChanged),
+          child: Slider(
+            value: value,
+            divisions: 20,
+            label: text,
+            onChanged: onChanged,
+          ),
         ),
         SizedBox(width: 44, child: Text(text, textAlign: TextAlign.end)),
       ],
@@ -546,9 +584,8 @@ class BeatSettingsSection extends StatelessWidget {
     final next = grid.withBpm(value);
     if (next == null) {
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('BPM 要在 40～240 之间')),
-        );
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text('BPM 要在 40～240 之间')));
       }
       return;
     }
@@ -588,7 +625,11 @@ class BeatSettingsSection extends StatelessWidget {
 /// "试听"按钮（BUG-02）：不播视频，按当前音量响重音、次重音、轻音各一声。
 /// 播放失败时在按钮旁提示，方便区分"系统没出声"和"被音乐盖住"。
 class ClickPreviewButton extends StatefulWidget {
-  const ClickPreviewButton({super.key, required this.click, required this.volume});
+  const ClickPreviewButton({
+    super.key,
+    required this.click,
+    required this.volume,
+  });
 
   final ClickSound click;
   final double volume;
@@ -648,6 +689,165 @@ class _ClickPreviewButtonState extends State<ClickPreviewButton> {
             ),
         ],
       ),
+    );
+  }
+}
+
+/// 声音提前量校准（FEAT-03 2.6）：不播视频，按 100 BPM 响 16 下嗒嗒声，用户跟着敲屏幕。
+/// 去掉前 4 下，取其余敲击比拍子晚多少的中位数作为建议值，确认后写入当前发声方式的提前量。
+class CalibrateDialog extends StatefulWidget {
+  const CalibrateDialog({super.key, required this.beat, required this.click});
+
+  final BeatController beat;
+  final ClickSound click;
+
+  @override
+  State<CalibrateDialog> createState() => _CalibrateDialogState();
+}
+
+enum _CalStage { ready, running, done }
+
+class _CalibrateDialogState extends State<CalibrateDialog> {
+  final Stopwatch _clock = Stopwatch()..start();
+  final List<Timer> _timers = [];
+  final List<Duration> _beats = [];
+  final List<Duration> _taps = [];
+  _CalStage _stage = _CalStage.ready;
+  int _heard = 0;
+  Calibration? _result;
+
+  static const Duration _period = Duration(
+    microseconds: 60000000 ~/ kCalibrateBpm,
+  );
+
+  @override
+  void dispose() {
+    _cancel();
+    widget.click.setActive(false);
+    super.dispose();
+  }
+
+  void _cancel() {
+    for (final t in _timers) {
+      t.cancel();
+    }
+    _timers.clear();
+  }
+
+  void _start() {
+    _cancel();
+    _beats.clear();
+    _taps.clear();
+    widget.click.setActive(true);
+    // 兼容方式恢复要一点时间，第一下留 0.8 秒。
+    final t0 = _clock.elapsed + const Duration(milliseconds: 800);
+    final volume = widget.beat.settings.volume;
+    for (var i = 0; i < kCalibrateBeats; i++) {
+      final at = t0 + _period * i;
+      _beats.add(at);
+      _timers.add(
+        Timer(at - _clock.elapsed, () {
+          widget.click.playClick(
+            i % 4 == 0 ? ClickLevel.strong : ClickLevel.weak,
+            volume,
+          );
+          if (mounted) setState(() => _heard = i + 1);
+        }),
+      );
+    }
+    _timers.add(
+      Timer(_beats.last + _period - _clock.elapsed, () {
+        widget.click.setActive(false);
+        if (!mounted) return;
+        setState(() {
+          _stage = _CalStage.done;
+          _result = calibrate(_beats, _taps);
+        });
+      }),
+    );
+    setState(() {
+      _stage = _CalStage.running;
+      _heard = 0;
+      _result = null;
+    });
+  }
+
+  void _apply(int ms) {
+    final s = widget.beat.settings;
+    widget.beat.updateSettings(s.withLeadFor(widget.click.engine, ms));
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final engine = widget.click.engine;
+    final current = widget.beat.settings.leadMsFor(engine);
+    final failed = widget.click.status == ClickStatus.failed;
+    final result = _result;
+
+    final String message = switch (_stage) {
+      _CalStage.ready when failed => ClickSound.failedMessage,
+      _CalStage.ready =>
+        '点"开始"后会响 16 下嗒嗒声。听到声音就在下面的方框里敲一下，跟着节奏一直敲到结束。'
+            '前 4 下用来找节奏，不算。最好戴上平时练习用的耳机。',
+      _CalStage.running => '跟着声音敲：$_heard / $kCalibrateBeats',
+      _CalStage.done => switch (result) {
+        CalibrationOk(:final leadMs) => '建议提前 $leadMs 毫秒（现在是 $current 毫秒）',
+        CalibrationUnstable() => '敲得不太稳，再试一次',
+        CalibrationTooFew() => '敲得太少了，每听到一下就敲一下，再试一次',
+        null => '',
+      },
+    };
+
+    return AlertDialog(
+      title: Text(engine == 'track' ? '校准声音提前量（兼容方式）' : '校准声音提前量'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(message, style: theme.textTheme.bodyMedium),
+          const SizedBox(height: 16),
+          Listener(
+            onPointerDown: _stage == _CalStage.running
+                ? (_) => _taps.add(_clock.elapsed)
+                : null,
+            child: Container(
+              height: 160,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: _stage == _CalStage.running
+                    ? theme.colorScheme.primaryContainer
+                    : theme.colorScheme.surfaceContainerHighest,
+                borderRadius: BorderRadius.circular(16),
+              ),
+              child: Text(
+                _stage == _CalStage.running ? '敲这里' : '',
+                style: theme.textTheme.headlineSmall,
+              ),
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        if (_stage == _CalStage.ready)
+          FilledButton(
+            onPressed: failed ? null : _start,
+            child: const Text('开始'),
+          ),
+        if (_stage == _CalStage.done) ...[
+          TextButton(onPressed: _start, child: const Text('再试一次')),
+          if (result case CalibrationOk(:final leadMs))
+            FilledButton(
+              onPressed: () => _apply(leadMs),
+              child: const Text('用这个值'),
+            ),
+        ],
+      ],
     );
   }
 }

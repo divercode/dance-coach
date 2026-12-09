@@ -11,6 +11,7 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 
 import '../beat/beat_grid.dart';
 import '../beat/beat_widgets.dart';
+import '../beat/eights.dart';
 import '../beat/metronome.dart';
 import '../compare/record_page.dart';
 import '../models.dart';
@@ -27,6 +28,9 @@ import 'settings_sheet.dart';
 import 'timeline_bar.dart';
 
 enum _NudgeTarget { a, b }
+
+/// 微调一次移动多少：毫秒档、一拍、一组（FEAT-03 2.3）。
+enum _NudgeUnit { ms, beat, bar }
 
 class PlayerScreen extends StatefulWidget {
   const PlayerScreen({super.key});
@@ -53,6 +57,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _loading = false;
   bool _mirrored = true;
   _NudgeTarget _nudgeTarget = _NudgeTarget.a;
+  _NudgeUnit _nudgeUnit = _NudgeUnit.ms;
+
+  /// 按拍倒计时念的数（FEAT-03 2.4），每一下提前排好。
+  final List<Timer> _countVoice = [];
 
   /// 全屏：横屏（竖屏视频保持竖屏）、隐藏系统栏，控件点一下画面显示/隐藏。
   bool _fullscreen = false;
@@ -109,6 +117,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _beat.removeListener(_onBeatChanged);
     _beat.dispose();
     _hideTimer?.cancel();
+    _cancelVoiceCount();
     if (_fullscreen) _restoreSystemUi();
     WakelockPlus.disable().catchError((Object _) {});
     super.dispose();
@@ -146,6 +155,110 @@ class _PlayerScreenState extends State<PlayerScreen>
               phase == PracticePhase.countdown ||
               phase == PracticePhase.resting),
     );
+  }
+
+  // ------------------------------------------------------------ 倒计时起拍（FEAT-03 2.4）
+
+  /// 报数的按拍倒计时：节拍器在响、声音是报数、素材载入好了。
+  bool get _voiceCountdown =>
+      _beat.active &&
+      _click.status == ClickStatus.ready &&
+      _click.effectiveSound == MetronomeSound.voice;
+
+  void _onCountTick(PracticeEngine engine, int remaining) {
+    if (!engine.config.countdownSound) return;
+    if (engine.countdownByBeats && _voiceCountdown) {
+      // 倒计时一开始就把每一下排好，按听感起点和声音提前量提前发声，和节拍器一样准。
+      if (remaining == engine.countdownTotal) _scheduleVoiceCount(engine);
+      return;
+    }
+    _sound.tick(last: remaining == 1);
+  }
+
+  void _scheduleVoiceCount(PracticeEngine engine) {
+    _cancelVoiceCount();
+    final s = _beat.settings;
+    final lead = Duration(milliseconds: s.leadMsFor(_click.engine));
+    final numbers = countdownNumbers(engine.countdownTotal);
+    final times = engine.countdownTimes;
+    final now = _clock.elapsed;
+    for (var i = 0; i < times.length && i < numbers.length; i++) {
+      final n = numbers[i];
+      final level = clickLevelFor(n, s.accent, 8);
+      final delay = times[i] - lead - _click.leadFor(n, level) - now;
+      _countVoice.add(
+        Timer(delay.isNegative ? Duration.zero : delay, () {
+          if (_engine?.phase == PracticePhase.countdown) {
+            _click.play(level, s.volume, n);
+          }
+        }),
+      );
+    }
+  }
+
+  void _cancelVoiceCount() {
+    for (final t in _countVoice) {
+      t.cancel();
+    }
+    _countVoice.clear();
+  }
+
+  // ------------------------------------------------------------ 按八拍（FEAT-03）
+
+  /// 设 A/B 点：有节拍网格时按设置对齐到"1"或拍子，并提示对齐到了哪里（2.2）。
+  void _setPoint(PracticeEngine engine, _NudgeTarget target) {
+    var t = engine.position.value;
+    final grid = _beat.grid;
+    final snap = grid == null
+        ? null
+        : snapPoint(grid, t, engine.config.snapMode, engine.player.duration);
+    if (snap != null) t = snap.time;
+    if (target == _NudgeTarget.a) {
+      engine.setA(t);
+    } else {
+      engine.setB(t);
+    }
+    setState(() => _nudgeTarget = target);
+    if (snap != null) {
+      _toast(snapMessage(snap, grid!));
+      // 没在播放时跳到对齐后的位置，能看到那一帧。
+      if (engine.phase != PracticePhase.playing) engine.seek(t);
+    }
+  }
+
+  /// 主播放键。从头开始练时，分解练习用不了就说明原因（第 4 节）。
+  void _onPlayPressed(PracticeEngine engine) {
+    final starting =
+        engine.phase == PracticePhase.idle ||
+        engine.phase == PracticePhase.finished;
+    if (starting &&
+        engine.practiceMode &&
+        engine.config.drillMode != DrillMode.off) {
+      final group = _beat.grid?.beatsPerBar == 4 ? '四拍' : '八拍';
+      if (_beat.grid == null) {
+        _toast('先设置节拍，这次按整段循环');
+      } else if (!engine.drilling) {
+        _toast('段落太短，至少要一个$group，这次按整段循环');
+      } else if (engine.config.drillMode == DrillMode.build &&
+          engine.eights.length > kLongDrillGroups &&
+          engine.drillStepIndex == 0) {
+        _toast('段落较长，建议拆成几段');
+      }
+    }
+    engine.togglePlay();
+  }
+
+  /// 分解练习的进度："第 2/4 步 · 1～2 八拍 · 第 1/3 遍"（2.5）。
+  String? _drillProgress(PracticeEngine engine, {bool short = false}) {
+    final plan = engine.drillPlan;
+    if (plan.isEmpty) return null;
+    final i = engine.drillStepIndex.clamp(0, plan.length - 1);
+    final parts = [
+      '第 ${i + 1}/${plan.length} 步',
+      if (!short) drillStepLabel(plan[i], _beat.grid?.beatsPerBar ?? 8),
+      if (engine.loopIndex > 0) '第 ${engine.loopIndex}/${engine.drillRepeat} 遍',
+    ];
+    return parts.join(' · ');
   }
 
   // ------------------------------------------------------------ 视频载入
@@ -246,9 +359,8 @@ class _PlayerScreenState extends State<PlayerScreen>
             ? kFrameStep
             : Duration(microseconds: (1e6 / fps).round()),
       );
-      engine.onCountTick = (remaining) {
-        if (engine.config.countdownSound) _sound.tick(last: remaining == 1);
-      };
+      engine.onCountTick = (remaining) => _onCountTick(engine, remaining);
+      engine.onNotice = _toast;
       if (saved != null) {
         await engine.restore(
           a: saved.a,
@@ -256,6 +368,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           config: saved.config,
           loopEnabled: saved.loopEnabled,
           bpm: saved.beatGrid?.bpm ?? saved.bpm,
+          grid: saved.beatGrid,
         );
       }
       engine.addListener(_onEngineChanged);
@@ -319,6 +432,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     // 暂停、倒计时、休息时不响，已经排好的那一声也取消。
     if (engine.phase != PracticePhase.playing) _metro.reset();
+    if (engine.phase != PracticePhase.countdown) _cancelVoiceCount();
     _updateClickActive();
     _scheduleSave();
   }
@@ -327,7 +441,11 @@ class _PlayerScreenState extends State<PlayerScreen>
   void _onBeatChanged() {
     final engine = _engine;
     final bpm = _beat.grid?.bpm;
-    if (engine != null && engine.bpm != bpm) engine.setBpm(bpm);
+    if (engine != null) {
+      // 分解练习、按拍倒计时都按网格走；网格变了引擎自己会从头开始（FEAT-03）。
+      engine.setGrid(_beat.grid);
+      if (engine.bpm != bpm) engine.setBpm(bpm);
+    }
     final s = _beat.settings;
     if (_savedMetronome != null && s != _savedMetronome) {
       _savedMetronome = s;
@@ -412,9 +530,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _savedSnapshot = snap;
     await Store.saveState(
       key,
-      PracticeState.fromJson(
-        (jsonDecode(snap) as Map).cast<String, Object?>(),
-      ),
+      PracticeState.fromJson((jsonDecode(snap) as Map).cast<String, Object?>()),
     );
     await Store.saveDefaults(engine.config);
   }
@@ -719,6 +835,20 @@ class _PlayerScreenState extends State<PlayerScreen>
           ),
           const SizedBox(width: 12),
           if (_loopLabel(engine, skin) case final label?) SkinBadge(label),
+          if (engine.drilling) ...[
+            const SizedBox(width: 8),
+            SkinOverlayButton(
+              icon: Icons.chevron_left,
+              tooltip: '上一步',
+              onPressed: () => engine.jumpStep(-1),
+            ),
+            const SizedBox(width: 8),
+            SkinOverlayButton(
+              icon: Icons.chevron_right,
+              tooltip: '下一步',
+              onPressed: () => engine.jumpStep(1),
+            ),
+          ],
           const Spacer(),
           _metronomeButton(),
           const SizedBox(width: 8),
@@ -749,6 +879,8 @@ class _PlayerScreenState extends State<PlayerScreen>
             position: engine.position,
             a: engine.a,
             b: engine.b,
+            grid: _beat.grid,
+            highlight: engine.drillRange,
             onSeek: engine.seek,
           ),
           Row(
@@ -758,7 +890,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                 tooltip: playTip,
                 iconSize: 36,
                 color: white,
-                onPressed: engine.togglePlay,
+                onPressed: () => _onPlayPressed(engine),
               ),
               IconButton(
                 icon: const Icon(Icons.replay),
@@ -776,13 +908,11 @@ class _PlayerScreenState extends State<PlayerScreen>
               ),
               const Spacer(),
               pointButton('A', engine.a, skin.colorA, () {
-                engine.setA(engine.position.value);
-                setState(() => _nudgeTarget = _NudgeTarget.a);
+                _setPoint(engine, _NudgeTarget.a);
               }),
               const SizedBox(width: 6),
               pointButton('B', engine.b, skin.colorB, () {
-                engine.setB(engine.position.value);
-                setState(() => _nudgeTarget = _NudgeTarget.b);
+                _setPoint(engine, _NudgeTarget.b);
               }),
               IconButton(
                 icon: Icon(engine.loopEnabled ? Icons.repeat_on : Icons.repeat),
@@ -878,7 +1008,12 @@ class _PlayerScreenState extends State<PlayerScreen>
   Widget? _beatBadge(PracticeEngine engine, {bool compact = false}) {
     final grid = _beat.grid;
     if (grid == null || !_beat.settings.showBeat) return null;
-    return BeatBadge(grid: grid, position: engine.position, compact: compact);
+    return BeatBadge(
+      grid: grid,
+      position: engine.position,
+      compact: compact,
+      countdown: engine.countdownNumber,
+    );
   }
 
   (IconData, String) _playIcon(PracticeEngine engine) => switch (engine.phase) {
@@ -1046,7 +1181,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       child: Stack(
         fit: StackFit.expand,
         children: [
-          _videoSurface(controller, onTap: engine.togglePlay),
+          _videoSurface(controller, onTap: () => _onPlayPressed(engine)),
           ..._phaseOverlays(engine, skin),
           Positioned(
             top: 8,
@@ -1149,7 +1284,8 @@ class _PlayerScreenState extends State<PlayerScreen>
   List<Widget> _phaseOverlays(PracticeEngine engine, Skin skin) => [
     if (engine.phase == PracticePhase.countdown)
       CountdownOverlay(
-        number: '${engine.countdownRemaining}',
+        // 按拍倒计时显示念的数（五六七八），和报数、左上角拍号一致（FEAT-03 2.4）。
+        number: '${engine.countdownNumber ?? engine.countdownRemaining}',
         caption: skin.countdownCaption,
       ),
     if (engine.phase == PracticePhase.resting)
@@ -1160,6 +1296,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   ];
 
   String? _loopLabel(PracticeEngine engine, Skin skin) {
+    if (_drillProgress(engine, short: true) case final p?) return p;
     if (!engine.practiceMode || engine.loopIndex == 0) return null;
     return skin.loopLabel(engine.loopIndex, engine.config.repeatCount);
   }
@@ -1177,6 +1314,8 @@ class _PlayerScreenState extends State<PlayerScreen>
             position: engine.position,
             a: engine.a,
             b: engine.b,
+            grid: _beat.grid,
+            highlight: engine.drillRange,
             onSeek: engine.seek,
           ),
           Padding(
@@ -1208,6 +1347,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           _nudgeRow(engine),
           const SizedBox(height: 6),
           _speedRow(engine),
+          if (engine.drilling) _drillRow(engine),
           const SizedBox(height: 6),
           _transportRow(engine),
         ],
@@ -1271,13 +1411,11 @@ class _PlayerScreenState extends State<PlayerScreen>
     return Row(
       children: [
         pointButton('A', engine.a, skin.colorA, () {
-          engine.setA(engine.position.value);
-          setState(() => _nudgeTarget = _NudgeTarget.a);
+          _setPoint(engine, _NudgeTarget.a);
         }),
         const SizedBox(width: 8),
         pointButton('B', engine.b, skin.colorB, () {
-          engine.setB(engine.position.value);
-          setState(() => _nudgeTarget = _NudgeTarget.b);
+          _setPoint(engine, _NudgeTarget.b);
         }),
         const SizedBox(width: 8),
         IconButton.filledTonal(
@@ -1306,33 +1444,63 @@ class _PlayerScreenState extends State<PlayerScreen>
     final hasTarget = target == _NudgeTarget.a
         ? engine.a != null
         : engine.b != null;
+    final grid = _beat.grid;
+    // 没有网格时只有毫秒档（FEAT-03 2.3）。
+    final unit = grid == null ? _NudgeUnit.ms : _nudgeUnit;
+    final group = grid?.beatsPerBar == 4 ? '四拍' : '八拍';
 
-    void nudge(Duration delta) {
+    void moveTo(Duration Function(Duration point) next) {
+      final point = target == _NudgeTarget.a ? engine.a : engine.b;
+      if (point == null) return;
       if (target == _NudgeTarget.a) {
-        engine.nudgeA(delta);
+        engine.setA(next(point));
       } else {
-        engine.nudgeB(delta);
+        engine.setB(next(point));
       }
       // 不在播放时跳到新的点，方便看清那一帧。
       if (engine.phase != PracticePhase.playing) {
-        final point = target == _NudgeTarget.a ? engine.a : engine.b;
-        if (point != null) engine.seek(point);
+        final moved = target == _NudgeTarget.a ? engine.a : engine.b;
+        if (moved != null) engine.seek(moved);
       }
     }
 
-    Widget step(String label, Duration delta) => Expanded(
+    Widget step(String label, VoidCallback onPressed) => Expanded(
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 2),
         child: TextButton(
-          onPressed: hasTarget ? () => nudge(delta) : null,
+          onPressed: hasTarget ? onPressed : null,
           style: TextButton.styleFrom(
             padding: EdgeInsets.zero,
             minimumSize: const Size(0, 38),
           ),
-          child: Text(label),
+          child: Text(label, maxLines: 1, softWrap: false),
         ),
       ),
     );
+
+    Widget ms(String label, Duration delta) =>
+        step(label, () => moveTo((p) => p + delta));
+
+    Widget beats(String label, int n) => step(
+      label,
+      () => moveTo((p) => shiftByBeats(grid!, p, n, engine.player.duration)),
+    );
+
+    final steps = switch (unit) {
+      _NudgeUnit.ms => [
+        ms('−0.5', const Duration(milliseconds: -500)),
+        ms('−0.1', const Duration(milliseconds: -100)),
+        ms('−帧', -kFrameStep),
+        ms('+帧', kFrameStep),
+        ms('+0.1', const Duration(milliseconds: 100)),
+        ms('+0.5', const Duration(milliseconds: 500)),
+      ],
+      _NudgeUnit.beat => [beats('−1 拍', -1), beats('+1 拍', 1)],
+      _NudgeUnit.bar => [
+        beats('−1 个$group', -grid!.beatsPerBar),
+        beats('+1 个$group', grid.beatsPerBar),
+      ],
+    };
 
     return Padding(
       padding: const EdgeInsets.only(top: 4),
@@ -1350,13 +1518,65 @@ class _PlayerScreenState extends State<PlayerScreen>
                 ? null
                 : (s) => setState(() => _nudgeTarget = s.first),
           ),
-          const SizedBox(width: 4),
-          step('−0.5', const Duration(milliseconds: -500)),
-          step('−0.1', const Duration(milliseconds: -100)),
-          step('−帧', -kFrameStep),
-          step('+帧', kFrameStep),
-          step('+0.1', const Duration(milliseconds: 100)),
-          step('+0.5', const Duration(milliseconds: 500)),
+          // 有节拍网格时可以切换档位：毫秒 → 拍 → 八拍。
+          if (grid != null)
+            TextButton(
+              onPressed: () => setState(
+                () => _nudgeUnit = _NudgeUnit
+                    .values[(unit.index + 1) % _NudgeUnit.values.length],
+              ),
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                minimumSize: const Size(0, 38),
+              ),
+              child: Text(switch (unit) {
+                _NudgeUnit.ms => '按秒',
+                _NudgeUnit.beat => '按拍',
+                _NudgeUnit.bar => '按$group',
+              }),
+            )
+          else
+            const SizedBox(width: 4),
+          ...steps,
+        ],
+      ),
+    );
+  }
+
+  /// 分解练习：进度和上一步 / 下一步（FEAT-03 2.5）。
+  Widget _drillRow(PracticeEngine engine) {
+    final theme = Theme.of(context);
+    final plan = engine.drillPlan;
+    final i = engine.drillStepIndex;
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Row(
+        children: [
+          IconButton(
+            icon: const Icon(Icons.chevron_left),
+            tooltip: '上一步',
+            onPressed: i > 0 ? () => engine.jumpStep(-1) : null,
+          ),
+          Expanded(
+            child: Text(
+              _drillProgress(engine) ?? '',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.titleSmall?.copyWith(
+                color: theme.colorScheme.primary,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+          IconButton(
+            icon: const Icon(Icons.chevron_right),
+            tooltip: '下一步',
+            onPressed:
+                i < plan.length - 1 ||
+                    engine.waitingNextStep ||
+                    engine.phase == PracticePhase.playing
+                ? () => engine.jumpStep(1)
+                : null,
+          ),
         ],
       ),
     );
@@ -1459,7 +1679,11 @@ class _PlayerScreenState extends State<PlayerScreen>
             onPressed: engine.restart,
           ),
         ),
-        SkinPlayButton(icon: icon, tooltip: tip, onPressed: engine.togglePlay),
+        SkinPlayButton(
+          icon: icon,
+          tooltip: tip,
+          onPressed: () => _onPlayPressed(engine),
+        ),
         slot(
           IconButton(
             icon: const Icon(Icons.skip_next),
