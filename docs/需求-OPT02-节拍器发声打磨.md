@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 体验优化 |
 | 优先级 | 高（第 3.1 条直接影响"跟着报数踩拍"准不准） |
-| 状态 | **已完成**，待真机验收（实现说明见第 5 节） |
+| 状态 | **已完成**，待真机验收（实现说明见第 5 节，提交 `8232e9a`） |
 | 来源 | 产品经理对 BUG-02（`dd3cb7d`）、FEAT-02（`6c79315`）的只读验收，2026-12-09 |
 | 涉及代码 | `tool/voice/process.dart`、`assets/voice/`（含新增 `onsets.json`、录音规范 `README.txt`）、`lib/beat/metronome.dart`（`ClickSound`、`MetronomeDriver`）、`android/.../ClickPlayer.kt`、`android/.../MainActivity.kt`（新增 `clickActive`）、`lib/beat/beat_grid.dart`（`MetronomeSettings`）、`lib/beat/beat_widgets.dart`、`lib/ui/player_screen.dart` |
 | 测试文档 | [测试-OPT02-节拍器发声打磨.md](测试-OPT02-节拍器发声打磨.md) |
@@ -159,4 +159,4 @@ BUG-02 需求 7.2 节已改：标准方式由原生端写到 `cacheDir/metronome
 - 单元测试：`test/opt02_sound_polish_test.dart`（AC-1 发声时刻、AC-2 响度、onsets.json 和素材一致、UT-02 提前量、UT-03 暂停恢复、自动换方式提示）；全部 95 个用例通过，`flutter analyze` 无问题；
 - 模拟器：见 5.1、5.3；
 - **没做**：真机听感（TC-04～06 报数是否齐、是否一样响）、真机耗电（RG-04）、`dumpsys audio` 的系统播放状态（模拟器上只用日志确认了暂停和恢复）；
-- 提交：见 PR 中 OPT-02 的提交（分支 `opt/opt02-metronome-polish`，基于 FEAT-02）。
+- 提交：`8232e9a`（分支 `opt/opt02-metronome-polish`，基于 FEAT-02）。
