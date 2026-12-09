@@ -13,6 +13,8 @@ Flutter 写的舞蹈练习播放器。目前只有播放器部分，没有 AI �
 - 镜像、双指缩放、逐帧
 - 段落保存（按视频分别保存）
 - 屏幕常亮；切到后台自动停下
+- 横屏全屏：视频右下角的全屏按钮，横版视频自动转横屏，控件几秒后自动隐藏，点一下画面再显示，返回键退出
+- 录制对比：视频右下角的摄像机按钮。倒计时后从 A 点开始播放，同时用前置摄像头录制，到 B 点自动停止；之后上下两个画面同步播放对比（各自可镜像），可以重录，也可以合成“上面原视频、下面录像”的竖版视频保存到相册的 Movies/舞蹈跟练（用原视频的声音，按练习速度变速）。录像只是临时文件，离开对比页就删除
 - 界面风格：默认是最早的“经典”深色界面，另有三套二次元风格可选，在首页或设置面板里切换，会记住选择：
   - 偶像打歌舞台：深紫底、粉蓝霓虹和聚光灯，循环显示成 COMBO
   - 少女漫画分镜：网点纸、墨线描边和硬阴影，倒计时是爆炸对话框
@@ -27,6 +29,9 @@ Flutter 写的舞蹈练习播放器。目前只有播放器部分，没有 AI �
 | `lib/video_port.dart` | 把 `video_player` 接到引擎上 |
 | `lib/tick_sound.dart` | 倒计时滴答声（运行时合成，不需要音频文件） |
 | `lib/store.dart` | 本地保存段落 |
+| `lib/compare/record_page.dart` | 录制对比：倒计时、边播边用前置摄像头录 |
+| `lib/compare/compare_page.dart` | 上下同步播放对比、合成导出 |
+| `android/.../StackExporter.kt` | 用 Media3 Transformer 把两段视频上下拼接、存相册 |
 | `lib/bili/` | B 站解析和下载（流程参考 yt-dlp 的 bilibili 提取器：view 接口 → WBI 签名的 playurl → DASH 音视频流） |
 | `lib/native_bridge.dart` + `MainActivity.kt` | 安卓端用 MediaMuxer 合并音视频（不转码，不需要 ffmpeg）；接收分享过来的链接 |
 | `tool/bili_probe.dart` | 在电脑上调试 B 站解析：`dart run tool/bili_probe.dart <链接>` |
