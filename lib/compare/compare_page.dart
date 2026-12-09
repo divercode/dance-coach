@@ -11,8 +11,9 @@ import '../skin/skin.dart';
 import '../store.dart';
 import 'compare_math.dart';
 
-/// 录完后的对比页：上面原视频（A→B 段），下面自己的录像，一起播放；
-/// 可以把两段上下拼成一个视频存到相册。
+/// 录完后的对比页：先把原视频（A→B 段，上）和自己的录像（下）合成一个视频，
+/// 再播放这一个视频。两路画面在同一个文件里，播放时绝不会一路卡、一路不卡，
+/// 看到的也就是存到相册的样子。调对齐、镜像、标签后会自动重新合成。
 class ComparePage extends StatefulWidget {
   const ComparePage({
     super.key,
@@ -44,22 +45,12 @@ class ComparePage extends StatefulWidget {
 }
 
 class _ComparePageState extends State<ComparePage> {
-  late final VideoPlayerController _src = VideoPlayerController.file(
-    File(widget.sourcePath),
-  );
-  late final VideoPlayerController _rec = VideoPlayerController.file(
-    File(widget.recordingPath),
-  );
+  /// 播放的是合成好的视频。
+  VideoPlayerController? _player;
+  String? _playerPath;
 
-  bool _ready = false;
   String? _error;
-  bool _playing = false;
-  Timer? _sync;
-
-  /// 对比时间轴上的位置（0 到 [_length]），按真实时间算。
-  final ValueNotifier<Duration> _t = ValueNotifier(Duration.zero);
-  late CompareTiming _timing;
-  Duration get _length => _timing.length;
+  CompareTiming? _timing;
 
   /// 手动对齐微调：正数表示录像往后挪（原视频相对提前）。
   Duration _offset = Duration.zero;
@@ -71,33 +62,49 @@ class _ComparePageState extends State<ComparePage> {
   bool _recMirrored = true;
   late bool _srcMirrored = widget.sourceMirrored;
 
-  bool _exporting = false;
-  int _progress = 0;
-  String? _savedWhere;
-  String? _exportPath;
+  /// 视频里显示"原视频""我的录像"标签（OPT-01），记住用户的选择。
+  bool _labels = true;
 
-  /// 合成视频里显示标签（OPT-01），记住用户的选择。
-  bool _exportLabels = true;
+  /// 编码器支持 1080×1920；不支持或合成失败过就用 720×1280。
+  bool _fullHd = true;
+
+  // ------------------------------------------------------------ 合成状态
+
+  bool _composing = false;
+  int _progress = 0;
+
+  /// 设置改了、还没按新设置合成好（这时不能保存，免得存成旧的）。
+  bool _dirty = false;
+  Timer? _debounce;
+
+  /// 每次开始合成加一；旧的合成结果回来时发现不是最新的就丢掉。
+  int _generation = 0;
+
+  /// 合成用的临时文件，离开页面时全部删掉。
+  final Set<String> _tempFiles = {};
+
+  bool _saving = false;
+  String? _savedWhere;
+
+  /// 改完设置停手这么久再合成，连续点 +/− 时不会每下都合成。
+  static const Duration _debounceDelay = Duration(milliseconds: 700);
 
   @override
   void initState() {
     super.initState();
     _init();
-    Store.loadExportLabels().then((v) {
-      if (mounted) setState(() => _exportLabels = v);
-    });
   }
 
   @override
   void dispose() {
-    _sync?.cancel();
-    if (_exporting) NativeBridge.cancelStackExport();
-    _src.dispose();
-    _rec.dispose();
-    _t.dispose();
+    _debounce?.cancel();
+    if (_composing) NativeBridge.cancelStackExport();
+    _player?.dispose();
     // 录像和合成的临时文件不留在手机里；存到相册的那份不受影响。
     _deleteQuietly(widget.recordingPath);
-    if (_exportPath case final p?) _deleteQuietly(p);
+    for (final p in _tempFiles) {
+      _deleteQuietly(p);
+    }
     super.dispose();
   }
 
@@ -107,51 +114,237 @@ class _ComparePageState extends State<ComparePage> {
 
   Future<void> _init() async {
     try {
-      await Future.wait([_src.initialize(), _rec.initialize()]);
-      await _src.setPlaybackSpeed(widget.speed);
-      await _src.setLooping(false);
-      await _rec.setLooping(false);
-      await _rec.setVolume(0);
-      _timing = CompareTiming(
+      // 只需要录像的时长，读完就关掉，不占解码器。
+      final probe = VideoPlayerController.file(File(widget.recordingPath));
+      final Duration recDuration;
+      try {
+        await probe.initialize();
+        recDuration = probe.value.duration;
+      } finally {
+        await probe.dispose();
+      }
+      final timing = CompareTiming(
         sourceStart: widget.sourceStart,
         sourceEnd: widget.sourceEnd,
         speed: widget.speed,
-        recordingDuration: _rec.value.duration,
+        recordingDuration: recDuration,
         lead: widget.recordingLead,
       );
-      if (_length <= Duration.zero) throw Exception('录像太短');
-      await _seek(Duration.zero);
+      if (timing.length <= Duration.zero) throw Exception('录像太短');
+      final results = await Future.wait([
+        NativeBridge.canEncode(1080, 1920),
+        Store.loadExportLabels(),
+      ]);
       if (!mounted) return;
-      setState(() => _ready = true);
+      setState(() {
+        _timing = timing;
+        _fullHd = results[0];
+        _labels = results[1];
+      });
+      await _compose();
     } catch (e) {
       if (mounted) setState(() => _error = '打不开录像：$e');
     }
   }
 
-  // ------------------------------------------------------------ 同步播放
+  // ------------------------------------------------------------ 合成
 
-  Duration _srcAt(Duration t) => _timing.srcAt(t);
-
-  Future<void> _seek(Duration t) async {
-    if (t < Duration.zero) t = Duration.zero;
-    if (t > _length) t = _length;
-    _t.value = t;
-    await Future.wait([_src.seekTo(_srcAt(t)), _rec.seekTo(_timing.recAt(t))]);
+  /// 设置改了：先暂停，停手一会儿后按新设置重新合成。
+  void _settingsChanged() {
+    _player?.pause();
+    setState(() {
+      _dirty = true;
+      _savedWhere = null;
+    });
+    _debounce?.cancel();
+    _debounce = Timer(_debounceDelay, _compose);
   }
 
-  /// 手动微调对齐，停在当前画面上方便对照。
-  Future<void> _nudgeOffset(Duration delta) async {
+  /// 按当前设置合成，合成好就换成新视频播放，保持原来的进度。
+  Future<void> _compose() async {
+    _debounce?.cancel();
+    final timing = _timing;
+    if (timing == null) return;
+    final gen = ++_generation;
+    if (_composing) await NativeBridge.cancelStackExport();
+    if (!mounted || gen != _generation) return;
+    setState(() {
+      _composing = true;
+      _progress = 0;
+      _dirty = false;
+    });
+
+    final dir = await getTemporaryDirectory();
+    final out = '${dir.path}/compare_${DateTime.now().microsecondsSinceEpoch}.mp4';
+    _tempFiles.add(out);
+    try {
+      try {
+        await _export(timing, out, _fullHd, gen);
+      } on StackExportCancelled {
+        rethrow;
+      } catch (_) {
+        // 有的手机声称支持 1080×1920 却编不出来，降到 720×1280 再试一次。
+        if (!_fullHd || !mounted || gen != _generation) rethrow;
+        _fullHd = false;
+        if (mounted) setState(() => _progress = 0);
+        await _export(timing, out, false, gen);
+      }
+    } on StackExportCancelled {
+      // 被更新的一次合成取代了，或者离开了页面。
+      _deleteQuietly(out);
+      return;
+    } catch (e) {
+      _deleteQuietly(out);
+      if (!mounted || gen != _generation) return;
+      setState(() {
+        _composing = false;
+        if (_player == null) {
+          _error = e.toString().replaceFirst('Exception: ', '');
+        }
+      });
+      if (_player != null) _toast(e.toString().replaceFirst('Exception: ', ''));
+      return;
+    }
+    if (!mounted || gen != _generation) {
+      _deleteQuietly(out);
+      return;
+    }
+
+    final next = VideoPlayerController.file(File(out));
+    try {
+      await next.initialize();
+      await next.setLooping(false);
+    } catch (e) {
+      await next.dispose();
+      _deleteQuietly(out);
+      if (mounted && gen == _generation) {
+        setState(() {
+          _composing = false;
+          _error ??= _player == null ? '合成的视频打不开：$e' : null;
+        });
+      }
+      return;
+    }
+    if (!mounted || gen != _generation) {
+      await next.dispose();
+      _deleteQuietly(out);
+      return;
+    }
+    final old = _player;
+    final oldPath = _playerPath;
+    final keep = old?.value.position;
+    if (keep != null && keep < next.value.duration) await next.seekTo(keep);
+    if (!mounted || gen != _generation) {
+      await next.dispose();
+      _deleteQuietly(out);
+      return;
+    }
+    setState(() {
+      _player = next;
+      _playerPath = out;
+      _composing = false;
+    });
+    await old?.dispose();
+    if (oldPath != null) {
+      _deleteQuietly(oldPath);
+      _tempFiles.remove(oldPath);
+    }
+  }
+
+  Future<void> _export(
+    CompareTiming timing,
+    String out,
+    bool fullHd,
+    int gen,
+  ) {
+    // 和保存到相册的是同一个视频：9:16 竖屏，上下等分，各自完整显示、居中。
+    final layout = stackLayout(16 / 9, 9 / 16, fullHd: fullHd);
+    final length = timing.length;
+    return NativeBridge.stackExport(
+      source: widget.sourcePath,
+      sourceStart: timing.sourceFrom,
+      sourceEnd: timing.srcAt(length),
+      speed: widget.speed,
+      sourceMirror: _srcMirrored,
+      recording: widget.recordingPath,
+      recordingStart: timing.recordingStart,
+      recordingEnd: timing.recAt(length),
+      recordingMirror: _recMirrored,
+      width: layout.width,
+      half: layout.half,
+      divider: layout.divider,
+      labels: _labels,
+      out: out,
+      onProgress: (p) {
+        if (mounted && gen == _generation) setState(() => _progress = p);
+      },
+    );
+  }
+
+  // ------------------------------------------------------------ 保存
+
+  bool get _canSave =>
+      _player != null && _playerPath != null && !_composing && !_dirty;
+
+  Future<void> _save() async {
+    final path = _playerPath;
+    if (!_canSave || path == null || _saving) return;
+    setState(() => _saving = true);
+    try {
+      final where = await NativeBridge.saveToGallery(
+        path,
+        '舞蹈对比_${_stamp(DateTime.now())}.mp4',
+      );
+      if (!mounted) return;
+      setState(() => _savedWhere = where);
+      _toast('已保存到$where');
+    } catch (e) {
+      _toast('保存失败：${e.toString().replaceFirst('Exception: ', '')}');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  String _stamp(DateTime d) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${d.year}${two(d.month)}${two(d.day)}_'
+        '${two(d.hour)}${two(d.minute)}${two(d.second)}';
+  }
+
+  void _toast(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  // ------------------------------------------------------------ 播放
+
+  Future<void> _togglePlay() async {
+    final p = _player;
+    if (p == null) return;
+    if (p.value.isPlaying) {
+      await p.pause();
+      return;
+    }
+    if (p.value.position >= p.value.duration - const Duration(milliseconds: 100)) {
+      await p.seekTo(Duration.zero);
+    }
+    await p.play();
+  }
+
+  /// 手动微调对齐，改完自动重新合成。
+  void _nudgeOffset(Duration delta) {
+    final timing = _timing;
+    if (timing == null) return;
     var next = _offset + delta;
     if (next > _offsetMax) next = _offsetMax;
     if (next < -_offsetMax) next = -_offsetMax;
-    final timing = _timing.withLead(widget.recordingLead + next);
-    if (timing.length < const Duration(milliseconds: 500)) return;
-    await _pause();
-    setState(() {
-      _offset = next;
-      _timing = timing;
-    });
-    await _seek(_t.value);
+    final t = timing.withLead(widget.recordingLead + next);
+    if (t.length < const Duration(milliseconds: 500)) return;
+    _offset = next;
+    _timing = t;
+    _settingsChanged();
   }
 
   /// 正数表示录像跳过更多开头，画面里的动作整体提前。
@@ -161,213 +354,73 @@ class _ComparePageState extends State<ComparePage> {
     return '$sign${(ms.abs() / 1000).toStringAsFixed(2)} 秒';
   }
 
-  // 同步策略（BUG-01）：原视频带声音，是用户在跟的那一路，播放中从不跳转它；
-  // 只校正静音的录像——偏差明显时用固定速度慢慢追、追平就恢复，大偏差才跳转。
-  // 录像的速度尽量少改：每改一次播放器都会重置出帧节奏，改得勤录像就会卡。
-
-  /// 最近几次的偏差（录像实际位置 − 应在的位置）。
-  final List<Duration> _drifts = [];
-
-  /// 录像当前的播放速度（避免重复设置同一个值）。
-  double _recRate = 1.0;
-
-  /// 校正还没做完时跳过下一次检查。
-  bool _syncBusy = false;
-
-  /// 在这个时刻之前不判断偏差（刚开播、刚拖动、刚跳转，两路还没稳定）。
-  final Stopwatch _clock = Stopwatch()..start();
-  Duration _settleUntil = Duration.zero;
-
-  static const Duration _syncInterval = Duration(milliseconds: 100);
-  static const Duration _settleAfterPlay = Duration(milliseconds: 500);
-  static const Duration _settleAfterRecSeek = Duration(seconds: 1);
-
-  Future<void> _setRecRate(double rate) async {
-    if ((rate - _recRate).abs() < 0.001) return;
-    _recRate = rate;
-    await _rec.setPlaybackSpeed(rate);
-  }
-
-  Future<void> _play() async {
-    if (_t.value >= _length - const Duration(milliseconds: 100)) {
-      await _seek(Duration.zero);
-    }
-    await _setRecRate(1.0);
-    await Future.wait([_src.play(), _rec.play()]);
-    if (!mounted) return;
-    _settleUntil = _clock.elapsed + _settleAfterPlay;
-    _drifts.clear();
-    setState(() => _playing = true);
-    _sync?.cancel();
-    _sync = Timer.periodic(_syncInterval, (_) => _onTick());
-  }
-
-  Future<void> _pause() async {
-    _sync?.cancel();
-    await Future.wait([_src.pause(), _rec.pause()]);
-    await _setRecRate(1.0);
-    if (mounted) setState(() => _playing = false);
-  }
-
-  Future<void> _onTick() async {
-    if (!_playing || _syncBusy) return;
-    _syncBusy = true;
-    try {
-      // 实时位置，而不是插件每 100ms 才更新一次的缓存值。
-      final positions = await Future.wait([_src.position, _rec.position]);
-      if (!_playing || !mounted) return;
-      final srcPos = positions[0] ?? _src.value.position;
-      final recPos = positions[1] ?? _rec.value.position;
-
-      // 进度条和结束判定都按原视频算。
-      final t = _timing.tAtSource(srcPos);
-      _t.value = t < Duration.zero
-          ? Duration.zero
-          : (t > _length ? _length : t);
-      if (t >= _length || srcPos >= widget.sourceEnd) {
-        await _pause();
-        await _seek(Duration.zero);
-        return;
-      }
-
-      if (_clock.elapsed < _settleUntil) return;
-      final expected = _timing.recAt(t);
-      // 两路位置是分两次读的，单次读数有几十毫秒的抖动，取最近 3 次的中位数。
-      _drifts.add(recPos - expected);
-      if (_drifts.length > 3) _drifts.removeAt(0);
-      if (_drifts.length < 3) return;
-      switch (recordingCorrection(medianDrift(_drifts), currentRate: _recRate)) {
-        case SyncSetRate(:final rate):
-          await _setRecRate(rate);
-        case SyncSeek():
-          await _setRecRate(1.0);
-          await _rec.seekTo(expected);
-          _drifts.clear();
-          _settleUntil = _clock.elapsed + _settleAfterRecSeek;
-      }
-    } finally {
-      _syncBusy = false;
-    }
-  }
-
-  // ------------------------------------------------------------ 合成
-
-  Future<void> _export() async {
-    await _pause();
-    setState(() {
-      _exporting = true;
-      _progress = 0;
-    });
-    try {
-      final dir = await getTemporaryDirectory();
-      final stamp = DateTime.now();
-      final out = '${dir.path}/stack_${stamp.millisecondsSinceEpoch}.mp4';
-      _exportPath = out;
-      Future<void> run(bool fullHd) {
-        // 和对比页一样：9:16 竖屏，上下等分，各自完整显示、居中。
-        final layout = stackLayout(
-          _src.value.aspectRatio,
-          _rec.value.aspectRatio,
-          fullHd: fullHd,
-        );
-        return NativeBridge.stackExport(
-          source: widget.sourcePath,
-          sourceStart: _timing.sourceFrom,
-          sourceEnd: _srcAt(_length),
-          speed: widget.speed,
-          sourceMirror: _srcMirrored,
-          recording: widget.recordingPath,
-          recordingStart: _timing.recordingStart,
-          recordingEnd: _timing.recAt(_length),
-          recordingMirror: _recMirrored,
-          width: layout.width,
-          half: layout.half,
-          divider: layout.divider,
-          labels: _exportLabels,
-          out: out,
-          onProgress: (p) {
-            if (mounted) setState(() => _progress = p);
-          },
-        );
-      }
-
-      final fullHd = await NativeBridge.canEncode(1080, 1920);
-      try {
-        await run(fullHd);
-      } on StackExportCancelled {
-        rethrow;
-      } catch (_) {
-        // 有的手机声称支持 1080×1920 却编不出来，降到 720×1280 再试一次。
-        if (!fullHd || !mounted || !_exporting) rethrow;
-        setState(() => _progress = 0);
-        await run(false);
-      }
-      final where = await NativeBridge.saveToGallery(
-        out,
-        '舞蹈对比_${_stamp(stamp)}.mp4',
-      );
-      if (!mounted) return;
-      setState(() => _savedWhere = where);
-      ScaffoldMessenger.of(context)
-          .showSnackBar(SnackBar(content: Text('已保存到$where')));
-    } on StackExportCancelled {
-      // 用户点了取消
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
-      );
-    } finally {
-      if (mounted) setState(() => _exporting = false);
-    }
-  }
-
-  Future<void> _cancelExport() => NativeBridge.cancelStackExport();
-
-  String _stamp(DateTime d) {
-    String two(int v) => v.toString().padLeft(2, '0');
-    return '${d.year}${two(d.month)}${two(d.day)}_'
-        '${two(d.hour)}${two(d.minute)}${two(d.second)}';
-  }
-
   // ------------------------------------------------------------ 界面
 
   @override
   Widget build(BuildContext context) {
-    return PopScope(
-      canPop: !_exporting,
-      child: Scaffold(
-        appBar: AppBar(title: const Text('对比')),
-        body: _error != null
-            ? Center(
-                child: Padding(
-                  padding: const EdgeInsets.all(32),
-                  child: Text(_error!, textAlign: TextAlign.center),
+    final player = _player;
+    return Scaffold(
+      appBar: AppBar(title: const Text('对比')),
+      body: _error != null
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(32),
+                child: Text(_error!, textAlign: TextAlign.center),
+              ),
+            )
+          : Column(
+              children: [
+                Expanded(
+                  child: player == null
+                      ? _firstComposeView()
+                      : _videoView(player),
                 ),
-              )
-            : !_ready
-            ? const Center(child: CircularProgressIndicator())
-            : Stack(
+                if (player != null) _controls(player),
+              ],
+            ),
+    );
+  }
+
+  /// 第一次合成时：还没有视频可播。
+  Widget _firstComposeView() {
+    final theme = Theme.of(context);
+    return ColoredBox(
+      color: Colors.black,
+      child: Center(
+        child: Card(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: SizedBox(
+              width: 260,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Column(
-                    children: [
-                      Expanded(child: _videoBox(_src, _srcMirrored, '原视频')),
-                      const SizedBox(height: 2),
-                      Expanded(child: _videoBox(_rec, _recMirrored, '我的录像')),
-                      _controls(),
-                    ],
+                  Text(
+                    _timing == null ? '正在准备' : '正在生成对比视频 $_progress%',
+                    style: theme.textTheme.titleMedium,
                   ),
-                  if (_exporting) _exportOverlay(),
+                  const SizedBox(height: 14),
+                  LinearProgressIndicator(
+                    value: _timing == null ? null : _progress / 100,
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    '先把原视频和录像合成一个视频再播放，两路画面完全同步、不会卡。',
+                    style: theme.textTheme.bodySmall,
+                  ),
                 ],
               ),
+            ),
+          ),
+        ),
       ),
     );
   }
 
-  Widget _videoBox(VideoPlayerController c, bool mirrored, String label) {
-    final aspect = c.value.aspectRatio;
+  Widget _videoView(VideoPlayerController player) {
+    final aspect = player.value.aspectRatio;
     return GestureDetector(
-      onTap: _playing ? _pause : _play,
+      onTap: _togglePlay,
       child: ColoredBox(
         color: Colors.black,
         child: Stack(
@@ -375,40 +428,44 @@ class _ComparePageState extends State<ComparePage> {
           children: [
             Center(
               child: AspectRatio(
-                aspectRatio: aspect > 0 ? aspect : 16 / 9,
-                child: Transform.flip(flipX: mirrored, child: VideoPlayer(c)),
+                aspectRatio: aspect > 0 ? aspect : 9 / 16,
+                child: VideoPlayer(player),
               ),
             ),
-            Positioned(
-              left: 10,
-              top: 8,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.55),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 4,
-                  ),
-                  child: Text(
-                    label,
-                    style: const TextStyle(color: Colors.white, fontSize: 13),
+            if (_composing || _dirty)
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                child: ColoredBox(
+                  color: Colors.black.withValues(alpha: 0.7),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 8),
+                        child: Text(
+                          _composing ? '正在按新设置更新画面 $_progress%' : '停手后更新画面…',
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                      ),
+                      LinearProgressIndicator(
+                        value: _composing ? _progress / 100 : null,
+                        minHeight: 3,
+                      ),
+                    ],
                   ),
                 ),
               ),
-            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _controls() {
+  Widget _controls(VideoPlayerController player) {
     final theme = Theme.of(context);
     final skin = SkinScope.of(context);
-    final ms = _length.inMilliseconds.toDouble();
     return SafeArea(
       top: false,
       child: Padding(
@@ -416,46 +473,57 @@ class _ComparePageState extends State<ComparePage> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            ValueListenableBuilder<Duration>(
-              valueListenable: _t,
-              builder: (context, t, _) => Row(
-                children: [
-                  IconButton.filled(
-                    iconSize: 32,
-                    icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
-                    tooltip: _playing ? '暂停' : '一起播放',
-                    onPressed: _playing ? _pause : _play,
-                  ),
-                  Expanded(
-                    child: Slider(
-                      value: t.inMilliseconds.clamp(0, ms).toDouble(),
-                      max: ms,
-                      onChangeStart: (_) => _pause(),
-                      onChanged: (v) =>
-                          _seek(Duration(milliseconds: v.round())),
+            ValueListenableBuilder<VideoPlayerValue>(
+              valueListenable: player,
+              builder: (context, v, _) {
+                final ms = v.duration.inMilliseconds.toDouble();
+                return Row(
+                  children: [
+                    IconButton.filled(
+                      iconSize: 32,
+                      icon: Icon(v.isPlaying ? Icons.pause : Icons.play_arrow),
+                      tooltip: v.isPlaying ? '暂停' : '播放',
+                      onPressed: _togglePlay,
                     ),
-                  ),
-                  Text(
-                    '${formatTime(t)} / ${formatTime(_length)}',
-                    style: theme.textTheme.labelMedium?.copyWith(
-                      fontFeatures: const [FontFeature.tabularFigures()],
+                    Expanded(
+                      child: Slider(
+                        value: v.position.inMilliseconds
+                            .clamp(0, ms > 0 ? ms : 0)
+                            .toDouble(),
+                        max: ms > 0 ? ms : 1,
+                        onChangeStart: (_) => player.pause(),
+                        onChanged: (x) =>
+                            player.seekTo(Duration(milliseconds: x.round())),
+                      ),
                     ),
-                  ),
-                ],
-              ),
+                    Text(
+                      '${formatTime(v.position)} / ${formatTime(v.duration)}',
+                      style: theme.textTheme.labelMedium?.copyWith(
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                );
+              },
             ),
             Row(
               children: [
                 FilterChip(
                   label: const Text('原视频镜像'),
                   selected: _srcMirrored,
-                  onSelected: (v) => setState(() => _srcMirrored = v),
+                  onSelected: (v) {
+                    _srcMirrored = v;
+                    _settingsChanged();
+                  },
                 ),
                 const SizedBox(width: 8),
                 FilterChip(
                   label: const Text('录像镜像'),
                   selected: _recMirrored,
-                  onSelected: (v) => setState(() => _recMirrored = v),
+                  onSelected: (v) {
+                    _recMirrored = v;
+                    _settingsChanged();
+                  },
                 ),
                 const Spacer(),
                 TextButton.icon(
@@ -480,9 +548,7 @@ class _ComparePageState extends State<ComparePage> {
                 IconButton(
                   icon: const Icon(Icons.remove),
                   tooltip: '录像往后挪 0.04 秒',
-                  onPressed: _exporting
-                      ? null
-                      : () => _nudgeOffset(-_offsetStep),
+                  onPressed: () => _nudgeOffset(-_offsetStep),
                 ),
                 GestureDetector(
                   onLongPress: _offset == Duration.zero
@@ -502,9 +568,7 @@ class _ComparePageState extends State<ComparePage> {
                 IconButton(
                   icon: const Icon(Icons.add),
                   tooltip: '录像往前挪 0.04 秒',
-                  onPressed: _exporting
-                      ? null
-                      : () => _nudgeOffset(_offsetStep),
+                  onPressed: () => _nudgeOffset(_offsetStep),
                 ),
               ],
             ),
@@ -512,7 +576,7 @@ class _ComparePageState extends State<ComparePage> {
               children: [
                 Expanded(
                   child: Text(
-                    '保存的视频和上面看到的画面一致',
+                    '保存的视频就是上面播放的这个',
                     style: theme.textTheme.bodySmall?.copyWith(
                       color: skin.muted,
                     ),
@@ -520,22 +584,25 @@ class _ComparePageState extends State<ComparePage> {
                 ),
                 Text('在视频里显示标签', style: theme.textTheme.bodySmall),
                 Switch(
-                  value: _exportLabels,
-                  onChanged: _exporting
-                      ? null
-                      : (v) {
-                          setState(() => _exportLabels = v);
-                          Store.saveExportLabels(v);
-                        },
+                  value: _labels,
+                  onChanged: (v) {
+                    _labels = v;
+                    Store.saveExportLabels(v);
+                    _settingsChanged();
+                  },
                 ),
               ],
             ),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
-                onPressed: _exporting ? null : _export,
+                onPressed: _canSave && !_saving ? _save : null,
                 icon: Icon(_savedWhere == null ? Icons.download : Icons.check),
-                label: Text(_savedWhere == null ? '合成上下视频，保存到相册' : '已保存，再存一份'),
+                label: Text(
+                  _composing || _dirty
+                      ? '正在更新画面…'
+                      : (_savedWhere == null ? '保存到相册' : '已保存，再存一份'),
+                ),
                 style: FilledButton.styleFrom(
                   padding: const EdgeInsets.symmetric(vertical: 14),
                 ),
@@ -550,46 +617,6 @@ class _ComparePageState extends State<ComparePage> {
                 ),
               ),
           ],
-        ),
-      ),
-    );
-  }
-
-  Widget _exportOverlay() {
-    final theme = Theme.of(context);
-    return Positioned.fill(
-      child: ColoredBox(
-        color: Colors.black54,
-        child: Center(
-          child: Card(
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: SizedBox(
-                width: 260,
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      '正在合成 $_progress%',
-                      style: theme.textTheme.titleMedium,
-                    ),
-                    const SizedBox(height: 14),
-                    LinearProgressIndicator(value: _progress / 100),
-                    const SizedBox(height: 10),
-                    Text(
-                      '上面原视频、下面录像，声音用原视频的。',
-                      style: theme.textTheme.bodySmall,
-                    ),
-                    const SizedBox(height: 8),
-                    TextButton(
-                      onPressed: _cancelExport,
-                      child: const Text('取消'),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
         ),
       ),
     );
