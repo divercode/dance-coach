@@ -96,30 +96,45 @@ class SyncSeek extends SyncAction {
   String toString() => 'SyncSeek()';
 }
 
-/// 偏差在这个范围内算对齐。
-const Duration kSyncDeadZone = Duration(milliseconds: 40);
+// 同步策略：录像的播放速度尽量少改。安卓播放器每改一次速度都会重置出帧节奏，
+// 频繁改（例如每 0.1 秒按偏差改一次）会让录像一顿一顿的。所以：
+// 偏差小于 [kSyncStartThreshold] 就不管；超过了用固定的 [kSyncAdjust] 快/慢一点追，
+// 追到 [kSyncStopThreshold] 以内（或追过头）再改回 1×。一次校正只改两次速度。
+
+/// 偏差超过这个值才开始校正（两帧多一点，看不出来）。
+const Duration kSyncStartThreshold = Duration(milliseconds: 80);
+
+/// 校正中，偏差回到这个范围内就停。
+const Duration kSyncStopThreshold = Duration(milliseconds: 20);
 
 /// 偏差超过这个值就跳转，不再靠调速追。
 const Duration kSyncSeekThreshold = Duration(milliseconds: 500);
 
-/// 每差 1 秒速度调整多少（0.5 即差 100ms 调 5%）。
-const double kSyncGain = 0.5;
+/// 校正时快慢多少（5%，看不出来，80ms 约 1.6 秒追平）。
+const double kSyncAdjust = 0.05;
 
-/// 调速上限：最多快慢 10%。
-const double kSyncMaxAdjust = 0.10;
-
-/// 按偏差决定怎么校正录像。[drift] = 录像实际位置 − 录像应在的位置；
-/// 正数表示录像超前，要放慢。
-SyncAction recordingCorrection(Duration drift) {
+/// 按偏差和录像当前速度决定怎么校正。[drift] = 录像实际位置 − 录像应在的位置；
+/// 正数表示录像超前，要放慢。返回的速度和 [currentRate] 相同就表示不用改。
+SyncAction recordingCorrection(Duration drift, {double currentRate = 1.0}) {
   final abs = drift.abs();
-  if (abs <= kSyncDeadZone) return const SyncSetRate(1.0);
   if (abs > kSyncSeekThreshold) return const SyncSeek();
-  final seconds = drift.inMicroseconds / 1e6;
-  final rate = (1 - seconds * kSyncGain)
-      .clamp(1 - kSyncMaxAdjust, 1 + kSyncMaxAdjust)
-      .toDouble();
-  // 保留三位小数，避免浮点尾巴导致反复设置同一个速度。
-  return SyncSetRate((rate * 1000).round() / 1000);
+  final correcting = (currentRate - 1.0).abs() > 0.001;
+  if (!correcting) {
+    if (abs <= kSyncStartThreshold) return const SyncSetRate(1.0);
+    return SyncSetRate(drift.isNegative ? 1 + kSyncAdjust : 1 - kSyncAdjust);
+  }
+  // 正在追：追平了，或者追过头了（放慢时录像已经落后，加快时已经超前），就恢复。
+  final slowingDown = currentRate < 1.0;
+  final overshot = slowingDown ? drift.isNegative : drift > Duration.zero;
+  if (abs <= kSyncStopThreshold || overshot) return const SyncSetRate(1.0);
+  return SyncSetRate(currentRate);
+}
+
+/// 取最近几次偏差的中位数，去掉单次读数的抖动。
+Duration medianDrift(List<Duration> samples) {
+  if (samples.isEmpty) return Duration.zero;
+  final sorted = [...samples]..sort();
+  return sorted[sorted.length ~/ 2];
 }
 
 /// 画面里的一块区域（像素，左上角为原点）。

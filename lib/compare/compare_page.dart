@@ -162,7 +162,11 @@ class _ComparePageState extends State<ComparePage> {
   }
 
   // 同步策略（BUG-01）：原视频带声音，是用户在跟的那一路，播放中从不跳转它；
-  // 只校正静音的录像——小偏差调速慢慢追，大偏差才跳转。
+  // 只校正静音的录像——偏差明显时用固定速度慢慢追、追平就恢复，大偏差才跳转。
+  // 录像的速度尽量少改：每改一次播放器都会重置出帧节奏，改得勤录像就会卡。
+
+  /// 最近几次的偏差（录像实际位置 − 应在的位置）。
+  final List<Duration> _drifts = [];
 
   /// 录像当前的播放速度（避免重复设置同一个值）。
   double _recRate = 1.0;
@@ -192,6 +196,7 @@ class _ComparePageState extends State<ComparePage> {
     await Future.wait([_src.play(), _rec.play()]);
     if (!mounted) return;
     _settleUntil = _clock.elapsed + _settleAfterPlay;
+    _drifts.clear();
     setState(() => _playing = true);
     _sync?.cancel();
     _sync = Timer.periodic(_syncInterval, (_) => _onTick());
@@ -227,12 +232,17 @@ class _ComparePageState extends State<ComparePage> {
 
       if (_clock.elapsed < _settleUntil) return;
       final expected = _timing.recAt(t);
-      switch (recordingCorrection(recPos - expected)) {
+      // 两路位置是分两次读的，单次读数有几十毫秒的抖动，取最近 3 次的中位数。
+      _drifts.add(recPos - expected);
+      if (_drifts.length > 3) _drifts.removeAt(0);
+      if (_drifts.length < 3) return;
+      switch (recordingCorrection(medianDrift(_drifts), currentRate: _recRate)) {
         case SyncSetRate(:final rate):
           await _setRecRate(rate);
         case SyncSeek():
           await _setRecRate(1.0);
           await _rec.seekTo(expected);
+          _drifts.clear();
           _settleUntil = _clock.elapsed + _settleAfterRecSeek;
       }
     } finally {
