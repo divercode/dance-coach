@@ -9,6 +9,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../beat/beat_grid.dart';
+import '../beat/beat_widgets.dart';
+import '../beat/metronome.dart';
 import '../compare/record_page.dart';
 import '../models.dart';
 import '../native_bridge.dart';
@@ -56,14 +59,29 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _chromeVisible = true;
   Timer? _hideTimer;
 
+  /// 节拍网格、节拍器（FEAT-01）。
+  final BeatController _beat = BeatController();
+  final ClickSound _click = ClickSound();
+  late final MetronomeDriver _metro = MetronomeDriver(_click);
+  MetronomeSettings? _savedMetronome;
+
+  /// 正在跟拍：下方控件换成敲击面板。
+  bool _tapAlong = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     // 只在倒计时、休息、播放时逐帧驱动引擎，空闲时停掉省电。
-    _ticker = createTicker((_) => _engine?.tick(_clock.elapsed));
+    _ticker = createTicker((_) => _onFrame());
     WakelockPlus.enable().catchError((Object _) {});
     _sound.init();
+    _click.init();
+    Store.loadMetronome().then((s) {
+      _savedMetronome = s;
+      _beat.loadSettings(s);
+    });
+    _beat.addListener(_onBeatChanged);
     _restoreLastVideo();
     NativeBridge.onSharedText(_openBili);
     NativeBridge.takeSharedText().then((text) {
@@ -81,6 +99,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     _controller?.dispose();
     _zoom.dispose();
     _sound.dispose();
+    _metro.dispose();
+    _click.dispose();
+    _beat.removeListener(_onBeatChanged);
+    _beat.dispose();
     _hideTimer?.cancel();
     if (_fullscreen) _restoreSystemUi();
     WakelockPlus.disable().catchError((Object _) {});
@@ -210,13 +232,16 @@ class _PlayerScreenState extends State<PlayerScreen>
           b: saved.b,
           config: saved.config,
           loopEnabled: saved.loopEnabled,
-          bpm: saved.bpm,
+          bpm: saved.beatGrid?.bpm ?? saved.bpm,
         );
       }
       engine.addListener(_onEngineChanged);
+      _metro.reset();
       setState(() {
+        _tapAlong = false;
         _controller = controller;
         _engine = engine;
+        _beat.load(saved?.beatGrid, legacy: saved?.beatGridLegacy ?? false);
         _videoKey = key;
         _videoPath = path;
         _segments = segments;
@@ -242,6 +267,22 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   // ------------------------------------------------------------ 驱动和自动保存
 
+  /// 每帧：驱动引擎，节拍器按视频位置打拍子。
+  void _onFrame() {
+    final engine = _engine;
+    if (engine == null) return;
+    final wall = _clock.elapsed;
+    engine.tick(wall);
+    _metro.onFrame(
+      grid: _beat.grid,
+      settings: _beat.settings,
+      position: engine.positionNow,
+      speed: engine.currentSpeed,
+      playing: engine.phase == PracticePhase.playing,
+      wall: wall,
+    );
+  }
+
   /// 引擎状态变了：需要时开关逐帧驱动，并安排自动保存。
   void _onEngineChanged() {
     final engine = _engine;
@@ -251,7 +292,46 @@ class _PlayerScreenState extends State<PlayerScreen>
     } else if (_ticker.isActive) {
       _ticker.stop();
     }
+    // 暂停、倒计时、休息时不响，已经排好的那一声也取消。
+    if (engine.phase != PracticePhase.playing) _metro.reset();
     _scheduleSave();
+  }
+
+  /// 节拍网格或节拍器设置变了：同步给按拍倒计时，保存。
+  void _onBeatChanged() {
+    final engine = _engine;
+    final bpm = _beat.grid?.bpm;
+    if (engine != null && engine.bpm != bpm) engine.setBpm(bpm);
+    final s = _beat.settings;
+    if (_savedMetronome != null && s != _savedMetronome) {
+      _savedMetronome = s;
+      Store.saveMetronome(s);
+    }
+    _scheduleSave();
+  }
+
+  void _toggleMetronome() {
+    if (_beat.grid == null) {
+      _toast('先设置节拍');
+      _showSettings();
+      return;
+    }
+    final s = _beat.settings;
+    _beat.updateSettings(s.copyWith(enabled: !s.enabled));
+    _toast(s.enabled ? '节拍器已关' : '节拍器已开');
+  }
+
+  Future<void> _startTapAlong() async {
+    if (_engine == null) return;
+    if (_fullscreen) await _exitFullscreen();
+    if (!mounted) return;
+    setState(() => _tapAlong = true);
+  }
+
+  void _finishTapAlong(BeatGrid grid) {
+    _beat.setGrid(grid);
+    setState(() => _tapAlong = false);
+    _toast('节拍已设置：BPM ${grid.bpm.toStringAsFixed(1)}');
   }
 
   /// 当前要保存的状态（JSON 字符串，用来判断有没有变化）。
@@ -265,7 +345,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         config: engine.config,
         loopEnabled: engine.loopEnabled,
         mirrored: _mirrored,
-        bpm: engine.bpm,
+        bpm: _beat.grid?.bpm ?? engine.bpm,
+        beatGrid: _beat.grid,
+        beatGridLegacy: _beat.legacy,
       ).toJson(),
     );
   }
@@ -439,7 +521,14 @@ class _PlayerScreenState extends State<PlayerScreen>
         maxChildSize: 0.92,
         builder: (context, scroll) => PrimaryScrollController(
           controller: scroll,
-          child: SettingsSheet(engine: engine),
+          child: SettingsSheet(
+            engine: engine,
+            beat: _beat,
+            onStartTapAlong: () {
+              Navigator.pop(context);
+              _startTapAlong();
+            },
+          ),
         ),
       ),
     );
@@ -586,6 +675,8 @@ class _PlayerScreenState extends State<PlayerScreen>
           const SizedBox(width: 12),
           if (_loopLabel(engine, skin) case final label?) SkinBadge(label),
           const Spacer(),
+          _metronomeButton(),
+          const SizedBox(width: 8),
           SkinOverlayButton(
             icon: Icons.flip,
             tooltip: _mirrored ? '取消镜像' : '镜像',
@@ -695,6 +786,18 @@ class _PlayerScreenState extends State<PlayerScreen>
         children: [
           _videoSurface(controller, onTap: _toggleChrome),
           ..._phaseOverlays(engine, skin),
+          if (_beatBadge(engine, compact: !_chromeVisible) case final badge?)
+            SafeArea(
+              child: AnimatedPadding(
+                duration: const Duration(milliseconds: 200),
+                // 控件显示时让到顶栏下面，隐藏后贴到角上。
+                padding: EdgeInsets.only(
+                  left: 16,
+                  top: _chromeVisible ? 72 : 12,
+                ),
+                child: Align(alignment: Alignment.topLeft, child: badge),
+              ),
+            ),
           IgnorePointer(
             ignoring: !_chromeVisible,
             child: AnimatedOpacity(
@@ -717,6 +820,20 @@ class _PlayerScreenState extends State<PlayerScreen>
         ],
       ),
     );
+  }
+
+  Widget _metronomeButton() => SkinOverlayButton(
+    icon: Icons.music_note,
+    tooltip: _beat.active ? '关闭节拍器' : '打开节拍器',
+    active: _beat.active,
+    onPressed: _toggleMetronome,
+  );
+
+  /// 画面上的当前拍；没有节拍网格或关了显示时为 null。
+  Widget? _beatBadge(PracticeEngine engine, {bool compact = false}) {
+    final grid = _beat.grid;
+    if (grid == null || !_beat.settings.showBeat) return null;
+    return BeatBadge(grid: grid, position: engine.position, compact: compact);
   }
 
   (IconData, String) _playIcon(PracticeEngine engine) => switch (engine.phase) {
@@ -745,7 +862,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         child: Scaffold(
           backgroundColor: Colors.black,
           body: ListenableBuilder(
-            listenable: engine,
+            listenable: Listenable.merge([engine, _beat]),
             builder: (context, _) => _fullscreenView(engine, controller),
           ),
         ),
@@ -755,11 +872,18 @@ class _PlayerScreenState extends State<PlayerScreen>
       body: SkinBackdrop(
         child: SafeArea(
           child: ListenableBuilder(
-            listenable: engine,
+            listenable: Listenable.merge([engine, _beat]),
             builder: (context, _) => OrientationBuilder(
               builder: (context, orientation) {
                 final video = _videoArea(engine, controller);
-                final controls = _controls(engine);
+                final controls = _tapAlong
+                    ? TapAlongPanel(
+                        engine: engine,
+                        beatsPerBar: _beat.grid?.beatsPerBar ?? 8,
+                        onDone: _finishTapAlong,
+                        onCancel: () => setState(() => _tapAlong = false),
+                      )
+                    : _controls(engine);
                 if (orientation == Orientation.landscape) {
                   return Row(
                     children: [
@@ -921,11 +1045,15 @@ class _PlayerScreenState extends State<PlayerScreen>
               bottom: 12,
               child: IgnorePointer(child: SkinBadge('已镜像', small: true)),
             ),
+          if (_beatBadge(engine) case final badge?)
+            Positioned(left: 12, top: 60, child: badge),
           Positioned(
             right: 8,
             bottom: 8,
             child: Row(
               children: [
+                _metronomeButton(),
+                const SizedBox(width: 8),
                 SkinOverlayButton(
                   icon: Icons.videocam_outlined,
                   tooltip: '录制对比',

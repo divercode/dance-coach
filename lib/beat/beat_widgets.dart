@@ -1,0 +1,530 @@
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../practice_engine.dart';
+import '../skin/skin.dart';
+import 'beat_grid.dart';
+import 'metronome.dart';
+
+/// 画面上的当前拍："第 3 个八拍 · 5"，"1"高亮。
+class BeatBadge extends StatelessWidget {
+  const BeatBadge({
+    super.key,
+    required this.grid,
+    required this.position,
+    this.compact = false,
+  });
+
+  final BeatGrid grid;
+  final ValueListenable<Duration> position;
+
+  /// 全屏控件隐藏时：缩小、半透明。
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) {
+    final skin = SkinScope.of(context);
+    return IgnorePointer(
+      child: ValueListenableBuilder<Duration>(
+        valueListenable: position,
+        builder: (context, pos, _) {
+          final b = grid.at(pos);
+          final one = b.number == 1;
+          final groupName = grid.beatsPerBar == 8 ? '八拍' : '四拍';
+          final numberStyle = TextStyle(
+            color: one ? Colors.black : Colors.white,
+            fontSize: compact ? 22 : 34,
+            height: 1,
+            fontWeight: FontWeight.w900,
+            fontFamily: skin.displayFont,
+            fontFamilyFallback: skin.displayFallback,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          );
+          return Opacity(
+            opacity: compact ? 0.65 : 1,
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: Padding(
+                padding: EdgeInsets.fromLTRB(
+                  compact ? 6 : 8,
+                  compact ? 4 : 6,
+                  compact ? 10 : 12,
+                  compact ? 4 : 6,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: compact ? 32 : 46,
+                      height: compact ? 32 : 46,
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: one ? skin.colorB : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Text('${b.number}', style: numberStyle),
+                    ),
+                    if (b.bar >= 1) ...[
+                      const SizedBox(width: 8),
+                      Text(
+                        '第 ${b.bar} 个$groupName',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: compact ? 11 : 13,
+                          fontFamily: skin.displayFont,
+                          fontFamilyFallback: skin.displayFallback,
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// 跟拍设置：视频从当前位置播放，用户跟着音乐每拍敲一下。
+/// 每下记录的是视频位置，所以任何速度下得出的都是原速 BPM。
+class TapAlongPanel extends StatefulWidget {
+  const TapAlongPanel({
+    super.key,
+    required this.engine,
+    required this.beatsPerBar,
+    required this.onDone,
+    required this.onCancel,
+  });
+
+  final PracticeEngine engine;
+  final int beatsPerBar;
+  final ValueChanged<BeatGrid> onDone;
+  final VoidCallback onCancel;
+
+  @override
+  State<TapAlongPanel> createState() => _TapAlongPanelState();
+}
+
+class _TapAlongPanelState extends State<TapAlongPanel> {
+  final List<Duration> _taps = [];
+  final Stopwatch _wall = Stopwatch()..start();
+  Duration _lastTapWall = Duration.zero;
+  TapFit? _fit;
+
+  /// 用户点了 ×2 / ÷2 后的修正倍数。
+  double _factor = 1;
+  bool _flash = false;
+
+  static const Duration _newRoundGap = Duration(seconds: 3);
+
+  @override
+  void initState() {
+    super.initState();
+    widget.engine.playFree();
+  }
+
+  void _tap() {
+    final now = _wall.elapsed;
+    // 停了 3 秒以上再敲，算新的一轮。
+    if (_taps.isNotEmpty && now - _lastTapWall > _newRoundGap) {
+      _taps.clear();
+      _factor = 1;
+    }
+    _lastTapWall = now;
+    _taps.add(widget.engine.positionNow);
+    HapticFeedback.lightImpact();
+    setState(() {
+      _fit = fitTaps(_taps, beatsPerBar: widget.beatsPerBar);
+      _flash = true;
+    });
+    Future<void>.delayed(const Duration(milliseconds: 90), () {
+      if (mounted) setState(() => _flash = false);
+    });
+  }
+
+  BeatGrid? get _result {
+    final fit = _fit;
+    if (fit is! TapFitOk) return null;
+    if (_factor == 1) return fit.grid;
+    // ×2 / ÷2：起拍点不变，拍子变密或变稀。
+    return fit.grid.copyWith(bpm: (fit.grid.bpm * _factor * 10).round() / 10);
+  }
+
+  bool get _resultInRange {
+    final r = _result;
+    return r != null && r.bpm >= kMinBpm && r.bpm <= kMaxBpm;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final skin = SkinScope.of(context);
+    final fit = _fit;
+    final result = _result;
+    final String status;
+    if (_taps.isEmpty) {
+      status = '跟着音乐，每一拍点一下下面的大按钮';
+    } else if (fit is TapFitTooFew || _taps.length < kMinTaps) {
+      status = '已敲 ${_taps.length} 下，至少敲 $kMinTaps 下';
+    } else if (fit is TapFitUnstable) {
+      status = '节奏不稳定，停 3 秒后重新敲';
+    } else if (result != null && !_resultInRange) {
+      status = 'BPM ${result.bpm.toStringAsFixed(1)} 超出 40～240，'
+          '可能敲成了半拍或双拍，试试 ×2 或 ÷2';
+    } else if (result != null) {
+      final ok = fit as TapFitOk;
+      status = 'BPM ${result.bpm.toStringAsFixed(1)}　'
+          '已敲 ${_taps.length} 下'
+          '${ok.dropped > 0 ? '（${ok.dropped} 下敲偏了，已忽略）' : ''}';
+    } else {
+      status = '';
+    }
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text('跟拍设置节拍', style: theme.textTheme.titleMedium),
+          const SizedBox(height: 4),
+          Text(
+            status,
+            style: theme.textTheme.bodyMedium?.copyWith(color: skin.muted),
+          ),
+          const SizedBox(height: 10),
+          SizedBox(
+            height: 150,
+            child: Material(
+              color: _flash ? skin.primary : skin.primary.withValues(alpha: 0.18),
+              borderRadius: BorderRadius.circular(skin.radius + 6),
+              child: InkWell(
+                borderRadius: BorderRadius.circular(skin.radius + 6),
+                // 按下就记，比抬起更跟手。
+                onTapDown: (_) => _tap(),
+                child: Center(
+                  child: Text(
+                    _taps.isEmpty ? '敲这里' : '${_taps.length}',
+                    style: TextStyle(
+                      fontSize: 44,
+                      fontWeight: FontWeight.w900,
+                      color: _flash ? Colors.white : skin.primary,
+                      fontFamily: skin.displayFont,
+                      fontFamilyFallback: skin.displayFallback,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              OutlinedButton(
+                onPressed: fit is TapFitOk ? () => setState(() => _factor /= 2) : null,
+                child: const Text('÷2'),
+              ),
+              const SizedBox(width: 8),
+              OutlinedButton(
+                onPressed: fit is TapFitOk ? () => setState(() => _factor *= 2) : null,
+                child: const Text('×2'),
+              ),
+              const Spacer(),
+              TextButton(onPressed: widget.onCancel, child: const Text('取消')),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: _resultInRange && _taps.length >= kMinTaps
+                    ? () => widget.onDone(_result!)
+                    : null,
+                child: const Text('完成'),
+              ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Text(
+              '第一下敲在"1"上，之后的"1"会自动排好；不对也可以在设置里校准。'
+              '慢放时更容易敲准，结果仍是原速 BPM。',
+              style: theme.textTheme.bodySmall?.copyWith(color: skin.muted),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 设置面板里的"节拍"区域。
+class BeatSettingsSection extends StatelessWidget {
+  const BeatSettingsSection({
+    super.key,
+    required this.beat,
+    required this.engine,
+    required this.onStartTapAlong,
+  });
+
+  final BeatController beat;
+  final PracticeEngine engine;
+  final VoidCallback onStartTapAlong;
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: beat,
+      builder: (context, _) => _build(context),
+    );
+  }
+
+  Widget _build(BuildContext context) {
+    final theme = Theme.of(context);
+    final muted = theme.colorScheme.onSurfaceVariant;
+    final grid = beat.grid;
+    final s = beat.settings;
+    void setGrid(BeatGrid? g) {
+      if (g != null) beat.setGrid(g);
+    }
+
+    void setS(MetronomeSettings next) => beat.updateSettings(next);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                grid == null
+                    ? '未设置'
+                    : 'BPM ${grid.bpm.toStringAsFixed(1)} · '
+                          '${grid.beatsPerBar} 拍一组',
+                style: theme.textTheme.titleMedium,
+              ),
+            ),
+            if (grid != null)
+              TextButton(
+                onPressed: () => beat.setGrid(null),
+                child: const Text('清除'),
+              ),
+            const SizedBox(width: 4),
+            FilledButton.tonal(
+              onPressed: onStartTapAlong,
+              child: Text(grid == null ? '跟拍设置' : '重新跟拍'),
+            ),
+          ],
+        ),
+        if (grid == null)
+          _hint('播放时跟着音乐敲出拍子，就能打开节拍器、显示当前拍，按拍倒计时也会用它。', muted, theme)
+        else if (beat.legacy)
+          _hint('拍子位置可能不准（旧版本只记了 BPM），建议重新跟拍。', muted, theme),
+        if (grid != null) ...[
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 8,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              FilledButton.tonal(
+                onPressed: () => setGrid(grid.downbeatAt(engine.positionNow)),
+                child: const Text('这里是 1'),
+              ),
+              OutlinedButton(
+                onPressed: () => setGrid(grid.shiftOne(-1)),
+                child: const Text('1 往前挪一拍'),
+              ),
+              OutlinedButton(
+                onPressed: () => setGrid(grid.shiftOne(1)),
+                child: const Text('1 往后挪一拍'),
+              ),
+            ],
+          ),
+          _row(
+            'BPM',
+            [
+              _small('−1', () => setGrid(grid.withBpm(grid.bpm - 1))),
+              _small('−0.1', () => setGrid(grid.withBpm(grid.bpm - 0.1))),
+              TextButton(
+                onPressed: () => _editBpm(context, grid),
+                child: Text(grid.bpm.toStringAsFixed(1)),
+              ),
+              _small('+0.1', () => setGrid(grid.withBpm(grid.bpm + 0.1))),
+              _small('+1', () => setGrid(grid.withBpm(grid.bpm + 1))),
+            ],
+          ),
+          _row(
+            '拍子位置',
+            [
+              _small('−50ms', () => setGrid(grid.nudge(const Duration(milliseconds: -50)))),
+              _small('−10', () => setGrid(grid.nudge(const Duration(milliseconds: -10)))),
+              _small('+10', () => setGrid(grid.nudge(const Duration(milliseconds: 10)))),
+              _small('+50ms', () => setGrid(grid.nudge(const Duration(milliseconds: 50)))),
+            ],
+          ),
+          _row(
+            '每组',
+            [
+              ChoiceChip(
+                label: const Text('8 拍'),
+                selected: grid.beatsPerBar == 8,
+                onSelected: (_) => setGrid(grid.copyWith(beatsPerBar: 8)),
+              ),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                label: const Text('4 拍'),
+                selected: grid.beatsPerBar == 4,
+                onSelected: (_) => setGrid(grid.copyWith(beatsPerBar: 4)),
+              ),
+            ],
+          ),
+        ],
+        const SizedBox(height: 8),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('节拍器'),
+          subtitle: grid == null ? const Text('先设置节拍') : null,
+          value: s.enabled && grid != null,
+          onChanged: grid == null ? null : (v) => setS(s.copyWith(enabled: v)),
+        ),
+        Row(
+          children: [
+            const Text('音量'),
+            Expanded(
+              child: Slider(
+                value: s.volume,
+                divisions: 20,
+                label: '${(s.volume * 100).round()}%',
+                onChanged: (v) => setS(s.copyWith(volume: v)),
+              ),
+            ),
+            SizedBox(
+              width: 44,
+              child: Text('${(s.volume * 100).round()}%', textAlign: TextAlign.end),
+            ),
+          ],
+        ),
+        _row(
+          '重音',
+          [
+            ChoiceChip(
+              label: const Text('"1"和"5"'),
+              selected: s.accent == AccentMode.oneAndFive,
+              onSelected: (_) => setS(s.copyWith(accent: AccentMode.oneAndFive)),
+            ),
+            const SizedBox(width: 8),
+            ChoiceChip(
+              label: const Text('只有"1"'),
+              selected: s.accent == AccentMode.oneOnly,
+              onSelected: (_) => setS(s.copyWith(accent: AccentMode.oneOnly)),
+            ),
+          ],
+        ),
+        _row(
+          '声音提前',
+          [
+            IconButton(
+              icon: const Icon(Icons.remove),
+              tooltip: '晚 10 毫秒',
+              onPressed: s.soundLeadMs <= -200
+                  ? null
+                  : () => setS(s.copyWith(soundLeadMs: s.soundLeadMs - 10)),
+            ),
+            SizedBox(
+              width: 70,
+              child: Text(
+                '${s.soundLeadMs > 0 ? '+' : ''}${s.soundLeadMs} ms',
+                textAlign: TextAlign.center,
+              ),
+            ),
+            IconButton(
+              icon: const Icon(Icons.add),
+              tooltip: '提前 10 毫秒',
+              onPressed: s.soundLeadMs >= 200
+                  ? null
+                  : () => setS(s.copyWith(soundLeadMs: s.soundLeadMs + 10)),
+            ),
+          ],
+        ),
+        _hint('节拍器听起来比画面晚，就往 + 调（蓝牙耳机通常要多调一些）。', muted, theme),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('画面上显示当前拍'),
+          value: s.showBeat,
+          onChanged: (v) => setS(s.copyWith(showBeat: v)),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _editBpm(BuildContext context, BeatGrid grid) async {
+    final controller = TextEditingController(text: grid.bpm.toStringAsFixed(1));
+    final value = await showDialog<double>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('输入 BPM'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          decoration: const InputDecoration(helperText: '40～240'),
+          onSubmitted: (v) => Navigator.pop(context, double.tryParse(v)),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () =>
+                Navigator.pop(context, double.tryParse(controller.text)),
+            child: const Text('确定'),
+          ),
+        ],
+      ),
+    );
+    if (value == null) return;
+    final next = grid.withBpm(value);
+    if (next == null) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('BPM 要在 40～240 之间')),
+        );
+      }
+      return;
+    }
+    beat.setGrid(next);
+  }
+
+  static Widget _hint(String text, Color color, ThemeData theme) => Padding(
+    padding: const EdgeInsets.only(top: 4),
+    child: Text(text, style: theme.textTheme.bodySmall?.copyWith(color: color)),
+  );
+
+  static Widget _row(String label, List<Widget> children) => Padding(
+    padding: const EdgeInsets.only(top: 8),
+    child: Row(
+      children: [
+        SizedBox(width: 72, child: Text(label)),
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(children: children),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  static Widget _small(String text, VoidCallback onPressed) => TextButton(
+    onPressed: onPressed,
+    style: TextButton.styleFrom(
+      minimumSize: const Size(0, 36),
+      padding: const EdgeInsets.symmetric(horizontal: 8),
+    ),
+    child: Text(text),
+  );
+}

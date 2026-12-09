@@ -1,23 +1,31 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../beat/beat_widgets.dart';
+import '../beat/metronome.dart';
 import '../models.dart';
 import '../practice_engine.dart';
 import '../skin/skin_widgets.dart';
 
-/// 练习设置：循环、倒计时、渐进加速。改动立即生效。
+/// 练习设置：节拍、循环、倒计时、渐进加速。改动立即生效。
 class SettingsSheet extends StatefulWidget {
-  const SettingsSheet({super.key, required this.engine});
+  const SettingsSheet({
+    super.key,
+    required this.engine,
+    required this.beat,
+    required this.onStartTapAlong,
+  });
 
   final PracticeEngine engine;
+  final BeatController beat;
+
+  /// 关掉设置面板，开始跟拍。
+  final VoidCallback onStartTapAlong;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
 }
 
 class _SettingsSheetState extends State<SettingsSheet> {
-  // 敲击测速需要单调时钟。
-  final Stopwatch _clock = Stopwatch()..start();
-
   PracticeEngine get engine => widget.engine;
 
   void _set(PracticeConfig next) => engine.updateConfig(next);
@@ -25,7 +33,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: engine,
+      listenable: Listenable.merge([engine, widget.beat]),
       builder: (context, _) {
         final c = engine.config;
         return SafeArea(
@@ -38,6 +46,12 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 const SizedBox(height: 4),
                 const SkinPicker(),
                 const SizedBox(height: 8),
+                const _SectionTitle('节拍'),
+                BeatSettingsSection(
+                  beat: widget.beat,
+                  engine: engine,
+                  onStartTapAlong: widget.onStartTapAlong,
+                ),
                 const _SectionTitle('循环'),
                 _repeatRow(c),
                 _SliderRow(
@@ -113,7 +127,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     selected: c.countdownBeats,
                     onSelected: (v) => _set(c.copyWith(countdownBeats: v)),
                   ),
-                  _bpmRow(context),
+                  _bpmHint(context),
                 ],
                 if (c.countdownType != CountdownType.off) ...[
                   const _FieldLabel('什么时候倒计时'),
@@ -231,45 +245,18 @@ class _SettingsSheetState extends State<SettingsSheet> {
     );
   }
 
-  Widget _bpmRow(BuildContext context) {
-    final bpm = engine.bpm;
+  Widget _bpmHint(BuildContext context) {
     final theme = Theme.of(context);
+    final grid = widget.beat.grid;
     return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  bpm == null ? 'BPM 未设置' : 'BPM ${bpm.toStringAsFixed(0)}',
-                  style: theme.textTheme.titleMedium,
-                ),
-              ),
-              if (bpm != null)
-                TextButton(
-                  onPressed: () => engine.setBpm(null),
-                  child: const Text('清除'),
-                ),
-              const SizedBox(width: 8),
-              FilledButton.tonal(
-                onPressed: () => engine.tapTempo(_clock.elapsed),
-                child: const Text('跟着音乐敲这里'),
-              ),
-            ],
-          ),
-          if (bpm == null)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                '没有 BPM 时会改用按秒倒计时。',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-        ],
+      padding: const EdgeInsets.only(top: 6),
+      child: Text(
+        grid == null
+            ? '还没设置节拍，会改用按秒倒计时。在上面的"节拍"里跟拍设置。'
+            : '按 BPM ${grid.bpm.toStringAsFixed(1)} 倒计时。',
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
       ),
     );
   }

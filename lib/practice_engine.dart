@@ -417,6 +417,24 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   });
 
+  /// 从当前位置直接播放，不倒计时、不循环（跟拍设置节拍时用）。
+  Future<void> playFree() => _serial(() async {
+    if (_phase == PracticePhase.playing && _freeRun) return;
+    if (_phase == PracticePhase.countdown || _phase == PracticePhase.resting) {
+      await _cancelToIdle();
+    }
+    await _startFree();
+    _notify();
+  });
+
+  /// 此刻的视频位置：播放中按上次精确位置和速度推算（比逐帧更新的 [position] 更及时）。
+  Duration get positionNow {
+    if (_phase != PracticePhase.playing || _needSync) return position.value;
+    final p = _estimate;
+    if (p < Duration.zero) return Duration.zero;
+    return p > player.duration ? player.duration : p;
+  }
+
   Future<void> stop() => _serial(() async {
     await _cancelToIdle();
     _notify();

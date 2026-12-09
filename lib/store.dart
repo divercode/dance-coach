@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'beat/beat_grid.dart';
 import 'models.dart';
 
 /// 离开一个视频时的练习状态，下次打开同一个视频时恢复。
@@ -13,6 +14,8 @@ class PracticeState {
     this.loopEnabled = true,
     this.mirrored,
     this.bpm,
+    this.beatGrid,
+    this.beatGridLegacy = false,
   });
 
   final Duration? a;
@@ -24,6 +27,12 @@ class PracticeState {
   final bool? mirrored;
   final double? bpm;
 
+  /// 节拍网格（FEAT-01）。
+  final BeatGrid? beatGrid;
+
+  /// 网格是从只保存了 BPM 的旧数据推出来的，起拍点不可信，建议重新跟拍。
+  final bool beatGridLegacy;
+
   Map<String, Object?> toJson() => {
     if (a != null) 'aMs': a!.inMilliseconds,
     if (b != null) 'bMs': b!.inMilliseconds,
@@ -31,13 +40,25 @@ class PracticeState {
     'loop': loopEnabled,
     if (mirrored != null) 'mirrored': mirrored,
     if (bpm != null) 'bpm': bpm,
+    if (beatGrid != null) 'beatGrid': beatGrid!.toJson(),
+    if (beatGridLegacy) 'beatGridLegacy': true,
   };
 
   factory PracticeState.fromJson(Map<String, Object?> j) {
     Duration? ms(String k) =>
         j[k] is num ? Duration(milliseconds: (j[k] as num).toInt()) : null;
     final cfg = j['config'];
+    final bpm = (j['bpm'] as num?)?.toDouble();
+    var grid = BeatGrid.fromJson(j['beatGrid']);
+    var legacy = j['beatGridLegacy'] as bool? ?? false;
+    // 旧版本只存了 BPM：起拍点取视频开头，并提示重新跟拍。
+    if (grid == null && bpm != null && bpm >= kMinBpm && bpm <= kMaxBpm) {
+      grid = BeatGrid(bpm: (bpm * 10).round() / 10);
+      legacy = true;
+    }
     return PracticeState(
+      beatGrid: grid,
+      beatGridLegacy: legacy,
       a: ms('aMs'),
       b: ms('bMs'),
       config: cfg is Map
@@ -45,7 +66,7 @@ class PracticeState {
           : const PracticeConfig(),
       loopEnabled: j['loop'] as bool? ?? true,
       mirrored: j['mirrored'] as bool?,
-      bpm: (j['bpm'] as num?)?.toDouble(),
+      bpm: bpm,
     );
   }
 }
@@ -123,6 +144,26 @@ class Store {
   static Future<void> saveDefaults(PracticeConfig config) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_defaultsKey, jsonEncode(config.toJson()));
+  }
+
+  static const _metronomeKey = 'metronome';
+
+  static Future<MetronomeSettings> loadMetronome() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_metronomeKey);
+    if (raw == null) return const MetronomeSettings();
+    try {
+      return MetronomeSettings.fromJson(
+        (jsonDecode(raw) as Map).cast<String, Object?>(),
+      );
+    } catch (_) {
+      return const MetronomeSettings();
+    }
+  }
+
+  static Future<void> saveMetronome(MetronomeSettings s) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_metronomeKey, jsonEncode(s.toJson()));
   }
 
   /// 记下文件路径对应的视频标识，删除文件时用来清理它的数据。
