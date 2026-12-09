@@ -402,6 +402,28 @@ class BeatSettingsSection extends StatelessWidget {
           )
         else if (click.status == ClickStatus.loading)
           _hint('节拍器声音载入中…', muted, theme),
+        _row(
+          '声音',
+          [
+            ChoiceChip(
+              label: const Text('报数'),
+              selected: s.sound == MetronomeSound.voice,
+              onSelected: (_) => setS(s.copyWith(sound: MetronomeSound.voice)),
+            ),
+            const SizedBox(width: 8),
+            ChoiceChip(
+              label: const Text('嗒嗒声'),
+              selected: s.sound == MetronomeSound.click,
+              onSelected: (_) => setS(s.copyWith(sound: MetronomeSound.click)),
+            ),
+          ],
+        ),
+        if (s.sound == MetronomeSound.voice &&
+            click.status == ClickStatus.ready &&
+            !click.hasVoice)
+          _hint('报数声音没有载入，先用嗒嗒声代替。', muted, theme)
+        else if (s.sound == MetronomeSound.voice)
+          _hint('每拍念出拍号："一、二……八"（4 拍一组念到"四"）。', muted, theme),
         _percentRow('节拍器音量', s.volume, (v) => setS(s.copyWith(volume: v))),
         _percentRow('音乐音量', s.musicVolume, (v) => setS(s.copyWith(musicVolume: v))),
         _hint('节拍器开着时视频声音的大小。听不清拍子就把音乐调小。', muted, theme),
@@ -581,7 +603,8 @@ class _ClickPreviewButtonState extends State<ClickPreviewButton> {
       _result = ok
           ? (widget.volume <= 0
                 ? '节拍器音量是 0，调大再试'
-                : '应该听到了 高、中、低 三声。听不到就调大手机媒体音量，或打开下面的"兼容发声"')
+                : '应该听到了${widget.click.effectiveSound == MetronomeSound.voice ? '"一、二、三、四"' : ' 高、中、低 三声'}。'
+                      '听不到就调大手机媒体音量，或打开下面的"兼容发声"')
           : ClickSound.failedMessage;
     });
   }

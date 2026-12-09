@@ -108,3 +108,5 @@ flutter:
         - asset: assets/fonts/ZCOOLQingKeHuangYou-Regular.ttf
   assets:
     - assets/fonts/OFL.txt
+    # 节拍器报数（FEAT-02）：espeak-ng 合成，生成方法见 tool/voice/，来源说明见 assets/voice/README.txt
+    - assets/voice/

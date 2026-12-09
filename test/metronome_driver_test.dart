@@ -11,7 +11,7 @@ void main() {
     fakeAsync((async) {
       final clicks = <(Duration, ClickLevel)>[];
       late Duration now;
-      final driver = MetronomeDriver((level, _) => clicks.add((now, level)));
+      final driver = MetronomeDriver((level, _, _) => clicks.add((now, level)));
       const grid = BeatGrid(bpm: 120, downbeat: Duration(seconds: 1));
       const settings = MetronomeSettings(enabled: true);
       // 60 帧/秒，播 5 秒。
@@ -30,6 +30,40 @@ void main() {
       // 0 到 5 秒共 10 拍（0、0.5、…、4.5，第 0 秒那拍可能刚好错过）。
       expect(clicks.length, greaterThanOrEqualTo(9));
     });
+  });
+
+  test('FEAT-02：报的拍号和网格一致（8 拍、4 拍，起拍点前也对）', () {
+    for (final perBar in [8, 4]) {
+      fakeAsync((async) {
+        final numbers = <int>[];
+        final driver = MetronomeDriver((_, _, n) => numbers.add(n));
+        // 起拍点在 2 秒，从 0 秒播，前 4 拍是倒推的拍号。
+        final grid = BeatGrid(
+          bpm: 120,
+          downbeat: const Duration(seconds: 2),
+          beatsPerBar: perBar,
+        );
+        const settings = MetronomeSettings(enabled: true);
+        for (var f = 0; f < 600; f++) {
+          final now = Duration(microseconds: (f * 1e6 / 60).round());
+          driver.onFrame(
+            grid: grid,
+            settings: settings,
+            position: now,
+            speed: 1.0,
+            playing: true,
+            wall: now,
+          );
+          async.elapse(const Duration(microseconds: 16667));
+        }
+        expect(numbers.length, greaterThanOrEqualTo(18));
+        // 每一声的拍号都等于网格在那一拍的拍号：连续、循环。
+        for (var i = 1; i < numbers.length; i++) {
+          expect(numbers[i], numbers[i - 1] % perBar + 1, reason: '$perBar 拍');
+        }
+        expect(numbers.toSet(), {for (var n = 1; n <= perBar; n++) n});
+      });
+    }
   });
 
   test('启动时网格还没载入，不会把打开的节拍器关掉', () {

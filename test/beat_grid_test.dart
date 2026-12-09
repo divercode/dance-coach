@@ -179,6 +179,16 @@ void main() {
       );
     });
 
+    test('FEAT-02：声音默认报数，旧版升级也是报数，选择能记住', () {
+      expect(const MetronomeSettings().sound, MetronomeSound.voice);
+      expect(
+        MetronomeSettings.fromJson({'enabled': true, 'volume': 0.7}).sound,
+        MetronomeSound.voice,
+      );
+      const s = MetronomeSettings(sound: MetronomeSound.click);
+      expect(MetronomeSettings.fromJson(s.toJson()).sound, MetronomeSound.click);
+    });
+
     test('BUG-02：新增设置的默认值，旧数据兼容', () {
       const d = MetronomeSettings();
       expect(d.volume, 1.0);

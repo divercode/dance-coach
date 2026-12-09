@@ -102,7 +102,7 @@ class MainActivity : FlutterActivity() {
                 "clickLoad" -> {
                     // BUG-02：Dart 端直接传声音数据和发声方式，结果里带上失败原因。
                     val wavs = call.argument<List<ByteArray>>("wavs")
-                    if (wavs == null || wavs.size != 3) {
+                    if (wavs.isNullOrEmpty()) {
                         result.error("ARGS", "缺少参数", null)
                         return@setMethodCallHandler
                     }
@@ -114,6 +114,7 @@ class MainActivity : FlutterActivity() {
                         clicks.play(
                             call.argument<Number>("level")?.toInt() ?: 2,
                             call.argument<Number>("volume")?.toFloat() ?: 1f,
+                            call.argument<Boolean>("cut") ?: false,
                         ),
                     )
                 }

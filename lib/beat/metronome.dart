@@ -9,23 +9,35 @@ import 'beat_grid.dart';
 /// 节拍器声音的载入状态。
 enum ClickStatus { loading, ready, failed }
 
-/// 节拍器的三种声音：重音、次重音、轻音。
+/// 节拍器的声音：嗒嗒声（重音、次重音、轻音）和报数（"一"～"八"，FEAT-02）。
 ///
 /// 由原生端 ClickPlayer 发声，有两种方式（BUG-02）：
-/// - `pool`：系统 SoundPool，三种声音预先载入，每一拍只发一次播放命令；
+/// - `pool`：系统 SoundPool，所有声音预先载入，每一拍只发一次播放命令；
 /// - `track`：常驻 AudioTrack，自己混音。SoundPool 载不进或放不出声时兜底。
 ///
 /// 都走媒体音量，不抢音频焦点。载入和每一拍的播放结果都会检查：
 /// 载入失败会重试并换方式，仍然失败时 [status] 为 [ClickStatus.failed]，界面据此提示用户；
 /// 播放连续失败时自动重新载入。
+///
+/// 嗒嗒声和报数一次全部载入（原生端第 0～2 个是嗒嗒声，后面是报数），切换声音不用重新载入。
 class ClickSound extends ChangeNotifier {
-  ClickSound({MethodChannel? channel})
-    : _ch = channel ?? const MethodChannel('dance_coach/native');
+  ClickSound({
+    MethodChannel? channel,
+    Future<List<Uint8List>> Function()? voiceLoader,
+  }) : _ch = channel ?? const MethodChannel('dance_coach/native'),
+       _voiceLoader = voiceLoader ?? _loadVoiceAssets;
 
   final MethodChannel _ch;
+  final Future<List<Uint8List>> Function() _voiceLoader;
 
   /// 给用户看的失败提示（需求 BUG-02 4.1）。
   static const failedMessage = '节拍器声音加载失败，请重启 App；仍不行请反馈手机型号';
+
+  /// 报数素材（assets/voice/）：n1～n8 是普通拍，a1、a5 是"一""五"的重音版。
+  /// 由 tool/voice/generate.sh 用 espeak-ng 生成。
+  static const voiceAssets = [
+    'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'a1', 'a5', //
+  ];
 
   ClickStatus _status = ClickStatus.loading;
   ClickStatus get status => _status;
@@ -38,11 +50,28 @@ class ClickSound extends ChangeNotifier {
   String? _error;
   String? get error => _error;
 
+  MetronomeSound _sound = MetronomeSound.voice;
+
+  /// 用户选的声音（设置里的"声音"）。
+  MetronomeSound get sound => _sound;
+
+  bool _hasVoice = false;
+
+  /// 报数素材是否载入了。
+  bool get hasVoice => _hasVoice;
+
+  /// 实际发出的声音：选了报数但素材没载入时退回嗒嗒声。
+  MetronomeSound get effectiveSound =>
+      _sound == MetronomeSound.voice && _hasVoice
+      ? MetronomeSound.voice
+      : MetronomeSound.click;
+
   bool _compat = false;
   bool _disposed = false;
   int _loadSeq = 0;
   int _failStreak = 0;
   Future<void>? _loading;
+  List<Uint8List>? _wavs;
 
   /// 连续这么多拍播放失败就重新载入。
   static const _failLimit = 2;
@@ -62,6 +91,13 @@ class ClickSound extends ChangeNotifier {
     ClickLevel.weak: 0.8,
   };
 
+  /// 报数的相对响度。"一""五"另外还有音调更高的重音版素材。
+  static const _voiceGain = {
+    ClickLevel.strong: 1.0,
+    ClickLevel.medium: 0.95,
+    ClickLevel.weak: 0.85,
+  };
+
   /// 载入声音。[compat] 为 true 时先用 AudioTrack（"兼容发声"开关）。
   /// 每种方式试两次，都不行再换另一种。
   Future<void> init({bool compat = false}) {
@@ -76,12 +112,47 @@ class ClickSound extends ChangeNotifier {
     await init(compat: compat);
   }
 
+  /// 换声音（设置里的"声音"：报数 / 嗒嗒声）。声音都已载入，不用重新载入。
+  void setSound(MetronomeSound sound) {
+    if (sound == _sound) return;
+    _sound = sound;
+    if (!_disposed) notifyListeners();
+  }
+
+  static Future<List<Uint8List>> _loadVoiceAssets() async => [
+    for (final name in voiceAssets)
+      (await rootBundle.load('assets/voice/$name.wav')).buffer.asUint8List(),
+  ];
+
+  /// 要交给原生端的全部声音：先是三种嗒嗒声，然后是报数（统一成 44.1kHz）。
+  /// 报数素材载不进时只用嗒嗒声，节拍器照样能响。
+  Future<List<Uint8List>> _allWavs() async {
+    final cached = _wavs;
+    if (cached != null) return cached;
+    final clicks = [
+      for (final level in ClickLevel.values) clickWav(frequency: _spec[level]!),
+    ];
+    var voice = const <Uint8List>[];
+    try {
+      final raw = await _voiceLoader();
+      if (raw.length == voiceAssets.length) {
+        voice = [for (final w in raw) resampleWav(w)];
+      } else {
+        debugPrint(
+          'ClickSound: voice assets: expected ${voiceAssets.length}, got ${raw.length}',
+        );
+      }
+    } catch (e) {
+      debugPrint('ClickSound: voice assets failed: $e');
+    }
+    _hasVoice = voice.isNotEmpty;
+    return _wavs = [...clicks, ...voice];
+  }
+
   Future<void> _load(List<String> order, {required int attempts}) async {
     final seq = ++_loadSeq;
     _set(ClickStatus.loading);
-    final wavs = [
-      for (final level in ClickLevel.values) clickWav(frequency: _spec[level]!),
-    ];
+    final wavs = await _allWavs();
     final problems = <String>[];
     for (final mode in order) {
       for (var i = 0; i < attempts; i++) {
@@ -119,25 +190,49 @@ class ClickSound extends ChangeNotifier {
     _set(ClickStatus.failed);
   }
 
-  /// 节拍器每一拍调用。不等结果；失败会计数，连续失败就重新载入。
-  void play(ClickLevel level, double volume) {
+  /// 第 [number] 拍（1 起）、[level] 档该放原生端的第几个声音。
+  @visibleForTesting
+  static int indexFor(MetronomeSound sound, int number, ClickLevel level) {
+    if (sound == MetronomeSound.click) return ClickLevel.values.indexOf(level);
+    const base = 3; // 前 3 个是嗒嗒声
+    final n = number.clamp(1, 8);
+    if (n == 1 && level == ClickLevel.strong) return base + 8; // a1
+    if (n == 5 && level != ClickLevel.weak) return base + 9; // a5
+    return base + n - 1;
+  }
+
+  /// 节拍器每一拍调用：第 [number] 拍（1 起），[level] 是重音档。
+  /// 不等结果；失败会计数，连续失败就重新载入。
+  void play(ClickLevel level, double volume, int number) {
     if (volume <= 0) return;
     if (_status != ClickStatus.ready) {
       _onPlayFailed('声音没有载入（$_status）');
       return;
     }
-    unawaited(_playNow(level, volume));
+    unawaited(_playBeat(number, level, volume));
   }
 
-  Future<bool> _playNow(ClickLevel level, double volume) async {
-    final v = (volume * _gain[level]!).clamp(0.0, 1.0);
+  Future<bool> _playBeat(int number, ClickLevel level, double volume) {
+    final sound = effectiveSound;
+    final voice = sound == MetronomeSound.voice;
+    final gain = (voice ? _voiceGain : _gain)[level]!;
+    return _playNow(
+      indexFor(sound, number, level),
+      (volume * gain).clamp(0.0, 1.0),
+      // 报数：新的一拍开始时截断还没念完的上一个字（FEAT-02 3.5）。
+      cut: voice,
+    );
+  }
+
+  Future<bool> _playNow(int index, double volume, {bool cut = false}) async {
     bool ok;
     String? why;
     try {
       ok =
           await _ch.invokeMethod<bool>('clickPlay', {
-            'level': ClickLevel.values.indexOf(level),
-            'volume': v,
+            'level': index,
+            'volume': volume,
+            'cut': cut,
           }) ??
           false;
       if (!ok) why = '系统没有接受播放（$_engine）';
@@ -165,8 +260,9 @@ class ClickSound extends ChangeNotifier {
     _loading = _load([first, second], attempts: 1);
   }
 
-  /// "试听"：不播视频，按 [volume] 依次响重音、次重音、轻音各一声。
-  /// 返回三声是否都播放成功；没载入好时先重新载入一次。
+  /// "试听"：不播视频，按 [volume] 响几声。嗒嗒声是重音、次重音、轻音各一声；
+  /// 报数是"一、二、三、四"（"一"用重音版）。
+  /// 返回是否都播放成功；没载入好时先重新载入一次。
   Future<bool> preview(
     double volume, {
     Duration gap = const Duration(milliseconds: 450),
@@ -174,13 +270,61 @@ class ClickSound extends ChangeNotifier {
     if (_status == ClickStatus.loading) await _loading;
     if (_status == ClickStatus.failed) await init(compat: _compat);
     if (_status != ClickStatus.ready) return false;
+    final beats = effectiveSound == MetronomeSound.voice
+        ? const [
+            (1, ClickLevel.strong),
+            (2, ClickLevel.weak),
+            (3, ClickLevel.weak),
+            (4, ClickLevel.weak),
+          ]
+        : const [
+            (1, ClickLevel.strong),
+            (5, ClickLevel.medium),
+            (2, ClickLevel.weak),
+          ];
     var all = true;
-    for (final level in ClickLevel.values) {
-      final ok = await _playNow(level, volume <= 0 ? 0.0 : volume);
+    for (var i = 0; i < beats.length; i++) {
+      if (i > 0) await Future<void>.delayed(gap);
+      final (number, level) = beats[i];
+      final ok = await _playBeat(number, level, volume <= 0 ? 0.0 : volume);
       all = all && ok;
-      if (level != ClickLevel.values.last) await Future<void>.delayed(gap);
     }
     return all;
+  }
+
+  /// 把 16 位单声道 wav 转成 [target] 采样率（线性插值）。
+  /// 报数素材是 22050Hz（安装包小一半），原生端统一按 44.1kHz 混音。
+  @visibleForTesting
+  static Uint8List resampleWav(Uint8List wav, {int target = 44100}) {
+    final d = ByteData.sublistView(wav);
+    final rate = d.getUint32(24, Endian.little);
+    final n = (wav.length - 44) ~/ 2;
+    if (rate == target || n <= 0) return wav;
+    final m = (n * target / rate).floor();
+    final out = ByteData(44 + m * 2)
+      ..setUint32(0, 0x46464952, Endian.little) // RIFF
+      ..setUint32(4, 36 + m * 2, Endian.little)
+      ..setUint32(8, 0x45564157, Endian.little) // WAVE
+      ..setUint32(12, 0x20746d66, Endian.little) // 'fmt '
+      ..setUint32(16, 16, Endian.little)
+      ..setUint16(20, 1, Endian.little)
+      ..setUint16(22, 1, Endian.little)
+      ..setUint32(24, target, Endian.little)
+      ..setUint32(28, target * 2, Endian.little)
+      ..setUint16(32, 2, Endian.little)
+      ..setUint16(34, 16, Endian.little)
+      ..setUint32(36, 0x61746164, Endian.little) // data
+      ..setUint32(40, m * 2, Endian.little);
+    int sample(int i) => d.getInt16(44 + i * 2, Endian.little);
+    for (var j = 0; j < m; j++) {
+      final x = j * rate / target;
+      final i = x.floor();
+      final f = x - i;
+      final a = sample(i);
+      final b = i + 1 < n ? sample(i + 1) : a;
+      out.setInt16(44 + j * 2, (a + (b - a) * f).round(), Endian.little);
+    }
+    return out.buffer.asUint8List();
   }
 
   void _set(ClickStatus s) {
@@ -295,8 +439,8 @@ class BeatController extends ChangeNotifier {
 class MetronomeDriver {
   MetronomeDriver(this.play);
 
-  /// 发出一声（ClickSound.play），测试时可以换成记录。
-  final void Function(ClickLevel level, double volume) play;
+  /// 发出一声（ClickSound.play）：重音档、音量、这一拍是第几拍（报数用）。测试时可以换成记录。
+  final void Function(ClickLevel level, double volume, int number) play;
 
   int? _lastFired;
   Duration? _lastPos;
@@ -368,13 +512,14 @@ class MetronomeDriver {
     final beat = grid.beat(next);
     final level = clickLevelFor(beat.number, settings.accent, grid.beatsPerBar);
     final volume = settings.volume;
+    final number = beat.number;
     _pendingIndex = next;
     _pending?.cancel();
     _pending = Timer(delay.isNegative ? Duration.zero : delay, () {
       _pending = null;
       _pendingIndex = null;
       _lastFired = next;
-      play(level, volume);
+      play(level, volume, number);
     });
   }
 

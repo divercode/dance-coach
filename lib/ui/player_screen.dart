@@ -79,6 +79,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     Store.loadMetronome().then((s) {
       _savedMetronome = s;
       // 按保存的"兼容发声"开关载入节拍器声音（BUG-02）。
+      _click.setSound(s.sound);
       _click.init(compat: s.compatSound);
       _beat.loadSettings(s);
     });
@@ -309,6 +310,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _savedMetronome = s;
       Store.saveMetronome(s);
       _click.setCompat(s.compatSound);
+      _click.setSound(s.sound);
     }
     _applyMusicVolume();
     _scheduleSave();

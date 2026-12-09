@@ -315,6 +315,9 @@ enum AccentMode { oneOnly, oneAndFive }
 
 enum ClickLevel { strong, medium, weak }
 
+/// 节拍器的声音（FEAT-02）：报数（人声念"一"～"八"）或嗒嗒声。
+enum MetronomeSound { voice, click }
+
 ClickLevel clickLevelFor(int number, AccentMode mode, int beatsPerBar) {
   if (number == 1) return ClickLevel.strong;
   if (mode == AccentMode.oneAndFive && beatsPerBar == 8 && number == 5) {
@@ -333,6 +336,7 @@ class MetronomeSettings {
     this.showBeat = true,
     this.musicVolume = 1.0,
     this.compatSound = false,
+    this.sound = MetronomeSound.voice,
   });
 
   final bool enabled;
@@ -353,6 +357,9 @@ class MetronomeSettings {
   /// 兼容发声：不用系统 SoundPool，改用常驻 AudioTrack 发声。
   final bool compatSound;
 
+  /// 每拍的声音。默认报数，旧版升级的用户也是报数（FEAT-02 3.1）。
+  final MetronomeSound sound;
+
   MetronomeSettings copyWith({
     bool? enabled,
     double? volume,
@@ -361,6 +368,7 @@ class MetronomeSettings {
     bool? showBeat,
     double? musicVolume,
     bool? compatSound,
+    MetronomeSound? sound,
   }) => MetronomeSettings(
     enabled: enabled ?? this.enabled,
     volume: volume ?? this.volume,
@@ -369,6 +377,7 @@ class MetronomeSettings {
     showBeat: showBeat ?? this.showBeat,
     musicVolume: musicVolume ?? this.musicVolume,
     compatSound: compatSound ?? this.compatSound,
+    sound: sound ?? this.sound,
   );
 
   Map<String, Object?> toJson() => {
@@ -379,6 +388,7 @@ class MetronomeSettings {
     'showBeat': showBeat,
     'musicVolume': musicVolume,
     'compatSound': compatSound,
+    'sound': sound.name,
   };
 
   factory MetronomeSettings.fromJson(Map<String, Object?> j) {
@@ -395,6 +405,9 @@ class MetronomeSettings {
       showBeat: j['showBeat'] as bool? ?? d.showBeat,
       musicVolume: unit(j['musicVolume'], d.musicVolume),
       compatSound: j['compatSound'] as bool? ?? d.compatSound,
+      sound: j['sound'] == MetronomeSound.click.name
+          ? MetronomeSound.click
+          : MetronomeSound.voice,
     );
   }
 }

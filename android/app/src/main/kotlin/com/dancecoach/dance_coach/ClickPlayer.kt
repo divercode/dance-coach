@@ -32,14 +32,16 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
 
     // ---- pool
     private var pool: SoundPool? = null
-    private val poolIds = IntArray(3)
+    private var poolIds = IntArray(0)
+    private var lastStream = 0
 
     // ---- track
     private var track: AudioTrack? = null
     private var writer: Thread? = null
     @Volatile private var running = false
     private var clips: Array<ShortArray> = emptyArray()
-    private val queue = LinkedBlockingQueue<Pair<Int, Float>>()
+    private val queue = LinkedBlockingQueue<Triple<Int, Float, Boolean>>()
+    private var count = 0
 
     private val attributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -47,16 +49,18 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
         .build()
 
     /**
-     * 载入三种声音（重音、次重音、轻音的 WAV 数据）。[mode] 是 "pool" 或 "track"。
+     * 载入一组声音（44.1kHz 单声道 16 位 WAV 数据）：Dart 端约定前 3 个是嗒嗒声的
+     * 重音、次重音、轻音，后面是报数（FEAT-02）。[mode] 是 "pool" 或 "track"。
      * 结果通过 [onDone] 返回：ok、engine、detail（失败原因）。
      */
     fun load(wavs: List<ByteArray>, mode: String, onDone: (Map<String, Any?>) -> Unit) {
         release()
         val gen = ++generation
-        if (wavs.size != 3) {
-            onDone(result(false, mode, "需要 3 个声音，收到 ${wavs.size} 个"))
+        if (wavs.isEmpty()) {
+            onDone(result(false, mode, "没有声音数据"))
             return
         }
+        count = wavs.size
         if (simulatedFailure()) {
             Log.w(TAG, "click sounds load failed (simulated), engine=$mode")
             onDone(result(false, mode, "模拟载入失败"))
@@ -79,21 +83,26 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
         }
     }
 
-    /** 发一声。返回 false 表示系统没接受这次播放。 */
-    fun play(level: Int, volume: Float): Boolean {
-        if (level !in 0..2) return false
+    /**
+     * 放第 [level] 个声音。[cut] 为 true 时先停掉上一声（报数时拍子太密，
+     * 前一个字还没念完就念下一个，FEAT-02 3.5）。返回 false 表示系统没接受这次播放。
+     */
+    fun play(level: Int, volume: Float, cut: Boolean = false): Boolean {
+        if (level !in 0 until count) return false
         val v = volume.coerceIn(0f, 1f)
         val ok = when (engine) {
             "pool" -> {
                 val p = pool
+                if (cut && lastStream != 0) p?.stop(lastStream)
                 val stream = p?.play(poolIds[level], v, v, 1, 0, 1f) ?: 0
                 if (stream == 0) Log.w(TAG, "click play failed, engine=pool level=$level streamId=0")
+                lastStream = stream
                 stream != 0
             }
             "track" -> {
                 val t = track
                 val alive = running && t != null && t.playState == AudioTrack.PLAYSTATE_PLAYING
-                if (alive) queue.offer(level to v)
+                if (alive) queue.offer(Triple(level, v, cut))
                 else Log.w(TAG, "click play failed, engine=track running=$running state=${t?.playState}")
                 alive
             }
@@ -109,6 +118,7 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
     fun release() {
         generation++
         engine = null
+        lastStream = 0
         pool?.release()
         pool = null
         running = false
@@ -128,7 +138,8 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
         val dir = File(context.cacheDir, "metronome").apply { mkdirs() }
         val p = SoundPool.Builder().setMaxStreams(4).setAudioAttributes(attributes).build()
         pool = p
-        val statuses = IntArray(3) { Int.MIN_VALUE }
+        poolIds = IntArray(wavs.size)
+        val statuses = IntArray(wavs.size) { Int.MIN_VALUE }
         var answered = false
 
         fun finish(ok: Boolean, detail: String?) {
@@ -145,7 +156,7 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
             if (status != 0) finish(false, "第 ${i + 1} 个声音载入失败（status=$status）")
             else if (statuses.all { it == 0 }) finish(true, null)
         }
-        for (i in 0..2) {
+        for (i in wavs.indices) {
             val f = File(dir, "click_$i.wav")
             f.writeBytes(wavs[i])
             val id = p.load(f.path, 1)
@@ -163,7 +174,7 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
     // ------------------------------------------------------------ AudioTrack
 
     private fun startTrack(wavs: List<ByteArray>) {
-        clips = Array(3) { pcmOf(wavs[it]) }
+        clips = Array(wavs.size) { pcmOf(wavs[it]) }
         val rate = SAMPLE_RATE
         val chunk = rate / 100 // 每次写 10 毫秒
         val minBuf = AudioTrack.getMinBufferSize(
@@ -211,13 +222,15 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
     private fun writeLoop(t: AudioTrack, clips: Array<ShortArray>, chunk: Int) {
         val out = ShortArray(chunk)
         val mix = FloatArray(chunk)
-        // 正在响的声音：（第几种，已经放到第几个采样，音量）
+        // 正在响的声音：（第几种，已经放到第几个采样，音量，剩余淡出采样数；−1 表示不淡出）
         val voices = ArrayList<FloatArray>()
+        val fade = SAMPLE_RATE / 200 // 截断时 5 毫秒淡出，避免爆音
         try {
             while (running) {
                 while (true) {
-                    val (level, v) = queue.poll() ?: break
-                    voices.add(floatArrayOf(level.toFloat(), 0f, v))
+                    val (level, v, cut) = queue.poll() ?: break
+                    if (cut) for (old in voices) if (old[3] < 0) old[3] = fade.toFloat()
+                    voices.add(floatArrayOf(level.toFloat(), 0f, v, -1f))
                 }
                 java.util.Arrays.fill(mix, 0f)
                 val it = voices.iterator()
@@ -226,13 +239,16 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
                     val clip = clips[voice[0].toInt()]
                     var pos = voice[1].toInt()
                     val gain = voice[2]
+                    var left = voice[3].toInt()
                     var i = 0
-                    while (i < chunk && pos < clip.size) {
-                        mix[i] += clip[pos] * gain
+                    while (i < chunk && pos < clip.size && left != 0) {
+                        val g = if (left > 0) gain * left-- / fade else gain
+                        mix[i] += clip[pos] * g
                         i++
                         pos++
                     }
-                    if (pos >= clip.size) it.remove() else voice[1] = pos.toFloat()
+                    voice[3] = left.toFloat()
+                    if (pos >= clip.size || left == 0) it.remove() else voice[1] = pos.toFloat()
                 }
                 for (i in 0 until chunk) {
                     out[i] = mix[i].coerceIn(-32768f, 32767f).toInt().toShort()
