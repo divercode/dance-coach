@@ -118,6 +118,10 @@ class MainActivity : FlutterActivity() {
                         ),
                     )
                 }
+                "clickActive" -> {
+                    clicks.setActive(call.argument<Boolean>("active") ?: false)
+                    result.success(null)
+                }
                 "clickRelease" -> {
                     clicks.release()
                     result.success(null)

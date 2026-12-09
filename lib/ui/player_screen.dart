@@ -62,7 +62,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 节拍网格、节拍器（FEAT-01）。
   final BeatController _beat = BeatController();
   final ClickSound _click = ClickSound();
-  late final MetronomeDriver _metro = MetronomeDriver(_click.play);
+  late final MetronomeDriver _metro = MetronomeDriver(
+    _click.play,
+    soundLead: _click.leadFor, // 报数每个字按听感起点提前（OPT-02 3.1）
+  );
   MetronomeSettings? _savedMetronome;
 
   /// 正在跟拍：下方控件换成敲击面板。
@@ -124,7 +127,25 @@ class _PlayerScreenState extends State<PlayerScreen>
               engine.phase == PracticePhase.resting)) {
         engine.stop();
       }
+      _click.setActive(false); // 后台不让兼容方式空跑（OPT-02 3.3）
+    } else if (state == AppLifecycleState.resumed) {
+      _updateClickActive();
     }
+  }
+
+  /// 节拍器可能要响的时候才让发声通道出声（OPT-02 3.3）：节拍器在响、正在倒计时/播放/休息、App 在前台。
+  /// 倒计时、休息时就恢复，保证第一拍之前已经准备好。
+  void _updateClickActive() {
+    final phase = _engine?.phase;
+    final state = WidgetsBinding.instance.lifecycleState;
+    final foreground = state == null || state == AppLifecycleState.resumed;
+    _click.setActive(
+      foreground &&
+          _beat.active &&
+          (phase == PracticePhase.playing ||
+              phase == PracticePhase.countdown ||
+              phase == PracticePhase.resting),
+    );
   }
 
   // ------------------------------------------------------------ 视频载入
@@ -283,6 +304,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing,
       wall: wall,
+      soundLeadMs: _beat.settings.leadMsFor(_click.engine),
     );
   }
 
@@ -297,6 +319,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     // 暂停、倒计时、休息时不响，已经排好的那一声也取消。
     if (engine.phase != PracticePhase.playing) _metro.reset();
+    _updateClickActive();
     _scheduleSave();
   }
 
@@ -313,6 +336,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _click.setSound(s.sound);
     }
     _applyMusicVolume();
+    _updateClickActive();
     _scheduleSave();
   }
 

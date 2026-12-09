@@ -1,10 +1,14 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'beat_grid.dart';
+
+/// 报数素材：10 段声音和每段的听感起点（毫秒），顺序同 [ClickSound.voiceAssets]。
+typedef VoiceAssets = ({List<Uint8List> wavs, List<int> onsetMs});
 
 /// 节拍器声音的载入状态。
 enum ClickStatus { loading, ready, failed }
@@ -23,18 +27,18 @@ enum ClickStatus { loading, ready, failed }
 class ClickSound extends ChangeNotifier {
   ClickSound({
     MethodChannel? channel,
-    Future<List<Uint8List>> Function()? voiceLoader,
+    Future<VoiceAssets> Function()? voiceLoader,
   }) : _ch = channel ?? const MethodChannel('dance_coach/native'),
        _voiceLoader = voiceLoader ?? _loadVoiceAssets;
 
   final MethodChannel _ch;
-  final Future<List<Uint8List>> Function() _voiceLoader;
+  final Future<VoiceAssets> Function() _voiceLoader;
 
   /// 给用户看的失败提示（需求 BUG-02 4.1）。
   static const failedMessage = '节拍器声音加载失败，请重启 App；仍不行请反馈手机型号';
 
   /// 报数素材（assets/voice/）：n1～n8 是普通拍，a1、a5 是"一""五"的重音版。
-  /// 由 tool/voice/generate.sh 用 espeak-ng 生成。
+  /// 由 tool/voice/process.dart 处理生成，每个字的听感起点在 onsets.json。
   static const voiceAssets = [
     'n1', 'n2', 'n3', 'n4', 'n5', 'n6', 'n7', 'n8', 'a1', 'a5', //
   ];
@@ -45,6 +49,13 @@ class ClickSound extends ChangeNotifier {
   /// 正在用的发声方式：`pool` 或 `track`。
   String? _engine;
   String? get engine => _engine;
+
+  /// 用户想用的发声方式（"兼容发声"开关决定）。
+  String get preferredEngine => _compat ? 'track' : 'pool';
+
+  /// 载入时自动换了发声方式（和 [preferredEngine] 不一样），界面要提示重新调提前量（OPT-02 3.4）。
+  bool get switchedEngine =>
+      _status == ClickStatus.ready && _engine != null && _engine != preferredEngine;
 
   /// 最近一次失败的原因（写日志、给开发者看）。
   String? _error;
@@ -60,6 +71,9 @@ class ClickSound extends ChangeNotifier {
   /// 报数素材是否载入了。
   bool get hasVoice => _hasVoice;
 
+  /// 每个报数素材的听感起点，和 [voiceAssets] 一一对应。
+  List<Duration> _onsets = const [];
+
   /// 实际发出的声音：选了报数但素材没载入时退回嗒嗒声。
   MetronomeSound get effectiveSound =>
       _sound == MetronomeSound.voice && _hasVoice
@@ -68,6 +82,7 @@ class ClickSound extends ChangeNotifier {
 
   bool _compat = false;
   bool _disposed = false;
+  bool _active = false;
   int _loadSeq = 0;
   int _failStreak = 0;
   Future<void>? _loading;
@@ -91,11 +106,12 @@ class ClickSound extends ChangeNotifier {
     ClickLevel.weak: 0.8,
   };
 
-  /// 报数的相对响度。"一""五"另外还有音调更高的重音版素材。
+  /// 报数的相对响度。素材已按响度统一，重音版本身比普通版响 3.5dB（OPT-02 3.2），
+  /// 所以普通拍和"一"都是 1.0；"五"（次重音）稍轻一点，和"一"区分开。
   static const _voiceGain = {
     ClickLevel.strong: 1.0,
     ClickLevel.medium: 0.95,
-    ClickLevel.weak: 0.85,
+    ClickLevel.weak: 1.0,
   };
 
   /// 载入声音。[compat] 为 true 时先用 AudioTrack（"兼容发声"开关）。
@@ -119,10 +135,39 @@ class ClickSound extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  static Future<List<Uint8List>> _loadVoiceAssets() async => [
-    for (final name in voiceAssets)
-      (await rootBundle.load('assets/voice/$name.wav')).buffer.asUint8List(),
-  ];
+  /// 节拍器是否可能要响（打开、有网格、正在倒计时/播放/休息、App 在前台）。
+  /// 不响时让兼容方式停下，不再空写静音（OPT-02 3.3）。标准方式不受影响。
+  /// 万一没来得及恢复就要发声，原生端会自动恢复，第一拍不会丢。
+  void setActive(bool active) {
+    if (active == _active) return;
+    _active = active;
+    if (_status == ClickStatus.ready) _sendActive();
+  }
+
+  void _sendActive() {
+    _ch.invokeMethod<void>('clickActive', {'active': _active}).catchError((Object _) {});
+  }
+
+  /// 第 [number] 拍、[level] 档这一声自己要提前多少：报数时是这个字的听感起点，嗒嗒声是 0。
+  Duration leadFor(int number, ClickLevel level) {
+    if (effectiveSound != MetronomeSound.voice) return Duration.zero;
+    final i = indexFor(MetronomeSound.voice, number, level) - 3;
+    return i >= 0 && i < _onsets.length ? _onsets[i] : Duration.zero;
+  }
+
+  static Future<VoiceAssets> _loadVoiceAssets() async {
+    final wavs = [
+      for (final name in voiceAssets)
+        (await rootBundle.load('assets/voice/$name.wav')).buffer.asUint8List(),
+    ];
+    final json =
+        jsonDecode(await rootBundle.loadString('assets/voice/onsets.json')) as Map;
+    final ms = (json['onsetMs'] as Map).cast<String, Object?>();
+    return (
+      wavs: wavs,
+      onsetMs: [for (final name in voiceAssets) (ms[name] as num?)?.toInt() ?? 0],
+    );
+  }
 
   /// 要交给原生端的全部声音：先是三种嗒嗒声，然后是报数（统一成 44.1kHz）。
   /// 报数素材载不进时只用嗒嗒声，节拍器照样能响。
@@ -135,11 +180,13 @@ class ClickSound extends ChangeNotifier {
     var voice = const <Uint8List>[];
     try {
       final raw = await _voiceLoader();
-      if (raw.length == voiceAssets.length) {
-        voice = [for (final w in raw) resampleWav(w)];
+      if (raw.wavs.length == voiceAssets.length &&
+          raw.onsetMs.length == voiceAssets.length) {
+        voice = [for (final w in raw.wavs) resampleWav(w)];
+        _onsets = [for (final ms in raw.onsetMs) Duration(milliseconds: ms.clamp(0, 200))];
       } else {
         debugPrint(
-          'ClickSound: voice assets: expected ${voiceAssets.length}, got ${raw.length}',
+          'ClickSound: voice assets: expected ${voiceAssets.length}, got ${raw.wavs.length}',
         );
       }
     } catch (e) {
@@ -172,6 +219,7 @@ class ClickSound extends ChangeNotifier {
             if (problems.isNotEmpty) {
               debugPrint('ClickSound: loaded with $_engine after: $_error');
             }
+            _sendActive(); // 新载入的兼容方式先停着，要响时再恢复
             _set(ClickStatus.ready);
             return;
           }
@@ -288,6 +336,11 @@ class ClickSound extends ChangeNotifier {
       final (number, level) = beats[i];
       final ok = await _playBeat(number, level, volume <= 0 ? 0.0 : volume);
       all = all && ok;
+    }
+    if (!_active) {
+      // 试听时兼容方式被自动恢复了；放完（最后一声约 0.25 秒）再停下，不让它空跑。
+      await Future<void>.delayed(const Duration(milliseconds: 400));
+      if (!_active && !_disposed) _sendActive();
     }
     return all;
   }
@@ -437,10 +490,14 @@ class BeatController extends ChangeNotifier {
 /// 不另外起计时器单独打拍子，而是每帧看视频位置：离下一拍不到一帧时，
 /// 用短定时器精确到那一刻发声。慢放快放、拖动、AB 跳回、暂停继续都自动对齐。
 class MetronomeDriver {
-  MetronomeDriver(this.play);
+  MetronomeDriver(this.play, {this.soundLead});
 
   /// 发出一声（ClickSound.play）：重音档、音量、这一拍是第几拍（报数用）。测试时可以换成记录。
   final void Function(ClickLevel level, double volume, int number) play;
+
+  /// 这一声自己要提前多少（真实时间）：报数时是这个字的听感起点（OPT-02 3.1），
+  /// 嗒嗒声是 0。和"声音提前量"叠加。
+  final Duration Function(int number, ClickLevel level)? soundLead;
 
   int? _lastFired;
   Duration? _lastPos;
@@ -466,6 +523,7 @@ class MetronomeDriver {
   }
 
   /// 每帧调用。[playing] 为 false（暂停、倒计时、休息）时不响。
+  /// [soundLeadMs] 是当前发声方式的"声音提前量"（OPT-02 3.4），不传就用 [settings] 里的。
   void onFrame({
     required BeatGrid? grid,
     required MetronomeSettings settings,
@@ -473,6 +531,7 @@ class MetronomeDriver {
     required double speed,
     required bool playing,
     required Duration wall,
+    int? soundLeadMs,
   }) {
     if (!playing || grid == null || !settings.enabled || speed <= 0) {
       reset();
@@ -491,7 +550,7 @@ class MetronomeDriver {
     _lastWall = wall;
 
     final lead = Duration(
-      microseconds: (settings.soundLeadMs * 1000 * speed).round(),
+      microseconds: ((soundLeadMs ?? settings.soundLeadMs) * 1000 * speed).round(),
     );
     final effective = position + lead;
     _lastFired ??=
@@ -499,20 +558,20 @@ class MetronomeDriver {
 
     final next = _lastFired! + 1;
     if (_pendingIndex == next) return;
+    final beat = grid.beat(next);
+    final number = beat.number;
+    final level = clickLevelFor(number, settings.accent, grid.beatsPerBar);
     final gapVideo = grid.beatTime(next) - effective;
-    final delay = Duration(
-      microseconds: (gapVideo.inMicroseconds / speed).round(),
-    );
+    final delay =
+        Duration(microseconds: (gapVideo.inMicroseconds / speed).round()) -
+        (soundLead?.call(number, level) ?? Duration.zero);
     if (delay > _window) return;
     if (delay < -const Duration(milliseconds: 60)) {
       // 错过太久（卡顿），不补响，直接跳到下一拍。
       _lastFired = next;
       return;
     }
-    final beat = grid.beat(next);
-    final level = clickLevelFor(beat.number, settings.accent, grid.beatsPerBar);
     final volume = settings.volume;
-    final number = beat.number;
     _pendingIndex = next;
     _pending?.cancel();
     _pending = Timer(delay.isNegative ? Duration.zero : delay, () {

@@ -49,7 +49,7 @@ void main() {
     expect(s.status, ClickStatus.ready);
     expect(s.engine, 'pool');
     expect(s.hasVoice, isTrue);
-    final args = calls.single.arguments as Map;
+    final args = calls.firstWhere((c) => c.method == 'clickLoad').arguments as Map;
     final wavs = (args['wavs'] as List).cast<Uint8List>();
     expect(wavs.length, 3 + ClickSound.voiceAssets.length);
     // 都是 44.1kHz（报数素材 22050Hz，载入时转换）。
@@ -156,7 +156,7 @@ void main() {
     expect(s.hasVoice, isFalse);
     expect(s.sound, MetronomeSound.voice);
     expect(s.effectiveSound, MetronomeSound.click);
-    expect(((calls.single.arguments as Map)['wavs'] as List).length, 3);
+    expect(((calls.firstWhere((c) => c.method == 'clickLoad').arguments as Map)['wavs'] as List).length, 3);
     calls.clear();
     s.play(ClickLevel.strong, 1, 1);
     await pumpEventQueue();

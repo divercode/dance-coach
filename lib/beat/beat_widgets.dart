@@ -293,6 +293,8 @@ class BeatSettingsSection extends StatelessWidget {
     }
 
     void setS(MetronomeSettings next) => beat.updateSettings(next);
+    final soundEngine = click.engine;
+    final lead = s.leadMsFor(soundEngine);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -445,32 +447,42 @@ class BeatSettingsSection extends StatelessWidget {
           ],
         ),
         _row(
-          '声音提前',
+          soundEngine == 'track' ? '提前·兼容' : '声音提前',
           [
             IconButton(
               icon: const Icon(Icons.remove),
               tooltip: '晚 10 毫秒',
-              onPressed: s.soundLeadMs <= -200
+              onPressed: lead <= -200
                   ? null
-                  : () => setS(s.copyWith(soundLeadMs: s.soundLeadMs - 10)),
+                  : () => setS(s.withLeadFor(soundEngine, lead - 10)),
             ),
             SizedBox(
               width: 70,
               child: Text(
-                '${s.soundLeadMs > 0 ? '+' : ''}${s.soundLeadMs} ms',
+                '${lead > 0 ? '+' : ''}$lead ms',
                 textAlign: TextAlign.center,
               ),
             ),
             IconButton(
               icon: const Icon(Icons.add),
               tooltip: '提前 10 毫秒',
-              onPressed: s.soundLeadMs >= 200
+              onPressed: lead >= 200
                   ? null
-                  : () => setS(s.copyWith(soundLeadMs: s.soundLeadMs + 10)),
+                  : () => setS(s.withLeadFor(soundEngine, lead + 10)),
             ),
           ],
         ),
-        _hint('节拍器听起来比画面晚，就往 + 调（蓝牙耳机通常要多调一些）。', muted, theme),
+        _hint('节拍器听起来比画面晚，就往 + 调（蓝牙耳机通常要多调一些）。标准方式和兼容方式分别记住。', muted, theme),
+        if (click.switchedEngine)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              click.engine == 'track'
+                  ? '已换用兼容发声，节拍如果对不准，请重新调“声音提前量”'
+                  : '已换用标准发声，节拍如果对不准，请重新调“声音提前量”',
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.tertiary),
+            ),
+          ),
         SwitchListTile(
           contentPadding: EdgeInsets.zero,
           title: const Text('画面上显示当前拍'),

@@ -39,6 +39,10 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
     private var track: AudioTrack? = null
     private var writer: Thread? = null
     @Volatile private var running = false
+
+    /** 兼容方式是否在出声（OPT-02 3.3）：不响时暂停 AudioTrack，写入线程等着不空转。 */
+    @Volatile private var active = false
+    private val lock = Object()
     private var clips: Array<ShortArray> = emptyArray()
     private val queue = LinkedBlockingQueue<Triple<Int, Float, Boolean>>()
     private var count = 0
@@ -100,6 +104,8 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
                 stream != 0
             }
             "track" -> {
+                // 还停着就先恢复，保证第一拍不丢（OPT-02 3.3）。
+                if (!active) setActive(true, auto = true)
                 val t = track
                 val alive = running && t != null && t.playState == AudioTrack.PLAYSTATE_PLAYING
                 if (alive) queue.offer(Triple(level, v, cut))
@@ -113,6 +119,31 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
         }
         if (debug && ok) Log.d(TAG, "click play engine=$engine level=$level volume=$v")
         return ok
+    }
+
+    /**
+     * 节拍器要不要出声（OPT-02 3.3）。只影响兼容方式：不出声时暂停 AudioTrack、清掉缓冲，
+     * 写入线程停下等待；出声时恢复。SoundPool 空闲时本来就不占输出，不用管。
+     */
+    fun setActive(on: Boolean, auto: Boolean = false) {
+        synchronized(lock) {
+            if (on == active) return
+            active = on
+            val t = track
+            if (engine != "track" || t == null) return
+            try {
+                if (on) {
+                    t.play()
+                    lock.notifyAll()
+                } else {
+                    t.pause()
+                    t.flush()
+                }
+                Log.i(TAG, "click track ${if (on) "resumed" else "paused"}${if (auto) " (auto, on play)" else ""}")
+            } catch (e: IllegalStateException) {
+                Log.w(TAG, "click track setActive($on) failed", e)
+            }
+        }
     }
 
     fun release() {
@@ -208,7 +239,8 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
             t.release()
             throw IllegalStateException("AudioTrack 初始化失败（state=${t.state}）")
         }
-        t.play()
+        // 先不播放：节拍器要响时 Dart 端发 clickActive，或者第一次发声时自动恢复（OPT-02 3.3）。
+        active = false
         track = t
         running = true
         val local = clips
@@ -218,7 +250,10 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
         }
     }
 
-    /** 不停写 10 毫秒一块的数据：平时是静音，有点击时把声音混进去。保证延迟稳定。 */
+    /**
+     * 出声期间每 10 毫秒写一块数据：没有点击时写静音，有点击时把声音混进去，延迟稳定。
+     * 不出声（[active] 为 false）时停在这里等，不占 CPU、不写数据。
+     */
     private fun writeLoop(t: AudioTrack, clips: Array<ShortArray>, chunk: Int) {
         val out = ShortArray(chunk)
         val mix = FloatArray(chunk)
@@ -227,6 +262,12 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
         val fade = SAMPLE_RATE / 200 // 截断时 5 毫秒淡出，避免爆音
         try {
             while (running) {
+                synchronized(lock) {
+                    if (!active) {
+                        while (running && !active) lock.wait()
+                        voices.clear() // 暂停前没放完的声音不要接着放
+                    }
+                }
                 while (true) {
                     val (level, v, cut) = queue.poll() ?: break
                     if (cut) for (old in voices) if (old[3] < 0) old[3] = fade.toFloat()

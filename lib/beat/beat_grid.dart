@@ -337,6 +337,7 @@ class MetronomeSettings {
     this.musicVolume = 1.0,
     this.compatSound = false,
     this.sound = MetronomeSound.voice,
+    this.soundLeadCompatMs,
   });
 
   final bool enabled;
@@ -345,7 +346,7 @@ class MetronomeSettings {
   final double volume;
   final AccentMode accent;
 
-  /// 声音提前量，−200～200 毫秒，正数提前。
+  /// 声音提前量（标准方式 SoundPool），−200～200 毫秒，正数提前。
   final int soundLeadMs;
 
   /// 是否在画面上显示当前拍。
@@ -360,6 +361,22 @@ class MetronomeSettings {
   /// 每拍的声音。默认报数，旧版升级的用户也是报数（FEAT-02 3.1）。
   final MetronomeSound sound;
 
+  /// 兼容方式（AudioTrack）的声音提前量（OPT-02 3.4）。两种方式延迟不一样，分别记住；
+  /// 没单独调过（null）时沿用 [soundLeadMs]。
+  final int? soundLeadCompatMs;
+
+  /// [engine]（`pool` 或 `track`）的声音提前量。
+  int leadMsFor(String? engine) =>
+      engine == 'track' ? (soundLeadCompatMs ?? soundLeadMs) : soundLeadMs;
+
+  /// 改 [engine] 的声音提前量，另一种方式的不动。
+  MetronomeSettings withLeadFor(String? engine, int ms) {
+    final v = ms.clamp(-200, 200);
+    return engine == 'track'
+        ? copyWith(soundLeadCompatMs: v)
+        : copyWith(soundLeadMs: v, soundLeadCompatMs: soundLeadCompatMs ?? soundLeadMs);
+  }
+
   MetronomeSettings copyWith({
     bool? enabled,
     double? volume,
@@ -369,6 +386,7 @@ class MetronomeSettings {
     double? musicVolume,
     bool? compatSound,
     MetronomeSound? sound,
+    int? soundLeadCompatMs,
   }) => MetronomeSettings(
     enabled: enabled ?? this.enabled,
     volume: volume ?? this.volume,
@@ -378,6 +396,7 @@ class MetronomeSettings {
     musicVolume: musicVolume ?? this.musicVolume,
     compatSound: compatSound ?? this.compatSound,
     sound: sound ?? this.sound,
+    soundLeadCompatMs: soundLeadCompatMs ?? this.soundLeadCompatMs,
   );
 
   Map<String, Object?> toJson() => {
@@ -389,6 +408,7 @@ class MetronomeSettings {
     'musicVolume': musicVolume,
     'compatSound': compatSound,
     'sound': sound.name,
+    if (soundLeadCompatMs != null) 'soundLeadCompatMs': soundLeadCompatMs,
   };
 
   factory MetronomeSettings.fromJson(Map<String, Object?> j) {
@@ -408,6 +428,7 @@ class MetronomeSettings {
       sound: j['sound'] == MetronomeSound.click.name
           ? MetronomeSound.click
           : MetronomeSound.voice,
+      soundLeadCompatMs: (j['soundLeadCompatMs'] as num?)?.toInt().clamp(-200, 200),
     );
   }
 }
