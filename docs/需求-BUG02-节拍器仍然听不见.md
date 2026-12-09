@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 缺陷修复 |
 | 优先级 | 高（节拍器是 FEAT-01 的核心，听不见等于没有这个功能） |
-| 状态 | **已完成**，待真机验收（AC-1、AC-2 需要真机；实现说明见第 7 节，提交见第 7.6 节） |
+| 状态 | **已完成**，待真机验收（AC-1、AC-2 需要真机；实现说明见第 7 节，提交 `dd3cb7d`） |
 | 来源 | 用户反馈，2026-12-09（第二次反馈；第一次反馈后已做 `bf62998`） |
 | 出现版本 | 含 `bf62998` 的测试包（v0.1.0 之后单独发给用户的 apk）。v0.1.0 本身不含 `bf62998`，听不见是已知问题 |
 | 涉及代码 | `lib/beat/metronome.dart`（`ClickSound`、`MetronomeDriver`）、`lib/beat/beat_grid.dart`（`MetronomeSettings`）、`lib/ui/settings_sheet.dart`、`android/.../ClickPlayer.kt`、`android/.../MainActivity.kt`（`clickLoad` / `clickPlay`）、`lib/ui/player_screen.dart`、`lib/beat/beat_widgets.dart` |
@@ -142,4 +142,4 @@ adb shell run-as com.dancecoach.dance_coach rm files/click_fail
 - 单元测试：`test/click_sound_test.dart`（载入、换方式、失败、试听、发声失败重新载入）、`test/beat_grid_test.dart`（新设置的存取和默认值）；
 - 模拟器（Pixel 8 镜像）：两种方式都能载入，试听三声都返回成功；播放时每拍都发声，间隔和 BPM、播放速度一致；失败模拟下红字提示正常，`once` 时自动换方式后恢复；
 - **没做**：真机"耳朵听得到"（AC-1、AC-2、AC-5），需要按测试文档在真机上验收；
-- 提交：见 PR 中 BUG-02 的提交（分支 `fix/bug02-metronome-silent`）。
+- 提交：`dd3cb7d`（分支 `fix/bug02-metronome-silent`）。
