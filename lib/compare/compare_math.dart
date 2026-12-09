@@ -122,20 +122,108 @@ SyncAction recordingCorrection(Duration drift) {
   return SyncSetRate((rate * 1000).round() / 1000);
 }
 
-/// 合成视频的尺寸：宽 720，上面原视频、下面录像都按原比例占满宽度；
-/// 总高超过 1920 就整体缩小。返回（宽，上半高，下半高），都是偶数（编码器要求）。
-(int, int, int) stackLayout(double sourceAspect, double recordingAspect) {
+/// 画面里的一块区域（像素，左上角为原点）。
+class PixelRect {
+  const PixelRect(this.x, this.y, this.width, this.height);
+  final int x;
+  final int y;
+  final int width;
+  final int height;
+
+  int get right => x + width;
+  int get bottom => y + height;
+
+  @override
+  bool operator ==(Object other) =>
+      other is PixelRect &&
+      other.x == x &&
+      other.y == y &&
+      other.width == width &&
+      other.height == height;
+
+  @override
+  int get hashCode => Object.hash(x, y, width, height);
+
+  @override
+  String toString() => 'PixelRect($x, $y, ${width}x$height)';
+}
+
+/// 合成视频的布局（OPT-01）：固定 9:16 竖屏，和对比页一样上下等分，
+/// 中间一条分隔线；每一路按原比例完整放进自己那一半，居中，空的地方是黑边。
+class StackLayout {
+  const StackLayout({
+    required this.width,
+    required this.height,
+    required this.half,
+    required this.divider,
+    required this.top,
+    required this.bottom,
+  });
+
+  /// 整体尺寸：1080×1920，编码器不支持时 720×1280。
+  final int width;
+  final int height;
+
+  /// 上下两半各自的高度。
+  final int half;
+
+  /// 分隔线高度。
+  final int divider;
+
+  /// 原视频在整个画面里的位置和大小。
+  final PixelRect top;
+
+  /// 录像在整个画面里的位置和大小。
+  final PixelRect bottom;
+
+  /// 上半区域（原视频那一半）。
+  PixelRect get topArea => PixelRect(0, 0, width, half);
+
+  /// 下半区域（录像那一半）。
+  PixelRect get bottomArea => PixelRect(0, half + divider, width, half);
+}
+
+const int kStackDivider = 4;
+
+/// [fullHd] 为 false 表示手机编码器不支持 1080×1920，改用 720×1280。
+/// 宽高比为 0 或无效时，原视频按 16:9、录像按 9:16。所有尺寸、坐标都是偶数。
+StackLayout stackLayout(
+  double sourceAspect,
+  double recordingAspect, {
+  bool fullHd = true,
+}) {
+  bool valid(double v) => v.isFinite && v > 0;
+  final srcAspect = valid(sourceAspect) ? sourceAspect : 16 / 9;
+  final recAspect = valid(recordingAspect) ? recordingAspect : 9 / 16;
+  final width = fullHd ? 1080 : 720;
+  final height = fullHd ? 1920 : 1280;
+  const divider = kStackDivider;
+  final half = (height - divider) ~/ 2;
+
   int even(double v) => (v / 2).round() * 2;
-  final srcAspect = sourceAspect > 0 ? sourceAspect : 16 / 9;
-  final recAspect = recordingAspect > 0 ? recordingAspect : 9 / 16;
-  var width = 720.0;
-  var top = width / srcAspect;
-  var bottom = width / recAspect;
-  if (top + bottom > 1920) {
-    final k = 1920 / (top + bottom);
-    width *= k;
-    top *= k;
-    bottom *= k;
+
+  /// 在 [areaY] 开始、高 [half] 的区域里完整放下、居中。
+  PixelRect fit(double aspect, int areaY) {
+    var w = width.toDouble();
+    var h = w / aspect;
+    if (h > half) {
+      h = half.toDouble();
+      w = h * aspect;
+    }
+    final ew = even(w).clamp(2, width);
+    final eh = even(h).clamp(2, half);
+    // 居中后的偏移也取偶数；区域本身是偶数，所以不会超出。
+    final x = ((width - ew) ~/ 4) * 2;
+    final y = areaY + ((half - eh) ~/ 4) * 2;
+    return PixelRect(x, y, ew, eh);
   }
-  return (even(width), even(top), even(bottom));
+
+  return StackLayout(
+    width: width,
+    height: height,
+    half: half,
+    divider: divider,
+    top: fit(srcAspect, 0),
+    bottom: fit(recAspect, half + divider),
+  );
 }

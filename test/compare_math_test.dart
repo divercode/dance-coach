@@ -48,23 +48,76 @@ void main() {
     });
   });
 
-  group('合成尺寸', () {
-    test('横版原视频 + 竖版录像', () {
-      final (w, top, bottom) = stackLayout(16 / 9, 9 / 16);
-      expect(w, 720);
-      expect(top, 406); // 405 取偶数
-      expect(bottom, 1280);
+  group('合成画幅（OPT-01）', () {
+    test('UT-01 横版原视频 + 竖版录像', () {
+      final l = stackLayout(16 / 9, 9 / 16);
+      expect((l.width, l.height), (1080, 1920));
+      expect(l.half, 958);
+      expect(l.top, const PixelRect(0, 174, 1080, 608));
+      expect(l.bottom.width, 538);
+      expect(l.bottom.height, 958);
+      expect(l.bottom.y, 962);
+      expect(l.bottom.x, 270);
     });
 
-    test('都是竖版时总高超过 1920 会整体缩小', () {
-      final (w, top, bottom) = stackLayout(9 / 16, 9 / 16);
-      expect(top + bottom, lessThanOrEqualTo(1922));
-      expect(w, 540);
-      expect(w.isEven && top.isEven && bottom.isEven, isTrue);
+    test('UT-02 两路都是竖版', () {
+      final l = stackLayout(9 / 16, 9 / 16);
+      expect((l.top.width, l.top.height), (538, 958));
+      expect((l.bottom.width, l.bottom.height), (538, 958));
+      expect(l.top.x, l.bottom.x);
+      expect(l.top.x, 270);
     });
 
-    test('比例未知时用默认值', () {
-      expect(stackLayout(0, 0), stackLayout(16 / 9, 9 / 16));
+    test('UT-03 4:3 原视频', () {
+      final l = stackLayout(4 / 3, 9 / 16);
+      expect((l.top.width, l.top.height), (1080, 810));
+      expect(l.top.y, 74);
+    });
+
+    test('UT-04 编码器不支持 1080×1920 时 720×1280', () {
+      final l = stackLayout(16 / 9, 9 / 16, fullHd: false);
+      expect((l.width, l.height), (720, 1280));
+      expect(l.half, 638);
+      expect((l.top.width, l.top.height), (720, 406));
+      expect(l.bottom.height, 638);
+    });
+
+    test('UT-05 比例无效时用默认值', () {
+      for (final bad in [0.0, -1.0, double.nan, double.infinity]) {
+        final l = stackLayout(bad, bad);
+        final d = stackLayout(16 / 9, 9 / 16);
+        expect(l.top, d.top);
+        expect(l.bottom, d.bottom);
+      }
+    });
+
+    test('UT-06 都是偶数，不超出自己的区域', () {
+      for (final full in [true, false]) {
+        for (final s in [0.3, 9 / 16, 1.0, 4 / 3, 16 / 9, 2.39, 5.0]) {
+          for (final r in [0.3, 9 / 16, 3 / 4, 1.0, 16 / 9]) {
+            final l = stackLayout(s, r, fullHd: full);
+            expect(l.half * 2 + l.divider, l.height);
+            for (final (rect, area) in [
+              (l.top, l.topArea),
+              (l.bottom, l.bottomArea),
+            ]) {
+              for (final v in [rect.x, rect.y, rect.width, rect.height]) {
+                expect(v.isEven, isTrue, reason: '$s $r $rect');
+              }
+              expect(rect.x, greaterThanOrEqualTo(area.x));
+              expect(rect.y, greaterThanOrEqualTo(area.y));
+              expect(rect.right, lessThanOrEqualTo(area.right));
+              expect(rect.bottom, lessThanOrEqualTo(area.bottom));
+              // 至少有一边占满（完整放进、尽量大）。
+              expect(
+                rect.width == area.width || rect.height == area.height,
+                isTrue,
+                reason: '$s $r $rect',
+              );
+            }
+          }
+        }
+      }
     });
   });
 

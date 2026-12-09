@@ -8,6 +8,7 @@ import 'package:video_player/video_player.dart';
 import '../models.dart';
 import '../native_bridge.dart';
 import '../skin/skin.dart';
+import '../store.dart';
 import 'compare_math.dart';
 
 /// 录完后的对比页：上面原视频（A→B 段），下面自己的录像，一起播放；
@@ -75,10 +76,16 @@ class _ComparePageState extends State<ComparePage> {
   String? _savedWhere;
   String? _exportPath;
 
+  /// 合成视频里显示标签（OPT-01），记住用户的选择。
+  bool _exportLabels = true;
+
   @override
   void initState() {
     super.initState();
     _init();
+    Store.loadExportLabels().then((v) {
+      if (mounted) setState(() => _exportLabels = v);
+    });
   }
 
   @override
@@ -242,32 +249,49 @@ class _ComparePageState extends State<ComparePage> {
       _progress = 0;
     });
     try {
-      final (width, top, bottom) = stackLayout(
-        _src.value.aspectRatio,
-        _rec.value.aspectRatio,
-      );
       final dir = await getTemporaryDirectory();
       final stamp = DateTime.now();
       final out = '${dir.path}/stack_${stamp.millisecondsSinceEpoch}.mp4';
       _exportPath = out;
-      await NativeBridge.stackExport(
-        source: widget.sourcePath,
-        sourceStart: _timing.sourceFrom,
-        sourceEnd: _srcAt(_length),
-        speed: widget.speed,
-        sourceMirror: _srcMirrored,
-        recording: widget.recordingPath,
-        recordingStart: _timing.recordingStart,
-        recordingEnd: _timing.recAt(_length),
-        recordingMirror: _recMirrored,
-        width: width,
-        topHeight: top,
-        bottomHeight: bottom,
-        out: out,
-        onProgress: (p) {
-          if (mounted) setState(() => _progress = p);
-        },
-      );
+      Future<void> run(bool fullHd) {
+        // 和对比页一样：9:16 竖屏，上下等分，各自完整显示、居中。
+        final layout = stackLayout(
+          _src.value.aspectRatio,
+          _rec.value.aspectRatio,
+          fullHd: fullHd,
+        );
+        return NativeBridge.stackExport(
+          source: widget.sourcePath,
+          sourceStart: _timing.sourceFrom,
+          sourceEnd: _srcAt(_length),
+          speed: widget.speed,
+          sourceMirror: _srcMirrored,
+          recording: widget.recordingPath,
+          recordingStart: _timing.recordingStart,
+          recordingEnd: _timing.recAt(_length),
+          recordingMirror: _recMirrored,
+          width: layout.width,
+          half: layout.half,
+          divider: layout.divider,
+          labels: _exportLabels,
+          out: out,
+          onProgress: (p) {
+            if (mounted) setState(() => _progress = p);
+          },
+        );
+      }
+
+      final fullHd = await NativeBridge.canEncode(1080, 1920);
+      try {
+        await run(fullHd);
+      } on StackExportCancelled {
+        rethrow;
+      } catch (_) {
+        // 有的手机声称支持 1080×1920 却编不出来，降到 720×1280 再试一次。
+        if (!fullHd || !mounted || !_exporting) rethrow;
+        setState(() => _progress = 0);
+        await run(false);
+      }
       final where = await NativeBridge.saveToGallery(
         out,
         '舞蹈对比_${_stamp(stamp)}.mp4',
@@ -471,6 +495,28 @@ class _ComparePageState extends State<ComparePage> {
                   onPressed: _exporting
                       ? null
                       : () => _nudgeOffset(_offsetStep),
+                ),
+              ],
+            ),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '保存的视频和上面看到的画面一致',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: skin.muted,
+                    ),
+                  ),
+                ),
+                Text('在视频里显示标签', style: theme.textTheme.bodySmall),
+                Switch(
+                  value: _exportLabels,
+                  onChanged: _exporting
+                      ? null
+                      : (v) {
+                          setState(() => _exportLabels = v);
+                          Store.saveExportLabels(v);
+                        },
                 ),
               ],
             ),

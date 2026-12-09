@@ -70,8 +70,11 @@ class MainActivity : FlutterActivity() {
                             recordingEndMs = call.argument<Number>("recordingEndMs")!!.toLong(),
                             recordingMirror = call.argument<Boolean>("recordingMirror")!!,
                             width = call.argument<Number>("width")!!.toInt(),
-                            topHeight = call.argument<Number>("topHeight")!!.toInt(),
-                            bottomHeight = call.argument<Number>("bottomHeight")!!.toInt(),
+                            half = call.argument<Number>("half")!!.toInt(),
+                            divider = call.argument<Number>("divider")!!.toInt(),
+                            labels = call.argument<Boolean>("labels") ?: true,
+                            sourceLabel = call.argument<String>("sourceLabel") ?: "原视频",
+                            recordingLabel = call.argument<String>("recordingLabel") ?: "我的录像",
                             out = call.argument<String>("out")!!,
                         )
                     } catch (e: Exception) {
@@ -84,6 +87,11 @@ class MainActivity : FlutterActivity() {
                         onDone = { result.success(null) },
                         onError = { result.error("EXPORT", it, null) },
                     )
+                }
+                "canEncode" -> {
+                    val w = call.argument<Number>("width")?.toInt() ?: 1080
+                    val h = call.argument<Number>("height")?.toInt() ?: 1920
+                    result.success(StackExporter.canEncode(w, h))
                 }
                 "stackCancel" -> {
                     exporter.cancel()

@@ -38,6 +38,19 @@ class NativeBridge {
     _listen();
   }
 
+  /// 手机编码器能不能输出这个尺寸。查不到时当作能。
+  static Future<bool> canEncode(int width, int height) async {
+    try {
+      return await _ch.invokeMethod<bool>('canEncode', {
+            'width': width,
+            'height': height,
+          }) ??
+          true;
+    } catch (_) {
+      return true;
+    }
+  }
+
   /// 把原视频的 A→B 段（上）和录像（下）拼成一个视频，写到 [out]。
   static Future<void> stackExport({
     required String source,
@@ -50,8 +63,9 @@ class NativeBridge {
     required Duration recordingEnd,
     required bool recordingMirror,
     required int width,
-    required int topHeight,
-    required int bottomHeight,
+    required int half,
+    required int divider,
+    required bool labels,
     required String out,
     void Function(int percent)? onProgress,
   }) async {
@@ -69,8 +83,11 @@ class NativeBridge {
         'recordingEndMs': recordingEnd.inMilliseconds,
         'recordingMirror': recordingMirror,
         'width': width,
-        'topHeight': topHeight,
-        'bottomHeight': bottomHeight,
+        'half': half,
+        'divider': divider,
+        'labels': labels,
+        'sourceLabel': '原视频',
+        'recordingLabel': '我的录像',
         'out': out,
       });
     } on PlatformException catch (e) {

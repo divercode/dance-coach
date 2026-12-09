@@ -166,6 +166,19 @@ class Store {
     await prefs.setString(_metronomeKey, jsonEncode(s.toJson()));
   }
 
+  static const _exportLabelsKey = 'exportLabels';
+
+  /// 合成视频里是否显示"原视频""我的录像"标签，默认显示。
+  static Future<bool> loadExportLabels() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_exportLabelsKey) ?? true;
+  }
+
+  static Future<void> saveExportLabels(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_exportLabelsKey, value);
+  }
+
   /// 记下文件路径对应的视频标识，删除文件时用来清理它的数据。
   static Future<void> rememberKey(String path, String videoKey) async {
     final prefs = await SharedPreferences.getInstance();
