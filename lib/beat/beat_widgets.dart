@@ -266,17 +266,19 @@ class BeatSettingsSection extends StatelessWidget {
     super.key,
     required this.beat,
     required this.engine,
+    required this.click,
     required this.onStartTapAlong,
   });
 
   final BeatController beat;
   final PracticeEngine engine;
+  final ClickSound click;
   final VoidCallback onStartTapAlong;
 
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: beat,
+      listenable: Listenable.merge([beat, click]),
       builder: (context, _) => _build(context),
     );
   }
@@ -390,23 +392,20 @@ class BeatSettingsSection extends StatelessWidget {
           value: s.enabled && grid != null,
           onChanged: grid == null ? null : (v) => setS(s.copyWith(enabled: v)),
         ),
-        Row(
-          children: [
-            const Text('音量'),
-            Expanded(
-              child: Slider(
-                value: s.volume,
-                divisions: 20,
-                label: '${(s.volume * 100).round()}%',
-                onChanged: (v) => setS(s.copyWith(volume: v)),
-              ),
+        if (click.status == ClickStatus.failed)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 4),
+            child: Text(
+              ClickSound.failedMessage,
+              style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.error),
             ),
-            SizedBox(
-              width: 44,
-              child: Text('${(s.volume * 100).round()}%', textAlign: TextAlign.end),
-            ),
-          ],
-        ),
+          )
+        else if (click.status == ClickStatus.loading)
+          _hint('节拍器声音载入中…', muted, theme),
+        _percentRow('节拍器音量', s.volume, (v) => setS(s.copyWith(volume: v))),
+        _percentRow('音乐音量', s.musicVolume, (v) => setS(s.copyWith(musicVolume: v))),
+        _hint('节拍器开着时视频声音的大小。听不清拍子就把音乐调小。', muted, theme),
+        ClickPreviewButton(click: click, volume: s.volume),
         _row(
           '重音',
           [
@@ -456,6 +455,29 @@ class BeatSettingsSection extends StatelessWidget {
           value: s.showBeat,
           onChanged: (v) => setS(s.copyWith(showBeat: v)),
         ),
+        SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          title: const Text('兼容发声'),
+          subtitle: Text(
+            '试听听不到时打开，换一种方式发声'
+            '${click.engine == null ? '' : '（当前：${click.engine == 'track' ? '兼容方式' : '标准方式'}）'}',
+          ),
+          value: s.compatSound,
+          onChanged: (v) => setS(s.copyWith(compatSound: v)),
+        ),
+      ],
+    );
+  }
+
+  Widget _percentRow(String label, double value, ValueChanged<double> onChanged) {
+    final text = '${(value * 100).round()}%';
+    return Row(
+      children: [
+        SizedBox(width: 72, child: Text(label)),
+        Expanded(
+          child: Slider(value: value, divisions: 20, label: text, onChanged: onChanged),
+        ),
+        SizedBox(width: 44, child: Text(text, textAlign: TextAlign.end)),
       ],
     );
   }
@@ -527,4 +549,70 @@ class BeatSettingsSection extends StatelessWidget {
     ),
     child: Text(text),
   );
+}
+
+/// "试听"按钮（BUG-02）：不播视频，按当前音量响重音、次重音、轻音各一声。
+/// 播放失败时在按钮旁提示，方便区分"系统没出声"和"被音乐盖住"。
+class ClickPreviewButton extends StatefulWidget {
+  const ClickPreviewButton({super.key, required this.click, required this.volume});
+
+  final ClickSound click;
+  final double volume;
+
+  @override
+  State<ClickPreviewButton> createState() => _ClickPreviewButtonState();
+}
+
+class _ClickPreviewButtonState extends State<ClickPreviewButton> {
+  bool _playing = false;
+  String? _result;
+  bool _failed = false;
+
+  Future<void> _preview() async {
+    setState(() {
+      _playing = true;
+      _result = null;
+    });
+    final ok = await widget.click.preview(widget.volume);
+    if (!mounted) return;
+    setState(() {
+      _playing = false;
+      _failed = !ok;
+      _result = ok
+          ? (widget.volume <= 0
+                ? '节拍器音量是 0，调大再试'
+                : '应该听到了 高、中、低 三声。听不到就调大手机媒体音量，或打开下面的"兼容发声"')
+          : ClickSound.failedMessage;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 4),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          OutlinedButton.icon(
+            onPressed: _playing ? null : _preview,
+            icon: const Icon(Icons.volume_up),
+            label: Text(_playing ? '试听中…' : '试听'),
+          ),
+          const SizedBox(width: 12),
+          if (_result != null)
+            Expanded(
+              child: Text(
+                _result!,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: _failed
+                      ? theme.colorScheme.error
+                      : theme.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

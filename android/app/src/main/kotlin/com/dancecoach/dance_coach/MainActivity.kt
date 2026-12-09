@@ -20,7 +20,7 @@ class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: MethodChannel? = null
     private val exporter by lazy { StackExporter(applicationContext, mainHandler) }
-    private val clicks = ClickPlayer()
+    private val clicks by lazy { ClickPlayer(applicationContext, mainHandler) }
 
     override fun onDestroy() {
         clicks.release()
@@ -100,19 +100,22 @@ class MainActivity : FlutterActivity() {
                     result.success(StackExporter.canEncode(w, h))
                 }
                 "clickLoad" -> {
-                    val paths = call.argument<List<String>>("paths")
-                    if (paths == null || paths.size != 3) {
+                    // BUG-02：Dart 端直接传声音数据和发声方式，结果里带上失败原因。
+                    val wavs = call.argument<List<ByteArray>>("wavs")
+                    if (wavs == null || wavs.size != 3) {
                         result.error("ARGS", "缺少参数", null)
                         return@setMethodCallHandler
                     }
-                    clicks.load(paths) { ok -> mainHandler.post { result.success(ok) } }
+                    val mode = call.argument<String>("mode") ?: "pool"
+                    clicks.load(wavs, mode) { r -> mainHandler.post { result.success(r) } }
                 }
                 "clickPlay" -> {
-                    clicks.play(
-                        call.argument<Number>("level")?.toInt() ?: 2,
-                        call.argument<Number>("volume")?.toFloat() ?: 1f,
+                    result.success(
+                        clicks.play(
+                            call.argument<Number>("level")?.toInt() ?: 2,
+                            call.argument<Number>("volume")?.toFloat() ?: 1f,
+                        ),
                     )
-                    result.success(null)
                 }
                 "clickRelease" -> {
                     clicks.release()

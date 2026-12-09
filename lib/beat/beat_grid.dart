@@ -327,15 +327,17 @@ ClickLevel clickLevelFor(int number, AccentMode mode, int beatsPerBar) {
 class MetronomeSettings {
   const MetronomeSettings({
     this.enabled = false,
-    this.volume = 0.7,
+    this.volume = 1.0,
     this.accent = AccentMode.oneAndFive,
     this.soundLeadMs = 0,
     this.showBeat = true,
+    this.musicVolume = 1.0,
+    this.compatSound = false,
   });
 
   final bool enabled;
 
-  /// 0～1。
+  /// 节拍器音量，0～1。默认 1.0（BUG-02：0.7 时轻音容易被音乐盖住）。
   final double volume;
   final AccentMode accent;
 
@@ -345,18 +347,28 @@ class MetronomeSettings {
   /// 是否在画面上显示当前拍。
   final bool showBeat;
 
+  /// 节拍器开着时视频（音乐）的音量，0～1。节拍器关着时视频总是原音量。
+  final double musicVolume;
+
+  /// 兼容发声：不用系统 SoundPool，改用常驻 AudioTrack 发声。
+  final bool compatSound;
+
   MetronomeSettings copyWith({
     bool? enabled,
     double? volume,
     AccentMode? accent,
     int? soundLeadMs,
     bool? showBeat,
+    double? musicVolume,
+    bool? compatSound,
   }) => MetronomeSettings(
     enabled: enabled ?? this.enabled,
     volume: volume ?? this.volume,
     accent: accent ?? this.accent,
     soundLeadMs: soundLeadMs ?? this.soundLeadMs,
     showBeat: showBeat ?? this.showBeat,
+    musicVolume: musicVolume ?? this.musicVolume,
+    compatSound: compatSound ?? this.compatSound,
   );
 
   Map<String, Object?> toJson() => {
@@ -365,20 +377,24 @@ class MetronomeSettings {
     'accent': accent.name,
     'soundLeadMs': soundLeadMs,
     'showBeat': showBeat,
+    'musicVolume': musicVolume,
+    'compatSound': compatSound,
   };
 
   factory MetronomeSettings.fromJson(Map<String, Object?> j) {
     const d = MetronomeSettings();
+    double unit(Object? v, double fallback) =>
+        ((v as num?)?.toDouble() ?? fallback).clamp(0.0, 1.0).toDouble();
     return MetronomeSettings(
       enabled: j['enabled'] as bool? ?? d.enabled,
-      volume: ((j['volume'] as num?)?.toDouble() ?? d.volume)
-          .clamp(0.0, 1.0)
-          .toDouble(),
+      volume: unit(j['volume'], d.volume),
       accent: j['accent'] == AccentMode.oneOnly.name
           ? AccentMode.oneOnly
           : AccentMode.oneAndFive,
       soundLeadMs: ((j['soundLeadMs'] as num?)?.toInt() ?? 0).clamp(-200, 200),
       showBeat: j['showBeat'] as bool? ?? d.showBeat,
+      musicVolume: unit(j['musicVolume'], d.musicVolume),
+      compatSound: j['compatSound'] as bool? ?? d.compatSound,
     );
   }
 }

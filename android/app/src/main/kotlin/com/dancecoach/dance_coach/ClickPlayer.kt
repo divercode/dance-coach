@@ -1,60 +1,286 @@
 package com.dancecoach.dance_coach
 
+import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.SoundPool
+import android.os.Build
+import android.os.Handler
 import android.util.Log
+import java.io.File
+import java.util.concurrent.LinkedBlockingQueue
 
 /**
- * 节拍器的点击声：直接用系统 SoundPool，启动时把三种声音预先载入，之后每一拍只是一次 play()。
- * 跟视频声音一样走媒体音量，不抢音频焦点（视频声音不会变小）。
+ * 节拍器的点击声（BUG-02）。两种发声方式：
+ *
+ * - **pool**：系统 SoundPool。三种声音预先载入，每一拍只是一次 play()。
+ * - **track**：自己开一个常驻的 AudioTrack，后台线程不停写数据，点击时把声音混进去。
+ *   不依赖 SoundPool，在 SoundPool 载不进或放不出声的手机上兜底。
+ *
+ * 两种方式都走媒体音量、不抢音频焦点（视频声音不会变小）。
+ * 以前 SoundPool 载入失败时不会回调、play() 失败也不检查，节拍器就"静默不响"。
+ * 现在载入有超时，每一步的结果都写日志，并通过返回值告诉 Dart 端。
  */
-class ClickPlayer {
-    private var pool: SoundPool? = null
-    private val ids = IntArray(3)
-    private var loaded = 0
+class ClickPlayer(private val context: Context, private val main: Handler) {
+    private val debug = context.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0
 
-    /** 载入三种声音（重音、次重音、轻音的 wav 路径），全部载好后回调。 */
-    fun load(paths: List<String>, onDone: (Boolean) -> Unit) {
+    private var engine: String? = null
+    private var generation = 0
+
+    // ---- pool
+    private var pool: SoundPool? = null
+    private val poolIds = IntArray(3)
+
+    // ---- track
+    private var track: AudioTrack? = null
+    private var writer: Thread? = null
+    @Volatile private var running = false
+    private var clips: Array<ShortArray> = emptyArray()
+    private val queue = LinkedBlockingQueue<Pair<Int, Float>>()
+
+    private val attributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(AudioAttributes.USAGE_MEDIA)
+        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        .build()
+
+    /**
+     * 载入三种声音（重音、次重音、轻音的 WAV 数据）。[mode] 是 "pool" 或 "track"。
+     * 结果通过 [onDone] 返回：ok、engine、detail（失败原因）。
+     */
+    fun load(wavs: List<ByteArray>, mode: String, onDone: (Map<String, Any?>) -> Unit) {
         release()
-        val p = SoundPool.Builder()
-            .setMaxStreams(4)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build(),
-            )
-            .build()
-        pool = p
-        loaded = 0
-        var failed = false
-        var answered = false
-        p.setOnLoadCompleteListener { _, _, status ->
-            if (status != 0) failed = true
-            loaded++
-            if (loaded == paths.size && !answered) {
-                answered = true
-                Log.i(TAG, "click sounds loaded, ok=${!failed}")
-                onDone(!failed)
-            }
+        val gen = ++generation
+        if (wavs.size != 3) {
+            onDone(result(false, mode, "需要 3 个声音，收到 ${wavs.size} 个"))
+            return
         }
-        paths.forEachIndexed { i, path -> ids[i] = p.load(path, 1) }
+        if (simulatedFailure()) {
+            Log.w(TAG, "click sounds load failed (simulated), engine=$mode")
+            onDone(result(false, mode, "模拟载入失败"))
+            return
+        }
+        try {
+            when (mode) {
+                "track" -> {
+                    startTrack(wavs)
+                    engine = "track"
+                    Log.i(TAG, "click sounds loaded, engine=track ok=true")
+                    onDone(result(true, "track", null))
+                }
+                else -> loadPool(wavs, gen, onDone)
+            }
+        } catch (e: Throwable) {
+            Log.e(TAG, "click sounds load failed, engine=$mode", e)
+            release()
+            onDone(result(false, mode, e.message ?: e.toString()))
+        }
     }
 
-    fun play(level: Int, volume: Float) {
-        val p = pool ?: return
-        if (loaded < 3 || level !in 0..2) return
+    /** 发一声。返回 false 表示系统没接受这次播放。 */
+    fun play(level: Int, volume: Float): Boolean {
+        if (level !in 0..2) return false
         val v = volume.coerceIn(0f, 1f)
-        p.play(ids[level], v, v, 1, 0, 1f)
+        val ok = when (engine) {
+            "pool" -> {
+                val p = pool
+                val stream = p?.play(poolIds[level], v, v, 1, 0, 1f) ?: 0
+                if (stream == 0) Log.w(TAG, "click play failed, engine=pool level=$level streamId=0")
+                stream != 0
+            }
+            "track" -> {
+                val t = track
+                val alive = running && t != null && t.playState == AudioTrack.PLAYSTATE_PLAYING
+                if (alive) queue.offer(level to v)
+                else Log.w(TAG, "click play failed, engine=track running=$running state=${t?.playState}")
+                alive
+            }
+            else -> {
+                Log.w(TAG, "click play ignored: no sounds loaded")
+                false
+            }
+        }
+        if (debug && ok) Log.d(TAG, "click play engine=$engine level=$level volume=$v")
+        return ok
     }
 
     fun release() {
+        generation++
+        engine = null
         pool?.release()
         pool = null
-        loaded = 0
+        running = false
+        writer?.interrupt()
+        writer = null
+        track?.let {
+            try { it.stop() } catch (_: Throwable) {}
+            it.release()
+        }
+        track = null
+        queue.clear()
     }
+
+    // ------------------------------------------------------------ SoundPool
+
+    private fun loadPool(wavs: List<ByteArray>, gen: Int, onDone: (Map<String, Any?>) -> Unit) {
+        val dir = File(context.cacheDir, "metronome").apply { mkdirs() }
+        val p = SoundPool.Builder().setMaxStreams(4).setAudioAttributes(attributes).build()
+        pool = p
+        val statuses = IntArray(3) { Int.MIN_VALUE }
+        var answered = false
+
+        fun finish(ok: Boolean, detail: String?) {
+            if (answered || gen != generation) return
+            answered = true
+            Log.i(TAG, "click sounds loaded, engine=pool ok=$ok statuses=${statuses.joinToString()} ${detail ?: ""}")
+            if (ok) engine = "pool" else { pool?.release(); pool = null }
+            onDone(result(ok, "pool", detail))
+        }
+
+        p.setOnLoadCompleteListener { _, sampleId, status ->
+            val i = poolIds.indexOf(sampleId)
+            if (i >= 0) statuses[i] = status
+            if (status != 0) finish(false, "第 ${i + 1} 个声音载入失败（status=$status）")
+            else if (statuses.all { it == 0 }) finish(true, null)
+        }
+        for (i in 0..2) {
+            val f = File(dir, "click_$i.wav")
+            f.writeBytes(wavs[i])
+            val id = p.load(f.path, 1)
+            // load() 打不开文件时返回 0，而且不会再回调。
+            if (id == 0) {
+                finish(false, "第 ${i + 1} 个声音打不开")
+                return
+            }
+            poolIds[i] = id
+        }
+        // 个别手机载入回调一直不来，等太久就当失败，好让 Dart 端换方式。
+        main.postDelayed({ finish(false, "载入超时") }, 2500)
+    }
+
+    // ------------------------------------------------------------ AudioTrack
+
+    private fun startTrack(wavs: List<ByteArray>) {
+        clips = Array(3) { pcmOf(wavs[it]) }
+        val rate = SAMPLE_RATE
+        val chunk = rate / 100 // 每次写 10 毫秒
+        val minBuf = AudioTrack.getMinBufferSize(
+            rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT,
+        )
+        val bufBytes = maxOf(minBuf, chunk * 2 * 4)
+        val t = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val b = AudioTrack.Builder()
+                .setAudioAttributes(attributes)
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setSampleRate(rate)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build(),
+                )
+                .setBufferSizeInBytes(bufBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                b.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            }
+            b.build()
+        } else {
+            @Suppress("DEPRECATION")
+            AudioTrack(
+                AudioManager.STREAM_MUSIC, rate, AudioFormat.CHANNEL_OUT_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, bufBytes, AudioTrack.MODE_STREAM,
+            )
+        }
+        if (t.state != AudioTrack.STATE_INITIALIZED) {
+            t.release()
+            throw IllegalStateException("AudioTrack 初始化失败（state=${t.state}）")
+        }
+        t.play()
+        track = t
+        running = true
+        val local = clips
+        writer = Thread({ writeLoop(t, local, chunk) }, "dance-click").apply {
+            priority = Thread.MAX_PRIORITY
+            start()
+        }
+    }
+
+    /** 不停写 10 毫秒一块的数据：平时是静音，有点击时把声音混进去。保证延迟稳定。 */
+    private fun writeLoop(t: AudioTrack, clips: Array<ShortArray>, chunk: Int) {
+        val out = ShortArray(chunk)
+        val mix = FloatArray(chunk)
+        // 正在响的声音：（第几种，已经放到第几个采样，音量）
+        val voices = ArrayList<FloatArray>()
+        try {
+            while (running) {
+                while (true) {
+                    val (level, v) = queue.poll() ?: break
+                    voices.add(floatArrayOf(level.toFloat(), 0f, v))
+                }
+                java.util.Arrays.fill(mix, 0f)
+                val it = voices.iterator()
+                while (it.hasNext()) {
+                    val voice = it.next()
+                    val clip = clips[voice[0].toInt()]
+                    var pos = voice[1].toInt()
+                    val gain = voice[2]
+                    var i = 0
+                    while (i < chunk && pos < clip.size) {
+                        mix[i] += clip[pos] * gain
+                        i++
+                        pos++
+                    }
+                    if (pos >= clip.size) it.remove() else voice[1] = pos.toFloat()
+                }
+                for (i in 0 until chunk) {
+                    out[i] = mix[i].coerceIn(-32768f, 32767f).toInt().toShort()
+                }
+                val n = t.write(out, 0, chunk)
+                if (n < 0) {
+                    Log.w(TAG, "click track write failed: $n")
+                    running = false
+                }
+            }
+        } catch (_: InterruptedException) {
+        } catch (e: Throwable) {
+            Log.e(TAG, "click track writer crashed", e)
+            running = false
+        }
+    }
+
+    // ------------------------------------------------------------ 工具
+
+    /**
+     * 测试用（只在调试版生效）：App 私有目录里有 `click_fail` 文件时载入直接失败。
+     * 文件内容是 `once` 时只失败一次（随后删掉文件），用来测"失败后自动重试"。
+     * 创建：`adb shell run-as com.dancecoach.dance_coach sh -c 'echo once > files/click_fail'`
+     */
+    private fun simulatedFailure(): Boolean {
+        if (!debug) return false
+        val f = File(context.filesDir, "click_fail")
+        if (!f.exists()) return false
+        if (f.readText().trim() == "once") f.delete()
+        return true
+    }
+
+    private fun result(ok: Boolean, engine: String, detail: String?) =
+        mapOf("ok" to ok, "engine" to engine, "detail" to detail)
 
     private companion object {
         const val TAG = "DanceCoach"
+        const val SAMPLE_RATE = 44100
+
+        /** 取出 WAV 里的 16 位单声道采样（Dart 端生成的固定格式，44 字节文件头）。 */
+        fun pcmOf(wav: ByteArray): ShortArray {
+            val n = (wav.size - 44) / 2
+            require(n > 0) { "声音数据是空的" }
+            return ShortArray(n) {
+                val lo = wav[44 + it * 2].toInt() and 0xff
+                val hi = wav[45 + it * 2].toInt()
+                ((hi shl 8) or lo).toShort()
+            }
+        }
     }
 }

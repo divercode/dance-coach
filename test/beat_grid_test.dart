@@ -168,6 +168,8 @@ void main() {
         accent: AccentMode.oneOnly,
         soundLeadMs: -60,
         showBeat: false,
+        musicVolume: 0.35,
+        compatSound: true,
       );
       final back = MetronomeSettings.fromJson(s.toJson());
       expect(back.toJson(), s.toJson());
@@ -175,6 +177,20 @@ void main() {
         MetronomeSettings.fromJson({'soundLeadMs': 900}).soundLeadMs,
         200,
       );
+    });
+
+    test('BUG-02：新增设置的默认值，旧数据兼容', () {
+      const d = MetronomeSettings();
+      expect(d.volume, 1.0);
+      expect(d.musicVolume, 1.0);
+      expect(d.compatSound, isFalse);
+      // 旧版本保存的设置没有新字段，音量保持用户原来的值。
+      final old = MetronomeSettings.fromJson({'enabled': true, 'volume': 0.7});
+      expect(old.volume, 0.7);
+      expect(old.musicVolume, 1.0);
+      expect(old.compatSound, isFalse);
+      expect(MetronomeSettings.fromJson({'musicVolume': 3}).musicVolume, 1.0);
+      expect(MetronomeSettings.fromJson({'musicVolume': -1}).musicVolume, 0.0);
     });
   });
 }

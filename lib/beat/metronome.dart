@@ -1,21 +1,52 @@
 import 'dart:async';
-import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
-import 'package:path_provider/path_provider.dart';
 
 import 'beat_grid.dart';
 
+/// 节拍器声音的载入状态。
+enum ClickStatus { loading, ready, failed }
+
 /// 节拍器的三种声音：重音、次重音、轻音。
 ///
-/// 用系统 SoundPool 直接播放（原生端 ClickPlayer）：启动时把三种声音预先载入，
-/// 之后每一拍只发一次播放命令。早先用 audioplayers 的低延迟模式，每一拍都重新设置声源，
-/// 部分手机上会丢掉不少拍，听起来就是"没声音"。和视频声音一样走媒体音量，不抢音频焦点。
-class ClickSound {
-  static const _ch = MethodChannel('dance_coach/native');
-  bool _ready = false;
+/// 由原生端 ClickPlayer 发声，有两种方式（BUG-02）：
+/// - `pool`：系统 SoundPool，三种声音预先载入，每一拍只发一次播放命令；
+/// - `track`：常驻 AudioTrack，自己混音。SoundPool 载不进或放不出声时兜底。
+///
+/// 都走媒体音量，不抢音频焦点。载入和每一拍的播放结果都会检查：
+/// 载入失败会重试并换方式，仍然失败时 [status] 为 [ClickStatus.failed]，界面据此提示用户；
+/// 播放连续失败时自动重新载入。
+class ClickSound extends ChangeNotifier {
+  ClickSound({MethodChannel? channel})
+    : _ch = channel ?? const MethodChannel('dance_coach/native');
+
+  final MethodChannel _ch;
+
+  /// 给用户看的失败提示（需求 BUG-02 4.1）。
+  static const failedMessage = '节拍器声音加载失败，请重启 App；仍不行请反馈手机型号';
+
+  ClickStatus _status = ClickStatus.loading;
+  ClickStatus get status => _status;
+
+  /// 正在用的发声方式：`pool` 或 `track`。
+  String? _engine;
+  String? get engine => _engine;
+
+  /// 最近一次失败的原因（写日志、给开发者看）。
+  String? _error;
+  String? get error => _error;
+
+  bool _compat = false;
+  bool _disposed = false;
+  int _loadSeq = 0;
+  int _failStreak = 0;
+  Future<void>? _loading;
+
+  /// 连续这么多拍播放失败就重新载入。
+  static const _failLimit = 2;
+  static const _loadTimeout = Duration(seconds: 4);
 
   /// 三档音高明显不同；声音带泛音、比倒计时滴答声更长更响，音乐很吵时也听得清。
   static const _spec = {
@@ -24,21 +55,6 @@ class ClickSound {
     ClickLevel.weak: 1100.0,
   };
 
-  Future<void> init() async {
-    try {
-      final dir = await getTemporaryDirectory();
-      final paths = <String>[];
-      for (final level in ClickLevel.values) {
-        final path = '${dir.path}/metronome_${level.name}.wav';
-        await File(path).writeAsBytes(clickWav(frequency: _spec[level]!));
-        paths.add(path);
-      }
-      _ready = await _ch.invokeMethod<bool>('clickLoad', {'paths': paths}) ?? false;
-    } catch (_) {
-      _ready = false;
-    }
-  }
-
   /// 同一个音量设置下三档的相对响度。轻音也不能太轻，否则被音乐盖住。
   static const _gain = {
     ClickLevel.strong: 1.0,
@@ -46,20 +62,139 @@ class ClickSound {
     ClickLevel.weak: 0.8,
   };
 
-  void play(ClickLevel level, double volume) {
-    if (!_ready || volume <= 0) return;
-    final v = (volume * _gain[level]!).clamp(0.0, 1.0);
-    _ch.invokeMethod<void>('clickPlay', {
-      'level': ClickLevel.values.indexOf(level),
-      'volume': v,
-    }).catchError((Object _) {});
+  /// 载入声音。[compat] 为 true 时先用 AudioTrack（"兼容发声"开关）。
+  /// 每种方式试两次，都不行再换另一种。
+  Future<void> init({bool compat = false}) {
+    _compat = compat;
+    final order = compat ? ['track', 'pool'] : ['pool', 'track'];
+    return _loading = _load(order, attempts: 2);
   }
 
-  Future<void> dispose() async {
-    _ready = false;
+  /// 换发声方式（"兼容发声"开关改了）。
+  Future<void> setCompat(bool compat) async {
+    if (compat == _compat && _status != ClickStatus.failed) return;
+    await init(compat: compat);
+  }
+
+  Future<void> _load(List<String> order, {required int attempts}) async {
+    final seq = ++_loadSeq;
+    _set(ClickStatus.loading);
+    final wavs = [
+      for (final level in ClickLevel.values) clickWav(frequency: _spec[level]!),
+    ];
+    final problems = <String>[];
+    for (final mode in order) {
+      for (var i = 0; i < attempts; i++) {
+        if (_disposed || seq != _loadSeq) return;
+        try {
+          final r = await _ch
+              .invokeMapMethod<String, Object?>('clickLoad', {
+                'wavs': wavs,
+                'mode': mode,
+              })
+              .timeout(_loadTimeout);
+          if (seq != _loadSeq) return;
+          if (r?['ok'] == true) {
+            _engine = r?['engine'] as String? ?? mode;
+            _error = problems.isEmpty ? null : problems.join('；');
+            _failStreak = 0;
+            if (problems.isNotEmpty) {
+              debugPrint('ClickSound: loaded with $_engine after: $_error');
+            }
+            _set(ClickStatus.ready);
+            return;
+          }
+          problems.add('$mode: ${r?['detail'] ?? '未知原因'}');
+        } on TimeoutException {
+          problems.add('$mode: 超时');
+        } catch (e) {
+          problems.add('$mode: $e');
+        }
+      }
+    }
+    if (seq != _loadSeq) return;
+    _engine = null;
+    _error = problems.join('；');
+    debugPrint('ClickSound: load failed: $_error');
+    _set(ClickStatus.failed);
+  }
+
+  /// 节拍器每一拍调用。不等结果；失败会计数，连续失败就重新载入。
+  void play(ClickLevel level, double volume) {
+    if (volume <= 0) return;
+    if (_status != ClickStatus.ready) {
+      _onPlayFailed('声音没有载入（$_status）');
+      return;
+    }
+    unawaited(_playNow(level, volume));
+  }
+
+  Future<bool> _playNow(ClickLevel level, double volume) async {
+    final v = (volume * _gain[level]!).clamp(0.0, 1.0);
+    bool ok;
+    String? why;
     try {
-      await _ch.invokeMethod<void>('clickRelease');
-    } catch (_) {}
+      ok =
+          await _ch.invokeMethod<bool>('clickPlay', {
+            'level': ClickLevel.values.indexOf(level),
+            'volume': v,
+          }) ??
+          false;
+      if (!ok) why = '系统没有接受播放（$_engine）';
+    } catch (e) {
+      ok = false;
+      why = '$e';
+    }
+    if (ok) {
+      _failStreak = 0;
+    } else {
+      _onPlayFailed(why!);
+    }
+    return ok;
+  }
+
+  void _onPlayFailed(String why) {
+    if (_disposed) return;
+    _failStreak++;
+    debugPrint('ClickSound: play failed ($_failStreak): $why');
+    if (_failStreak < _failLimit || _status == ClickStatus.loading) return;
+    _failStreak = 0;
+    // 重新载入一次：原来用 SoundPool 的先再试 SoundPool，再换 AudioTrack。
+    final first = _engine ?? (_compat ? 'track' : 'pool');
+    final second = first == 'pool' ? 'track' : 'pool';
+    _loading = _load([first, second], attempts: 1);
+  }
+
+  /// "试听"：不播视频，按 [volume] 依次响重音、次重音、轻音各一声。
+  /// 返回三声是否都播放成功；没载入好时先重新载入一次。
+  Future<bool> preview(
+    double volume, {
+    Duration gap = const Duration(milliseconds: 450),
+  }) async {
+    if (_status == ClickStatus.loading) await _loading;
+    if (_status == ClickStatus.failed) await init(compat: _compat);
+    if (_status != ClickStatus.ready) return false;
+    var all = true;
+    for (final level in ClickLevel.values) {
+      final ok = await _playNow(level, volume <= 0 ? 0.0 : volume);
+      all = all && ok;
+      if (level != ClickLevel.values.last) await Future<void>.delayed(gap);
+    }
+    return all;
+  }
+
+  void _set(ClickStatus s) {
+    if (_disposed) return;
+    _status = s;
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _loadSeq++;
+    _ch.invokeMethod<void>('clickRelease').catchError((Object _) {});
+    super.dispose();
   }
 
   /// 节拍器的一声：约 80 毫秒，起音很快、衰减较慢，基音加上二、三次泛音，

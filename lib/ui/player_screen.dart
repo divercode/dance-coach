@@ -76,9 +76,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     _ticker = createTicker((_) => _onFrame());
     WakelockPlus.enable().catchError((Object _) {});
     _sound.init();
-    _click.init();
     Store.loadMetronome().then((s) {
       _savedMetronome = s;
+      // 按保存的"兼容发声"开关载入节拍器声音（BUG-02）。
+      _click.init(compat: s.compatSound);
       _beat.loadSettings(s);
     });
     _beat.addListener(_onBeatChanged);
@@ -249,6 +250,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         _mirrored = saved?.mirrored ?? !preMirrored;
         _savedSnapshot = _snapshot();
       });
+      _applyMusicVolume();
       if (saved != null && !silent && (saved.a != null || saved.b != null)) {
         _toast('已恢复上次的 A/B 点和设置');
       } else if (saved?.mirrored == null && preMirrored && !silent) {
@@ -306,8 +308,20 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_savedMetronome != null && s != _savedMetronome) {
       _savedMetronome = s;
       Store.saveMetronome(s);
+      _click.setCompat(s.compatSound);
     }
+    _applyMusicVolume();
     _scheduleSave();
+  }
+
+  /// 节拍器在响时按"音乐音量"压低视频声音，其他时候视频原音量（BUG-02）。
+  void _applyMusicVolume() {
+    final controller = _controller;
+    if (controller == null) return;
+    final v = _beat.active ? _beat.settings.musicVolume : 1.0;
+    if ((controller.value.volume - v).abs() > 0.001) {
+      controller.setVolume(v).catchError((Object _) {});
+    }
   }
 
   void _toggleMetronome() {
@@ -318,7 +332,11 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     final s = _beat.settings;
     _beat.updateSettings(s.copyWith(enabled: !s.enabled));
-    _toast(s.enabled ? '节拍器已关' : '节拍器已开');
+    if (!s.enabled && _click.status == ClickStatus.failed) {
+      _toast(ClickSound.failedMessage);
+    } else {
+      _toast(s.enabled ? '节拍器已关' : '节拍器已开');
+    }
   }
 
   Future<void> _startTapAlong() async {
@@ -524,6 +542,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           child: SettingsSheet(
             engine: engine,
             beat: _beat,
+            click: _click,
             onStartTapAlong: () {
               Navigator.pop(context);
               _startTapAlong();

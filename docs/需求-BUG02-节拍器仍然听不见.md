@@ -4,10 +4,10 @@
 |---|---|
 | 类型 | 缺陷修复 |
 | 优先级 | 高（节拍器是 FEAT-01 的核心，听不见等于没有这个功能） |
-| 状态 | 待开发 |
+| 状态 | **已完成**，待真机验收（AC-1、AC-2 需要真机；实现说明见第 7 节，提交见第 7.6 节） |
 | 来源 | 用户反馈，2026-12-09（第二次反馈；第一次反馈后已做 `bf62998`） |
 | 出现版本 | 含 `bf62998` 的测试包（v0.1.0 之后单独发给用户的 apk）。v0.1.0 本身不含 `bf62998`，听不见是已知问题 |
-| 涉及代码 | `lib/beat/metronome.dart`（`ClickSound`、`MetronomeDriver`）、`android/.../ClickPlayer.kt`、`android/.../MainActivity.kt`（`clickLoad` / `clickPlay`）、`lib/ui/player_screen.dart`、`lib/beat/beat_widgets.dart` |
+| 涉及代码 | `lib/beat/metronome.dart`（`ClickSound`、`MetronomeDriver`）、`lib/beat/beat_grid.dart`（`MetronomeSettings`）、`lib/ui/settings_sheet.dart`、`android/.../ClickPlayer.kt`、`android/.../MainActivity.kt`（`clickLoad` / `clickPlay`）、`lib/ui/player_screen.dart`、`lib/beat/beat_widgets.dart` |
 | 测试文档 | [测试-BUG02-节拍器仍然听不见.md](测试-BUG02-节拍器仍然听不见.md) |
 | 相关需求 | [FEAT-01 节拍点与节拍器](需求-FEAT01-节拍点与节拍器.md)（第 10.5 节记录了 `bf62998` 的改法） |
 
@@ -83,3 +83,63 @@
 | AC-4 | 声音载入失败时有明确提示，不再"静默不响" |
 | AC-5 | 媒体音量最大、音乐很响时，节拍器 100% 每一拍都能听出来；调小"音乐音量"后更清楚 |
 | AC-6 | 视频声音不受影响（不变小、不中断）；节拍和画面仍然对齐（FEAT-01 原有用例回归通过） |
+
+## 7. 实现说明（开发填写）
+
+### 7.1 结论
+
+真机还没拿到用户的日志，所以第 3 节的 R1～R3 **一起处理**，不先等排查结果。第 4.1～4.3 节都做了，4.2 的兜底方式也一起做了：
+
+| 原因 | 原来的问题 | 现在 |
+|---|---|---|
+| R1 载入失败 | `SoundPool.load` 返回 0 或回调没全部回来时，Dart 端会一直等下去，节拍器"没准备好"却没有任何提示 | 载入返回 0 立刻算失败；2.5 秒内回调没回来也算失败（Dart 端再加 4 秒超时兜底）；失败原因写日志并返回给 Dart 端 |
+| R2 系统没放出来 | `SoundPool.play` 的返回值没检查 | 每次发声都检查返回值，连续 2 拍失败就自动重新载入；还有第二种发声方式兜底（7.2） |
+| R3 被音乐盖住 | 节拍器默认音量 70%，轻音只有媒体音量的 56% | 默认音量改为 100%；加"音乐音量"滑块（4.3） |
+
+### 7.2 两种发声方式
+
+| 方式 | 做法 | 用在 |
+|---|---|---|
+| 标准方式（`pool`） | 系统 SoundPool，三种声音预先载入，每拍一次 `play()` | 默认 |
+| 兼容方式（`track`） | 原生端开一个常驻 `AudioTrack`（44.1kHz 单声道，低延迟模式），后台线程每 10 毫秒写一块数据：平时写静音，有点击时把声音混进去 | SoundPool 载不进时自动换用；用户也可以在设置里打开"兼容发声"直接用它 |
+
+两种方式都走媒体音量，不申请音频焦点，所以视频声音不会被压小或中断（AC-6）。声音数据改为 Dart 端直接传给原生端，不再写临时文件（少一个可能失败的环节）。
+
+载入顺序：默认先用标准方式（试 2 次），不行再用兼容方式（试 2 次）；打开"兼容发声"时顺序反过来。全部失败才显示失败提示。
+
+### 7.3 界面（设置 → 节拍）
+
+- **节拍器音量**（原"音量"）：默认从 70% 改为 100%。已经保存过设置的用户保持原来的值；
+- **音乐音量**：0～100%，默认 100%，全局记住。只在节拍器真正在响（打开并且有节拍网格）时作用到视频，关掉节拍器后视频恢复原音量；
+- **试听**：不播视频，按节拍器音量依次响重音、次重音、轻音（间隔 0.45 秒）。旁边显示结果：成功时提示"应该听到了高、中、低三声。听不到就调大手机媒体音量，或打开下面的'兼容发声'"，失败时显示失败提示；声音没载入时会先重新载入一次再试；
+- **失败提示**：载入失败时，"节拍器"开关下方用红字显示"节拍器声音加载失败，请重启 App；仍不行请反馈手机型号"；播放页点音符按钮打开节拍器时也弹这句；
+- **兼容发声**开关：说明"试听听不到时打开，换一种方式发声"，后面显示当前用的是哪种方式。
+
+### 7.4 日志（logcat 标签 `DanceCoach`）
+
+| 内容 | 正式版 | 调试版 |
+|---|---|---|
+| 载入结果：`click sounds loaded, engine=pool ok=true statuses=0, 0, 0`（每种声音的载入状态） | 记 | 记 |
+| 发声失败：`click play failed, engine=pool level=0 streamId=0` | 记 | 记 |
+| 每一拍：`click play engine=pool level=0 volume=0.7` | 不记 | 记 |
+
+Dart 端的载入失败原因、发声失败次数也会打印（`ClickSound: ...`）。
+
+### 7.5 测试用的失败模拟（只在调试版生效）
+
+App 私有目录里有 `click_fail` 文件时，载入直接失败；文件内容是 `once` 时只失败一次（用后删除），用来测自动重试：
+
+```
+adb shell run-as com.dancecoach.dance_coach sh -c 'echo always > files/click_fail'
+adb shell run-as com.dancecoach.dance_coach sh -c 'echo once > files/click_fail'
+adb shell run-as com.dancecoach.dance_coach rm files/click_fail
+```
+
+写好后强制停止 App 再打开即可。
+
+### 7.6 验证情况和提交
+
+- 单元测试：`test/click_sound_test.dart`（载入、换方式、失败、试听、发声失败重新载入）、`test/beat_grid_test.dart`（新设置的存取和默认值）；
+- 模拟器（Pixel 8 镜像）：两种方式都能载入，试听三声都返回成功；播放时每拍都发声，间隔和 BPM、播放速度一致；失败模拟下红字提示正常，`once` 时自动换方式后恢复；
+- **没做**：真机"耳朵听得到"（AC-1、AC-2、AC-5），需要按测试文档在真机上验收；
+- 提交：见 PR 中 BUG-02 的提交（分支 `fix/bug02-metronome-silent`）。

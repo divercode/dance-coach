@@ -12,11 +12,15 @@ class SettingsSheet extends StatefulWidget {
     super.key,
     required this.engine,
     required this.beat,
+    required this.click,
     required this.onStartTapAlong,
   });
 
   final PracticeEngine engine;
   final BeatController beat;
+
+  /// 节拍器声音：试听、显示载入状态（BUG-02）。
+  final ClickSound click;
 
   /// 关掉设置面板，开始跟拍。
   final VoidCallback onStartTapAlong;
@@ -49,6 +53,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 const _SectionTitle('节拍'),
                 BeatSettingsSection(
                   beat: widget.beat,
+                  click: widget.click,
                   engine: engine,
                   onStartTapAlong: widget.onStartTapAlong,
                 ),
