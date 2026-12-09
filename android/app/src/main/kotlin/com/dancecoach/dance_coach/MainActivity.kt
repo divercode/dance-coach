@@ -20,6 +20,12 @@ class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: MethodChannel? = null
     private val exporter by lazy { StackExporter(applicationContext, mainHandler) }
+    private val clicks = ClickPlayer()
+
+    override fun onDestroy() {
+        clicks.release()
+        super.onDestroy()
+    }
 
     // 冷启动时收到的分享文字，等 Dart 端准备好后来取。
     private var pendingShare: String? = null
@@ -92,6 +98,25 @@ class MainActivity : FlutterActivity() {
                     val w = call.argument<Number>("width")?.toInt() ?: 1080
                     val h = call.argument<Number>("height")?.toInt() ?: 1920
                     result.success(StackExporter.canEncode(w, h))
+                }
+                "clickLoad" -> {
+                    val paths = call.argument<List<String>>("paths")
+                    if (paths == null || paths.size != 3) {
+                        result.error("ARGS", "缺少参数", null)
+                        return@setMethodCallHandler
+                    }
+                    clicks.load(paths) { ok -> mainHandler.post { result.success(ok) } }
+                }
+                "clickPlay" -> {
+                    clicks.play(
+                        call.argument<Number>("level")?.toInt() ?: 2,
+                        call.argument<Number>("volume")?.toFloat() ?: 1f,
+                    )
+                    result.success(null)
+                }
+                "clickRelease" -> {
+                    clicks.release()
+                    result.success(null)
                 }
                 "stackCancel" -> {
                     exporter.cancel()

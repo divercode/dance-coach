@@ -62,7 +62,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 节拍网格、节拍器（FEAT-01）。
   final BeatController _beat = BeatController();
   final ClickSound _click = ClickSound();
-  late final MetronomeDriver _metro = MetronomeDriver(_click);
+  late final MetronomeDriver _metro = MetronomeDriver(_click.play);
   MetronomeSettings? _savedMetronome;
 
   /// 正在跟拍：下方控件换成敲击面板。

@@ -1,72 +1,113 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math' as math;
 
-import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 
-import '../tick_sound.dart';
 import 'beat_grid.dart';
 
-/// 节拍器的三种声音：重音、次重音、轻音。和倒计时滴答声一样不抢音频焦点，
-/// 视频原声不会变小或中断。
+/// 节拍器的三种声音：重音、次重音、轻音。
+///
+/// 用系统 SoundPool 直接播放（原生端 ClickPlayer）：启动时把三种声音预先载入，
+/// 之后每一拍只发一次播放命令。早先用 audioplayers 的低延迟模式，每一拍都重新设置声源，
+/// 部分手机上会丢掉不少拍，听起来就是"没声音"。和视频声音一样走媒体音量，不抢音频焦点。
 class ClickSound {
-  final Map<ClickLevel, AudioPlayer> _players = {
-    for (final l in ClickLevel.values) l: AudioPlayer(),
-  };
-  final Map<ClickLevel, String> _paths = {};
+  static const _ch = MethodChannel('dance_coach/native');
   bool _ready = false;
+
+  /// 三档音高明显不同；声音带泛音、比倒计时滴答声更长更响，音乐很吵时也听得清。
+  static const _spec = {
+    ClickLevel.strong: 1760.0,
+    ClickLevel.medium: 1320.0,
+    ClickLevel.weak: 1100.0,
+  };
 
   Future<void> init() async {
     try {
       final dir = await getTemporaryDirectory();
-      // 短促、高频，视频原声很响时也听得清；三档音高明显不同。
-      const spec = {
-        ClickLevel.strong: (1760.0, 1.0),
-        ClickLevel.medium: (1320.0, 0.8),
-        ClickLevel.weak: (990.0, 0.6),
-      };
-      for (final MapEntry(key: level, value: (freq, _)) in spec.entries) {
-        final path = '${dir.path}/click_${level.name}.wav';
-        await File(path).writeAsBytes(
-          TickSound.beepWav(frequency: freq, milliseconds: 45, decay: 70),
-        );
-        _paths[level] = path;
+      final paths = <String>[];
+      for (final level in ClickLevel.values) {
+        final path = '${dir.path}/metronome_${level.name}.wav';
+        await File(path).writeAsBytes(clickWav(frequency: _spec[level]!));
+        paths.add(path);
       }
-      final context = AudioContext(
-        android: const AudioContextAndroid(audioFocus: AndroidAudioFocus.none),
-      );
-      for (final p in _players.values) {
-        await p.setAudioContext(context);
-        await p.setPlayerMode(PlayerMode.lowLatency);
-        await p.setReleaseMode(ReleaseMode.stop);
-      }
-      _ready = true;
+      _ready = await _ch.invokeMethod<bool>('clickLoad', {'paths': paths}) ?? false;
     } catch (_) {
       _ready = false;
     }
   }
 
+  /// 同一个音量设置下三档的相对响度。轻音也不能太轻，否则被音乐盖住。
   static const _gain = {
     ClickLevel.strong: 1.0,
-    ClickLevel.medium: 0.8,
-    ClickLevel.weak: 0.6,
+    ClickLevel.medium: 0.9,
+    ClickLevel.weak: 0.8,
   };
 
   void play(ClickLevel level, double volume) {
     if (!_ready || volume <= 0) return;
     final v = (volume * _gain[level]!).clamp(0.0, 1.0);
-    _players[level]!
-        .play(DeviceFileSource(_paths[level]!), volume: v)
-        .catchError((Object _) {});
+    _ch.invokeMethod<void>('clickPlay', {
+      'level': ClickLevel.values.indexOf(level),
+      'volume': v,
+    }).catchError((Object _) {});
   }
 
   Future<void> dispose() async {
-    for (final p in _players.values) {
-      await p.dispose();
+    _ready = false;
+    try {
+      await _ch.invokeMethod<void>('clickRelease');
+    } catch (_) {}
+  }
+
+  /// 节拍器的一声：约 80 毫秒，起音很快、衰减较慢，基音加上二、三次泛音，
+  /// 接近满幅（像敲木鱼/拍子器），比纯正弦"嘀"更容易从音乐里听出来。
+  @visibleForTesting
+  static Uint8List clickWav({
+    required double frequency,
+    int sampleRate = 44100,
+    int milliseconds = 80,
+  }) {
+    final samples = sampleRate * milliseconds ~/ 1000;
+    final dataBytes = samples * 2;
+    final data = ByteData(44 + dataBytes);
+
+    void ascii(int offset, String s) {
+      for (var i = 0; i < s.length; i++) {
+        data.setUint8(offset + i, s.codeUnitAt(i));
+      }
     }
+
+    ascii(0, 'RIFF');
+    data.setUint32(4, 36 + dataBytes, Endian.little);
+    ascii(8, 'WAVE');
+    ascii(12, 'fmt ');
+    data.setUint32(16, 16, Endian.little);
+    data.setUint16(20, 1, Endian.little); // PCM
+    data.setUint16(22, 1, Endian.little); // 单声道
+    data.setUint32(24, sampleRate, Endian.little);
+    data.setUint32(28, sampleRate * 2, Endian.little);
+    data.setUint16(32, 2, Endian.little);
+    data.setUint16(34, 16, Endian.little);
+    ascii(36, 'data');
+    data.setUint32(40, dataBytes, Endian.little);
+
+    const attack = 0.002; // 2 毫秒起音，避免爆音
+    for (var i = 0; i < samples; i++) {
+      final t = i / sampleRate;
+      final env = (t < attack ? t / attack : 1.0) * math.exp(-t * 28);
+      final w = 2 * math.pi * frequency * t;
+      final v = (0.65 * math.sin(w) + 0.25 * math.sin(2 * w) + 0.1 * math.sin(3 * w)) *
+          env *
+          0.98;
+      data.setInt16(44 + i * 2, (v.clamp(-1.0, 1.0) * 32767).round(), Endian.little);
+    }
+    return data.buffer.asUint8List();
   }
 }
+
 
 /// 节拍网格和节拍器设置。网格按视频保存（存在练习状态里），设置是全局的。
 class BeatController extends ChangeNotifier {
@@ -100,7 +141,9 @@ class BeatController extends ChangeNotifier {
   }
 
   void loadSettings(MetronomeSettings s) {
-    _settings = s.copyWith(enabled: s.enabled && _grid != null);
+    // 启动时视频可能还没载入（还没有网格），不能因此把用户打开的节拍器关掉；
+    // 没有网格时 [active] 本来就是 false，不会响。
+    _settings = s;
     notifyListeners();
   }
 
@@ -115,9 +158,10 @@ class BeatController extends ChangeNotifier {
 /// 不另外起计时器单独打拍子，而是每帧看视频位置：离下一拍不到一帧时，
 /// 用短定时器精确到那一刻发声。慢放快放、拖动、AB 跳回、暂停继续都自动对齐。
 class MetronomeDriver {
-  MetronomeDriver(this.sound);
+  MetronomeDriver(this.play);
 
-  final ClickSound sound;
+  /// 发出一声（ClickSound.play），测试时可以换成记录。
+  final void Function(ClickLevel level, double volume) play;
 
   int? _lastFired;
   Duration? _lastPos;
@@ -195,7 +239,7 @@ class MetronomeDriver {
       _pending = null;
       _pendingIndex = null;
       _lastFired = next;
-      sound.play(level, volume);
+      play(level, volume);
     });
   }
 
