@@ -1,0 +1,433 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:camera/camera.dart';
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:video_player/video_player.dart';
+
+import '../models.dart';
+import '../skin/skin.dart';
+import '../skin/skin_widgets.dart';
+import '../tick_sound.dart';
+import 'compare_page.dart';
+
+/// 录制对比：倒计时后从 A 点播放原视频，同时用前置摄像头录下自己，到 B 点自动停，
+/// 然后进入对比页。
+class RecordPage extends StatefulWidget {
+  const RecordPage({
+    super.key,
+    required this.videoPath,
+    required this.a,
+    required this.b,
+    required this.speed,
+    required this.mirrored,
+    required this.config,
+    this.bpm,
+  });
+
+  final String videoPath;
+  final Duration a;
+  final Duration b;
+  final double speed;
+
+  /// 原视频是否按镜像显示（跟练习页一致）。
+  final bool mirrored;
+  final PracticeConfig config;
+  final double? bpm;
+
+  @override
+  State<RecordPage> createState() => _RecordPageState();
+}
+
+enum _Stage { preparing, ready, countdown, recording, finishing, failed }
+
+class _RecordPageState extends State<RecordPage> {
+  final TickSound _sound = TickSound();
+  CameraController? _camera;
+  VideoPlayerController? _video;
+
+  _Stage _stage = _Stage.preparing;
+  String? _error;
+
+  int _count = 0;
+  Timer? _countTimer;
+  Timer? _watch;
+  final Stopwatch _elapsed = Stopwatch();
+
+  /// 从录像开始到原视频真正开播之间的时间，合成和对比时从录像里跳过这一段。
+  Duration _recordLead = Duration.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    // 上下排列只适合竖屏。
+    SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
+    _sound.init();
+    _prepare();
+  }
+
+  @override
+  void dispose() {
+    _countTimer?.cancel();
+    _watch?.cancel();
+    _camera?.dispose();
+    _video?.dispose();
+    _sound.dispose();
+    SystemChrome.setPreferredOrientations(const []);
+    super.dispose();
+  }
+
+  Future<void> _prepare() async {
+    try {
+      final cams = await availableCameras();
+      if (cams.isEmpty) throw Exception('没有找到摄像头');
+      final front = cams.firstWhere(
+        (c) => c.lensDirection == CameraLensDirection.front,
+        orElse: () => cams.first,
+      );
+      final camera = CameraController(
+        front,
+        ResolutionPreset.high,
+        enableAudio: false,
+      );
+      _camera = camera;
+      await camera.initialize();
+      await camera.lockCaptureOrientation(DeviceOrientation.portraitUp);
+
+      final video = VideoPlayerController.file(File(widget.videoPath));
+      _video = video;
+      await video.initialize();
+      await video.setPlaybackSpeed(widget.speed);
+      await video.seekTo(widget.a);
+      if (!mounted) return;
+      setState(() => _stage = _Stage.ready);
+    } on CameraException catch (e) {
+      _fail(
+        e.code == 'CameraAccessDenied' ||
+                e.code == 'CameraAccessDeniedWithoutPrompt' ||
+                e.code == 'CameraAccessRestricted'
+            ? '没有摄像头权限。请到手机设置里给“舞蹈跟练”打开相机权限。'
+            : '摄像头打不开：${e.description ?? e.code}',
+      );
+    } catch (e) {
+      _fail('准备失败：$e');
+    }
+  }
+
+  void _fail(String message) {
+    if (!mounted) return;
+    setState(() {
+      _stage = _Stage.failed;
+      _error = message;
+    });
+  }
+
+  // ------------------------------------------------------------ 流程
+
+  void _start() {
+    final cfg = widget.config;
+    final bpm = widget.bpm ?? 0;
+    final byBeats = cfg.countdownType == CountdownType.beats && bpm > 0;
+    final interval = byBeats
+        ? Duration(microseconds: (60e6 / (bpm * widget.speed)).round())
+        : const Duration(seconds: 1);
+    // 关了倒计时也给 3 秒走到镜头前。
+    var count = switch (cfg.countdownType) {
+      CountdownType.off => 3,
+      CountdownType.beats when byBeats => cfg.countdownBeats,
+      _ => cfg.countdownSeconds,
+    };
+    if (count < 3) count = 3;
+
+    setState(() {
+      _stage = _Stage.countdown;
+      _count = count;
+    });
+    if (cfg.countdownSound) _sound.tick(last: false);
+    _countTimer = Timer.periodic(interval, (t) {
+      if (!mounted) return t.cancel();
+      if (_count <= 1) {
+        t.cancel();
+        _beginRecording();
+        return;
+      }
+      setState(() => _count--);
+      if (cfg.countdownSound) _sound.tick(last: _count == 1);
+    });
+  }
+
+  void _cancelCountdown() {
+    _countTimer?.cancel();
+    setState(() => _stage = _Stage.ready);
+  }
+
+  Future<void> _beginRecording() async {
+    final camera = _camera!;
+    final video = _video!;
+    try {
+      await camera.startVideoRecording();
+      final lead = Stopwatch()..start();
+      await video.play();
+      _recordLead = lead.elapsed;
+      _elapsed
+        ..reset()
+        ..start();
+      if (!mounted) return;
+      setState(() => _stage = _Stage.recording);
+      _watch = Timer.periodic(const Duration(milliseconds: 30), (_) {
+        if (!mounted) return;
+        if (video.value.position >= widget.b || video.value.isCompleted) {
+          _finish();
+        } else {
+          setState(() {}); // 刷新录制时长
+        }
+      });
+    } catch (e) {
+      _fail('开始录制失败：$e');
+    }
+  }
+
+  Future<void> _finish() async {
+    if (_stage != _Stage.recording) return;
+    _watch?.cancel();
+    _elapsed.stop();
+    setState(() => _stage = _Stage.finishing);
+    final video = _video!;
+    final camera = _camera!;
+    try {
+      await video.pause();
+      var end = video.value.position;
+      if (end > widget.b) end = widget.b;
+      final file = await camera.stopVideoRecording();
+      if (!mounted) return;
+      await Navigator.of(context).pushReplacement(
+        MaterialPageRoute<void>(
+          builder: (_) => ComparePage(
+            sourcePath: widget.videoPath,
+            sourceStart: widget.a,
+            sourceEnd: end,
+            speed: widget.speed,
+            sourceMirrored: widget.mirrored,
+            recordingPath: file.path,
+            recordingLead: _recordLead,
+            retake: () => RecordPage(
+              videoPath: widget.videoPath,
+              a: widget.a,
+              b: widget.b,
+              speed: widget.speed,
+              mirrored: widget.mirrored,
+              config: widget.config,
+              bpm: widget.bpm,
+            ),
+          ),
+        ),
+      );
+    } catch (e) {
+      _fail('结束录制失败：$e');
+    }
+  }
+
+  // ------------------------------------------------------------ 界面
+
+  @override
+  Widget build(BuildContext context) {
+    final skin = SkinScope.of(context);
+    final camera = _camera;
+    final video = _video;
+    final ready =
+        _stage != _Stage.preparing &&
+        _stage != _Stage.failed &&
+        camera != null &&
+        video != null;
+
+    return PopScope(
+      canPop: _stage != _Stage.recording && _stage != _Stage.finishing,
+      child: Scaffold(
+        backgroundColor: Colors.black,
+        body: SafeArea(
+          child: Stack(
+            children: [
+              if (ready)
+                Column(
+                  children: [
+                    Expanded(child: _sourceView(video)),
+                    const SizedBox(height: 2),
+                    Expanded(child: _cameraView(camera)),
+                  ],
+                ),
+              if (_stage == _Stage.preparing)
+                const Center(child: CircularProgressIndicator()),
+              if (_stage == _Stage.failed) _failedView(),
+              if (_stage == _Stage.countdown)
+                Positioned.fill(
+                  child: CountdownOverlay(
+                    number: '$_count',
+                    caption: skin.countdownCaption.isEmpty
+                        ? '站到镜头前'
+                        : skin.countdownCaption,
+                  ),
+                ),
+              _topBar(),
+              if (ready) _bottomBar(skin),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _sourceView(VideoPlayerController video) {
+    final aspect = video.value.aspectRatio;
+    return Center(
+      child: AspectRatio(
+        aspectRatio: aspect > 0 ? aspect : 16 / 9,
+        child: Transform.flip(
+          flipX: widget.mirrored,
+          child: VideoPlayer(video),
+        ),
+      ),
+    );
+  }
+
+  Widget _cameraView(CameraController camera) {
+    // 预览本身就是镜子效果，和录好后对比页里默认的显示方式一致。
+    return ClipRect(child: Center(child: CameraPreview(camera)));
+  }
+
+  Widget _topBar() {
+    final recording = _stage == _Stage.recording;
+    return Positioned(
+      top: 4,
+      left: 4,
+      right: 12,
+      child: Row(
+        children: [
+          IconButton(
+            icon: const Icon(Icons.arrow_back),
+            color: Colors.white,
+            tooltip: '返回',
+            onPressed: recording || _stage == _Stage.finishing
+                ? null
+                : () => Navigator.of(context).maybePop(),
+          ),
+          const Text(
+            '录制对比',
+            style: TextStyle(
+              color: Colors.white,
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+          const Spacer(),
+          if (recording)
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(999),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 6,
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Icon(Icons.circle, color: Colors.redAccent, size: 12),
+                    const SizedBox(width: 6),
+                    Text(
+                      '录制中 ${formatTime(_elapsed.elapsed)}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontFeatures: [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _bottomBar(Skin skin) {
+    final (
+      String label,
+      IconData icon,
+      VoidCallback? onPressed,
+    ) = switch (_stage) {
+      _Stage.ready => ('开始', Icons.fiber_manual_record, _start),
+      _Stage.countdown => ('取消', Icons.close, _cancelCountdown),
+      _Stage.recording => ('提前结束', Icons.stop, _finish),
+      _ => ('正在保存录像…', Icons.hourglass_top, null),
+    };
+    final hint = _stage == _Stage.ready
+        ? '把手机立在前面，退到能拍到全身的地方。'
+              '倒计时后从 ${formatTime(widget.a)} 播到 ${formatTime(widget.b)}'
+              '（${formatSpeed(widget.speed)}），同时录下你，到 B 点自动停。'
+        : null;
+    return Positioned(
+      left: 16,
+      right: 16,
+      bottom: 16,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (hint != null)
+            Container(
+              margin: const EdgeInsets.only(bottom: 12),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                hint,
+                style: const TextStyle(color: Colors.white, height: 1.4),
+              ),
+            ),
+          FilledButton.icon(
+            onPressed: onPressed,
+            icon: Icon(icon),
+            label: Text(label),
+            style: FilledButton.styleFrom(
+              backgroundColor: _stage == _Stage.ready
+                  ? Colors.redAccent
+                  : skin.primary,
+              foregroundColor: Colors.white,
+              padding: const EdgeInsets.symmetric(horizontal: 36, vertical: 16),
+              textStyle: const TextStyle(fontSize: 18),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _failedView() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(Icons.videocam_off, color: Colors.white70, size: 56),
+            const SizedBox(height: 16),
+            Text(
+              _error ?? '出错了',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: Colors.white, fontSize: 16),
+            ),
+            const SizedBox(height: 20),
+            OutlinedButton(
+              onPressed: () => Navigator.of(context).maybePop(),
+              child: const Text('返回'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

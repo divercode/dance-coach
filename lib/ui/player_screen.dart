@@ -1,0 +1,1204 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
+import 'package:image_picker/image_picker.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:video_player/video_player.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
+
+import '../compare/record_page.dart';
+import '../models.dart';
+import '../native_bridge.dart';
+import '../practice_engine.dart';
+import '../skin/skin.dart';
+import '../skin/skin_widgets.dart';
+import '../store.dart';
+import '../tick_sound.dart';
+import '../video_port.dart';
+import 'bili_download_page.dart';
+import 'settings_sheet.dart';
+import 'timeline_bar.dart';
+
+enum _NudgeTarget { a, b }
+
+class PlayerScreen extends StatefulWidget {
+  const PlayerScreen({super.key});
+
+  @override
+  State<PlayerScreen> createState() => _PlayerScreenState();
+}
+
+class _PlayerScreenState extends State<PlayerScreen>
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  final TickSound _sound = TickSound();
+  final TransformationController _zoom = TransformationController();
+  late final Ticker _ticker;
+
+  VideoPlayerController? _controller;
+  PracticeEngine? _engine;
+  String? _videoKey;
+  String? _videoPath;
+  List<Segment> _segments = [];
+
+  bool _loading = false;
+  bool _mirrored = true;
+  _NudgeTarget _nudgeTarget = _NudgeTarget.a;
+
+  /// 全屏：横屏（竖屏视频保持竖屏）、隐藏系统栏，控件点一下画面显示/隐藏。
+  bool _fullscreen = false;
+  bool _chromeVisible = true;
+  Timer? _hideTimer;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _ticker = createTicker((elapsed) => _engine?.tick(elapsed))..start();
+    WakelockPlus.enable().catchError((Object _) {});
+    _sound.init();
+    _restoreLastVideo();
+    NativeBridge.onSharedText(_openBili);
+    NativeBridge.takeSharedText().then((text) {
+      if (text != null) _openBili(text);
+    });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _ticker.dispose();
+    _engine?.dispose();
+    _controller?.dispose();
+    _zoom.dispose();
+    _sound.dispose();
+    _hideTimer?.cancel();
+    if (_fullscreen) _restoreSystemUi();
+    WakelockPlus.disable().catchError((Object _) {});
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 切到后台或来电时停下；回来后按播放键从 A 点重新开始。
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      final engine = _engine;
+      if (engine != null &&
+          (engine.phase == PracticePhase.playing ||
+              engine.phase == PracticePhase.countdown ||
+              engine.phase == PracticePhase.resting)) {
+        engine.stop();
+      }
+    }
+  }
+
+  // ------------------------------------------------------------ 视频载入
+
+  Future<void> _restoreLastVideo() async {
+    final path = await Store.lastVideoPath();
+    if (path == null || !await File(path).exists()) return;
+    await _open(path, silent: true);
+  }
+
+  Future<void> _pickVideo() async {
+    if (_loading) return;
+    try {
+      _engine?.stop();
+      final picked = await ImagePicker().pickVideo(source: ImageSource.gallery);
+      if (picked == null) return;
+      await _open(picked.path);
+    } catch (e) {
+      _toast('无法打开相册：$e');
+    }
+  }
+
+  bool _biliOpen = false;
+
+  /// 打开 B 站下载页；[sharedText] 是从别的 App 分享过来的文字。
+  Future<void> _openBili([String? sharedText]) async {
+    if (_biliOpen) return;
+    _biliOpen = true;
+    try {
+      _engine?.stop();
+      final path = await Navigator.of(context).push<String>(
+        MaterialPageRoute(
+          builder: (_) => BiliDownloadPage(initialText: sharedText),
+        ),
+      );
+      if (path != null && mounted) await _open(path);
+    } finally {
+      _biliOpen = false;
+    }
+  }
+
+  Future<void> _open(String path, {bool silent = false}) async {
+    setState(() => _loading = true);
+    VideoPlayerController? controller;
+    try {
+      final file = File(path);
+      controller = VideoPlayerController.file(
+        file,
+        // 后台暂停由本页面自己处理，避免插件在回到前台时自动续播。
+        videoPlayerOptions: VideoPlayerOptions(allowBackgroundPlayback: true),
+      );
+      await controller.initialize();
+      await controller.setLooping(false);
+      final key = Store.videoKey(
+        await file.length(),
+        controller.value.duration,
+      );
+      final segments = await Store.loadSegments(key);
+      await Store.setLastVideoPath(path);
+      if (!mounted) {
+        await controller.dispose();
+        return;
+      }
+
+      final oldEngine = _engine;
+      final oldController = _controller;
+      // 标题里写了“镜面/镜像”的视频本身已经左右翻转过，默认就不再镜像。
+      final name = file.uri.pathSegments.last;
+      final preMirrored = RegExp(
+        '镜面|镜像|mirror',
+        caseSensitive: false,
+      ).hasMatch(name);
+      final engine = PracticeEngine(VideoPlayerPort(controller));
+      engine.onCountTick = (remaining) {
+        if (engine.config.countdownSound) _sound.tick(last: remaining == 1);
+      };
+      setState(() {
+        _controller = controller;
+        _engine = engine;
+        _videoKey = key;
+        _videoPath = path;
+        _segments = segments;
+        _zoom.value = Matrix4.identity();
+        _mirrored = !preMirrored;
+      });
+      if (preMirrored && !silent) _toast('这个视频本身已经是镜面版，已关闭镜像');
+      oldEngine?.dispose();
+      await oldController?.dispose();
+    } catch (e) {
+      await controller?.dispose();
+      if (!silent) _toast('这个视频打不开：$e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  void _toast(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  // ------------------------------------------------------------ 段落
+
+  Future<void> _saveSegment() async {
+    final engine = _engine;
+    final key = _videoKey;
+    if (engine == null || key == null) return;
+    if (engine.a == null && engine.b == null) {
+      _toast('先设置 A 点或 B 点');
+      return;
+    }
+    final nameController = TextEditingController(
+      text: '段落 ${_segments.length + 1}',
+    );
+    final name = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('保存段落'),
+        content: TextField(
+          controller: nameController,
+          autofocus: true,
+          decoration: const InputDecoration(labelText: '名称'),
+          onSubmitted: (v) => Navigator.pop(context, v),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, nameController.text),
+            child: const Text('保存'),
+          ),
+        ],
+      ),
+    );
+    if (name == null || !mounted) return;
+    final segment = Segment(
+      id: DateTime.now().microsecondsSinceEpoch.toString(),
+      name: name.trim().isEmpty ? '段落 ${_segments.length + 1}' : name.trim(),
+      a: engine.effectiveA,
+      b: engine.b ?? engine.player.duration,
+      config: engine.config,
+    );
+    setState(() => _segments = [..._segments, segment]);
+    await Store.saveSegments(key, _segments);
+    _toast('已保存“${segment.name}”');
+  }
+
+  Future<void> _deleteSegment(Segment s) async {
+    final key = _videoKey;
+    if (key == null) return;
+    setState(() => _segments = _segments.where((x) => x.id != s.id).toList());
+    await Store.saveSegments(key, _segments);
+  }
+
+  void _showSegments() {
+    final engine = _engine;
+    if (engine == null) return;
+    showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_segments.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(24, 8, 24, 16),
+                  child: Text('还没有保存的段落。设好 A、B 点后点“保存当前段落”。'),
+                )
+              else
+                Flexible(
+                  child: ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final s in _segments)
+                        ListTile(
+                          title: Text(s.name),
+                          subtitle: Text(
+                            '${formatTime(s.a)} – ${formatTime(s.b)}　'
+                            '${formatSpeed(s.config.speed)}　'
+                            '${s.config.repeatCount == 0 ? '无限' : '${s.config.repeatCount} 遍'}',
+                          ),
+                          onTap: () {
+                            engine.loadSegment(s);
+                            Navigator.pop(context);
+                          },
+                          trailing: IconButton(
+                            icon: const Icon(Icons.delete_outline),
+                            tooltip: '删除',
+                            onPressed: () async {
+                              await _deleteSegment(s);
+                              setSheetState(() {});
+                            },
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+                child: SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    icon: const Icon(Icons.bookmark_add_outlined),
+                    label: const Text('保存当前段落'),
+                    onPressed: () {
+                      Navigator.pop(context);
+                      _saveSegment();
+                    },
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showSettings() {
+    final engine = _engine;
+    if (engine == null) return;
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (context) => DraggableScrollableSheet(
+        expand: false,
+        initialChildSize: 0.7,
+        maxChildSize: 0.92,
+        builder: (context, scroll) => PrimaryScrollController(
+          controller: scroll,
+          child: SettingsSheet(engine: engine),
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ 录制对比
+
+  Future<void> _openRecord() async {
+    final engine = _engine;
+    final path = _videoPath;
+    if (engine == null || path == null) return;
+    if (engine.a == null && engine.b == null) {
+      _toast('先设好 A、B 点，选出要录的那一段');
+      return;
+    }
+    final a = engine.effectiveA;
+    final b = engine.effectiveB;
+    if (b - a < const Duration(seconds: 1)) {
+      _toast('A 到 B 太短了');
+      return;
+    }
+    await engine.stop();
+    if (!mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RecordPage(
+          videoPath: path,
+          a: a,
+          b: b,
+          speed: engine.currentSpeed,
+          mirrored: _mirrored,
+          config: engine.config,
+          bpm: engine.bpm,
+        ),
+      ),
+    );
+  }
+
+  // ------------------------------------------------------------ 全屏
+
+  Future<void> _enterFullscreen() async {
+    final aspect = _controller?.value.aspectRatio ?? 16 / 9;
+    _zoom.value = Matrix4.identity();
+    setState(() {
+      _fullscreen = true;
+      _chromeVisible = true;
+    });
+    _scheduleHide();
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    await SystemChrome.setPreferredOrientations(
+      aspect >= 1
+          ? const [
+              DeviceOrientation.landscapeLeft,
+              DeviceOrientation.landscapeRight,
+            ]
+          : const [DeviceOrientation.portraitUp],
+    );
+  }
+
+  Future<void> _exitFullscreen() async {
+    _hideTimer?.cancel();
+    _zoom.value = Matrix4.identity();
+    setState(() => _fullscreen = false);
+    await _restoreSystemUi();
+  }
+
+  Future<void> _restoreSystemUi() async {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    await SystemChrome.setPreferredOrientations(const []);
+  }
+
+  /// 播放中 3 秒没操作就把控件藏起来；暂停时一直显示。
+  void _scheduleHide() {
+    _hideTimer?.cancel();
+    _hideTimer = Timer(const Duration(seconds: 3), () {
+      if (!mounted || !_fullscreen) return;
+      if (_engine?.phase != PracticePhase.playing) return;
+      setState(() => _chromeVisible = false);
+    });
+  }
+
+  void _toggleChrome() {
+    setState(() => _chromeVisible = !_chromeVisible);
+    if (_chromeVisible) _scheduleHide();
+  }
+
+  Widget _fullscreenView(
+    PracticeEngine engine,
+    VideoPlayerController controller,
+  ) {
+    final skin = SkinScope.of(context);
+    const white = Colors.white;
+    final (IconData playIcon, String playTip) = _playIcon(engine);
+    final speed = engine.currentSpeed;
+    final trainer = engine.config.trainerEnabled;
+    final duration = engine.player.duration;
+    final labelStyle = TextStyle(
+      color: white,
+      fontSize: 15,
+      fontFamily: skin.displayFont,
+      fontFamilyFallback: skin.displayFallback,
+      fontFeatures: const [FontFeature.tabularFigures()],
+    );
+
+    Widget pointButton(
+      String letter,
+      Duration? value,
+      Color color,
+      void Function() set,
+    ) {
+      return TextButton(
+        onPressed: set,
+        style: TextButton.styleFrom(
+          foregroundColor: color,
+          backgroundColor: value != null ? color.withValues(alpha: 0.22) : null,
+          side: BorderSide(color: color.withValues(alpha: 0.8)),
+          shape: const StadiumBorder(),
+          padding: const EdgeInsets.symmetric(horizontal: 14),
+          minimumSize: const Size(0, 36),
+        ),
+        child: Text(
+          value == null ? '设 $letter' : '$letter ${formatTime(value)}',
+          style: labelStyle.copyWith(color: color, fontWeight: FontWeight.w700),
+        ),
+      );
+    }
+
+    final top = Container(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 28),
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0xAA000000), Color(0x00000000)],
+        ),
+      ),
+      child: Row(
+        children: [
+          SkinOverlayButton(
+            icon: Icons.fullscreen_exit,
+            tooltip: '退出全屏',
+            onPressed: _exitFullscreen,
+          ),
+          const SizedBox(width: 12),
+          if (_loopLabel(engine, skin) case final label?) SkinBadge(label),
+          const Spacer(),
+          SkinOverlayButton(
+            icon: Icons.flip,
+            tooltip: _mirrored ? '取消镜像' : '镜像',
+            active: _mirrored,
+            onPressed: () => setState(() => _mirrored = !_mirrored),
+          ),
+        ],
+      ),
+    );
+
+    final bottom = Container(
+      padding: const EdgeInsets.fromLTRB(12, 28, 12, 8),
+      decoration: const BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [Color(0x00000000), Color(0xCC000000)],
+        ),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TimelineBar(
+            duration: duration,
+            position: engine.position,
+            a: engine.a,
+            b: engine.b,
+            onSeek: engine.seek,
+          ),
+          Row(
+            children: [
+              IconButton(
+                icon: Icon(playIcon),
+                tooltip: playTip,
+                iconSize: 36,
+                color: white,
+                onPressed: engine.togglePlay,
+              ),
+              IconButton(
+                icon: const Icon(Icons.replay),
+                tooltip: engine.practiceMode ? '从 A 点重来' : '从头播放',
+                color: white,
+                onPressed: engine.restart,
+              ),
+              const SizedBox(width: 4),
+              ValueListenableBuilder<Duration>(
+                valueListenable: engine.position,
+                builder: (context, pos, _) => Text(
+                  '${formatTime(pos)} / ${formatTime(duration)}',
+                  style: labelStyle,
+                ),
+              ),
+              const Spacer(),
+              pointButton('A', engine.a, skin.colorA, () {
+                engine.setA(engine.position.value);
+                setState(() => _nudgeTarget = _NudgeTarget.a);
+              }),
+              const SizedBox(width: 6),
+              pointButton('B', engine.b, skin.colorB, () {
+                engine.setB(engine.position.value);
+                setState(() => _nudgeTarget = _NudgeTarget.b);
+              }),
+              IconButton(
+                icon: Icon(engine.loopEnabled ? Icons.repeat_on : Icons.repeat),
+                tooltip: engine.loopEnabled ? '关闭循环' : '开启循环',
+                color: engine.loopEnabled ? skin.colorA : white,
+                onPressed: () => engine.setLoopEnabled(!engine.loopEnabled),
+              ),
+              const SizedBox(width: 8),
+              IconButton(
+                icon: const Icon(Icons.remove),
+                tooltip: '慢一点',
+                color: white,
+                onPressed: trainer || speed <= kMinSpeed
+                    ? null
+                    : () => engine.setSpeed(speed - kSpeedStep),
+              ),
+              SizedBox(
+                width: 56,
+                child: Text(
+                  formatSpeed(speed),
+                  textAlign: TextAlign.center,
+                  style: labelStyle.copyWith(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(Icons.add),
+                tooltip: '快一点',
+                color: white,
+                onPressed: trainer || speed >= kMaxSpeed
+                    ? null
+                    : () => engine.setSpeed(speed + kSpeedStep),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+
+    return ColoredBox(
+      color: Colors.black,
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          _videoSurface(controller, onTap: _toggleChrome),
+          ..._phaseOverlays(engine, skin),
+          IgnorePointer(
+            ignoring: !_chromeVisible,
+            child: AnimatedOpacity(
+              opacity: _chromeVisible ? 1 : 0,
+              duration: const Duration(milliseconds: 200),
+              // 点控件时重新计时，免得刚点完就消失。
+              child: Listener(
+                onPointerDown: (_) => _scheduleHide(),
+                child: SafeArea(
+                  child: Stack(
+                    children: [
+                      Positioned(top: 0, left: 0, right: 0, child: top),
+                      Positioned(bottom: 0, left: 0, right: 0, child: bottom),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  (IconData, String) _playIcon(PracticeEngine engine) => switch (engine.phase) {
+    PracticePhase.playing => (Icons.pause, '暂停'),
+    PracticePhase.countdown || PracticePhase.resting => (Icons.close, '取消'),
+    _ => (Icons.play_arrow, '播放'),
+  };
+
+  // ------------------------------------------------------------ 界面
+
+  @override
+  Widget build(BuildContext context) {
+    final engine = _engine;
+    final controller = _controller;
+    if (engine == null || controller == null) {
+      return Scaffold(
+        body: SkinBackdrop(child: SafeArea(child: _emptyState())),
+      );
+    }
+    if (_fullscreen) {
+      return PopScope(
+        canPop: false,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _exitFullscreen();
+        },
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: ListenableBuilder(
+            listenable: engine,
+            builder: (context, _) => _fullscreenView(engine, controller),
+          ),
+        ),
+      );
+    }
+    return Scaffold(
+      body: SkinBackdrop(
+        child: SafeArea(
+          child: ListenableBuilder(
+            listenable: engine,
+            builder: (context, _) => OrientationBuilder(
+              builder: (context, orientation) {
+                final video = _videoArea(engine, controller);
+                final controls = _controls(engine);
+                if (orientation == Orientation.landscape) {
+                  return Row(
+                    children: [
+                      Expanded(child: video),
+                      SizedBox(
+                        width: 380,
+                        child: SingleChildScrollView(child: controls),
+                      ),
+                    ],
+                  );
+                }
+                final maxControls = MediaQuery.sizeOf(context).height * 0.52;
+                return Column(
+                  children: [
+                    Expanded(child: video),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: maxControls),
+                      child: SingleChildScrollView(child: controls),
+                    ),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _emptyState() {
+    final theme = Theme.of(context);
+    final skin = SkinScope.of(context);
+    final buttonPad = const EdgeInsets.symmetric(horizontal: 28, vertical: 18);
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(28, 24, 28, 24),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SkinHeroTitle('舞蹈跟练'),
+              const SizedBox(height: 14),
+              Text(
+                '导入一段舞蹈视频，慢放、分段循环着练。',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodyLarge?.copyWith(color: skin.muted),
+              ),
+              const SizedBox(height: 32),
+              if (_loading)
+                const CircularProgressIndicator()
+              else ...[
+                _hardShadow(
+                  skin,
+                  SizedBox(
+                    width: double.infinity,
+                    child: FilledButton.icon(
+                      onPressed: _openBili,
+                      icon: const Icon(Icons.download),
+                      label: const Text('从 B 站下载'),
+                      style: FilledButton.styleFrom(padding: buttonPad),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 14),
+                _hardShadow(
+                  skin,
+                  SizedBox(
+                    width: double.infinity,
+                    child: OutlinedButton.icon(
+                      onPressed: _pickVideo,
+                      icon: const Icon(Icons.video_library_outlined),
+                      label: const Text('从相册选择视频'),
+                      style: OutlinedButton.styleFrom(padding: buttonPad),
+                    ),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 40),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: Text('界面风格', style: theme.textTheme.titleMedium),
+              ),
+              const SizedBox(height: 10),
+              const SkinPicker(),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 漫画皮肤给大按钮加错位硬阴影，其他皮肤原样返回。
+  Widget _hardShadow(Skin skin, Widget child) {
+    if (!skin.hardShadow) return child;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(skin.radius),
+        boxShadow: [BoxShadow(color: skin.ink, offset: const Offset(4, 4))],
+      ),
+      child: child,
+    );
+  }
+
+  Widget _videoArea(PracticeEngine engine, VideoPlayerController controller) {
+    final skin = SkinScope.of(context);
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: skin.videoBackground,
+        // 漫画皮肤：画面像一格分镜，底边一道粗墨线。
+        border: skin.id == SkinId.manga
+            ? Border(bottom: BorderSide(color: skin.ink, width: 3))
+            : null,
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          _videoSurface(controller, onTap: engine.togglePlay),
+          ..._phaseOverlays(engine, skin),
+          Positioned(
+            top: 8,
+            left: 8,
+            right: 8,
+            child: Row(
+              children: [
+                SkinOverlayButton(
+                  icon: Icons.video_library_outlined,
+                  tooltip: '换一个视频',
+                  onPressed: _pickVideo,
+                ),
+                const SizedBox(width: 8),
+                SkinOverlayButton(
+                  icon: Icons.download,
+                  tooltip: '从 B 站下载',
+                  onPressed: _openBili,
+                ),
+                const Spacer(),
+                if (_loopLabel(engine, skin) case final label?)
+                  SkinBadge(label),
+                const Spacer(),
+                SkinOverlayButton(
+                  icon: Icons.flip,
+                  tooltip: _mirrored ? '取消镜像' : '镜像',
+                  active: _mirrored,
+                  onPressed: () => setState(() => _mirrored = !_mirrored),
+                ),
+                const SizedBox(width: 8),
+                SkinOverlayButton(
+                  icon: Icons.zoom_in_map,
+                  tooltip: '恢复原始大小',
+                  onPressed: () => _zoom.value = Matrix4.identity(),
+                ),
+              ],
+            ),
+          ),
+          if (_mirrored)
+            const Positioned(
+              left: 12,
+              bottom: 12,
+              child: IgnorePointer(child: SkinBadge('已镜像', small: true)),
+            ),
+          Positioned(
+            right: 8,
+            bottom: 8,
+            child: Row(
+              children: [
+                SkinOverlayButton(
+                  icon: Icons.videocam_outlined,
+                  tooltip: '录制对比',
+                  onPressed: _openRecord,
+                ),
+                const SizedBox(width: 8),
+                SkinOverlayButton(
+                  icon: Icons.fullscreen,
+                  tooltip: '全屏',
+                  onPressed: _enterFullscreen,
+                ),
+              ],
+            ),
+          ),
+          if (_loading) const Center(child: CircularProgressIndicator()),
+        ],
+      ),
+    );
+  }
+
+  /// 视频画面：可双指缩放，带镜像。
+  Widget _videoSurface(
+    VideoPlayerController controller, {
+    required VoidCallback onTap,
+  }) {
+    final aspect = controller.value.aspectRatio;
+    return InteractiveViewer(
+      transformationController: _zoom,
+      minScale: 1,
+      maxScale: 4,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Center(
+          child: AspectRatio(
+            aspectRatio: aspect > 0 ? aspect : 16 / 9,
+            child: Transform.flip(
+              flipX: _mirrored,
+              child: VideoPlayer(controller),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// 倒计时、休息的大数字。
+  List<Widget> _phaseOverlays(PracticeEngine engine, Skin skin) => [
+    if (engine.phase == PracticePhase.countdown)
+      CountdownOverlay(
+        number: '${engine.countdownRemaining}',
+        caption: skin.countdownCaption,
+      ),
+    if (engine.phase == PracticePhase.resting)
+      CountdownOverlay(
+        number: '${engine.restRemaining}',
+        caption: skin.restCaption,
+      ),
+  ];
+
+  String? _loopLabel(PracticeEngine engine, Skin skin) {
+    if (!engine.practiceMode || engine.loopIndex == 0) return null;
+    return skin.loopLabel(engine.loopIndex, engine.config.repeatCount);
+  }
+
+  Widget _controls(PracticeEngine engine) {
+    final theme = Theme.of(context);
+    final duration = engine.player.duration;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 10),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          TimelineBar(
+            duration: duration,
+            position: engine.position,
+            a: engine.a,
+            b: engine.b,
+            onSeek: engine.seek,
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14),
+            child: Row(
+              children: [
+                ValueListenableBuilder<Duration>(
+                  valueListenable: engine.position,
+                  builder: (context, pos, _) => Text(
+                    formatTime(pos),
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ),
+                const Spacer(),
+                Text(
+                  formatTime(duration),
+                  style: theme.textTheme.labelLarge?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 6),
+          _abRow(engine),
+          // 微调行一直占位（没有 A/B 时置灰），避免设点后控件整体移位、点错位置。
+          _nudgeRow(engine),
+          const SizedBox(height: 6),
+          _speedRow(engine),
+          const SizedBox(height: 6),
+          _transportRow(engine),
+        ],
+      ),
+    );
+  }
+
+  Widget _abRow(PracticeEngine engine) {
+    final skin = SkinScope.of(context);
+    Widget pointButton(
+      String letter,
+      Duration? value,
+      Color color,
+      VoidCallback onPressed,
+    ) {
+      final manga = skin.id == SkinId.manga;
+      final isSet = value != null;
+      if (skin.id == SkinId.classic) {
+        // 改版前的样子。
+        return Expanded(
+          child: OutlinedButton(
+            onPressed: onPressed,
+            style: OutlinedButton.styleFrom(
+              foregroundColor: color,
+              side: BorderSide(color: color.withValues(alpha: 0.7)),
+              padding: const EdgeInsets.symmetric(vertical: 12),
+            ),
+            child: Text(
+              isSet ? '$letter ${formatTime(value)}' : '设 $letter',
+              style: const TextStyle(fontWeight: FontWeight.w700),
+            ),
+          ),
+        );
+      }
+      return Expanded(
+        child: OutlinedButton(
+          onPressed: onPressed,
+          style: OutlinedButton.styleFrom(
+            foregroundColor: manga ? skin.ink : color,
+            backgroundColor: isSet
+                ? color.withValues(alpha: manga ? 0.35 : 0.16)
+                : (skin.isDark ? null : skin.surface),
+            side: BorderSide(
+              color: manga ? skin.ink : color.withValues(alpha: 0.8),
+              width: manga ? skin.outlineWidth : 1.8,
+            ),
+            padding: const EdgeInsets.symmetric(vertical: 12),
+          ),
+          child: Text(
+            isSet ? '$letter ${formatTime(value)}' : '设 $letter',
+            style: TextStyle(
+              fontFamily: skin.displayFont,
+              fontFamilyFallback: skin.displayFallback,
+              fontSize: 18,
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Row(
+      children: [
+        pointButton('A', engine.a, skin.colorA, () {
+          engine.setA(engine.position.value);
+          setState(() => _nudgeTarget = _NudgeTarget.a);
+        }),
+        const SizedBox(width: 8),
+        pointButton('B', engine.b, skin.colorB, () {
+          engine.setB(engine.position.value);
+          setState(() => _nudgeTarget = _NudgeTarget.b);
+        }),
+        const SizedBox(width: 8),
+        IconButton.filledTonal(
+          isSelected: engine.loopEnabled,
+          icon: const Icon(Icons.repeat),
+          selectedIcon: const Icon(Icons.repeat_on_outlined),
+          tooltip: engine.loopEnabled ? '关闭循环' : '开启循环',
+          onPressed: () => engine.setLoopEnabled(!engine.loopEnabled),
+        ),
+        IconButton(
+          icon: const Icon(Icons.backspace_outlined),
+          tooltip: '清除 A、B 点',
+          onPressed: (engine.a == null && engine.b == null)
+              ? null
+              : () {
+                  engine.stop();
+                  engine.clearAB();
+                },
+        ),
+      ],
+    );
+  }
+
+  Widget _nudgeRow(PracticeEngine engine) {
+    final target = _nudgeTarget;
+    final hasTarget = target == _NudgeTarget.a
+        ? engine.a != null
+        : engine.b != null;
+
+    void nudge(Duration delta) {
+      if (target == _NudgeTarget.a) {
+        engine.nudgeA(delta);
+      } else {
+        engine.nudgeB(delta);
+      }
+      // 不在播放时跳到新的点，方便看清那一帧。
+      if (engine.phase != PracticePhase.playing) {
+        final point = target == _NudgeTarget.a ? engine.a : engine.b;
+        if (point != null) engine.seek(point);
+      }
+    }
+
+    Widget step(String label, Duration delta) => Expanded(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 2),
+        child: TextButton(
+          onPressed: hasTarget ? () => nudge(delta) : null,
+          style: TextButton.styleFrom(
+            padding: EdgeInsets.zero,
+            minimumSize: const Size(0, 38),
+          ),
+          child: Text(label),
+        ),
+      ),
+    );
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Row(
+        children: [
+          SegmentedButton<_NudgeTarget>(
+            showSelectedIcon: false,
+            style: const ButtonStyle(visualDensity: VisualDensity.compact),
+            segments: const [
+              ButtonSegment(value: _NudgeTarget.a, label: Text('A')),
+              ButtonSegment(value: _NudgeTarget.b, label: Text('B')),
+            ],
+            selected: {target},
+            onSelectionChanged: (engine.a == null && engine.b == null)
+                ? null
+                : (s) => setState(() => _nudgeTarget = s.first),
+          ),
+          const SizedBox(width: 4),
+          step('−0.5', const Duration(milliseconds: -500)),
+          step('−0.1', const Duration(milliseconds: -100)),
+          step('−帧', -kFrameStep),
+          step('+帧', kFrameStep),
+          step('+0.1', const Duration(milliseconds: 100)),
+          step('+0.5', const Duration(milliseconds: 500)),
+        ],
+      ),
+    );
+  }
+
+  Widget _speedRow(PracticeEngine engine) {
+    final theme = Theme.of(context);
+    final speed = engine.currentSpeed;
+    final trainer = engine.config.trainerEnabled;
+    return Row(
+      children: [
+        IconButton.filledTonal(
+          icon: const Icon(Icons.remove),
+          tooltip: '慢一点',
+          onPressed: trainer || speed <= kMinSpeed
+              ? null
+              : () => engine.setSpeed(speed - kSpeedStep),
+        ),
+        SizedBox(
+          width: 76,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                formatSpeed(speed),
+                style: theme.textTheme.titleLarge?.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
+              ),
+              if (trainer)
+                Text(
+                  '渐进加速',
+                  style: theme.textTheme.labelSmall?.copyWith(
+                    color: theme.colorScheme.primary,
+                  ),
+                ),
+            ],
+          ),
+        ),
+        IconButton.filledTonal(
+          icon: const Icon(Icons.add),
+          tooltip: '快一点',
+          onPressed: trainer || speed >= kMaxSpeed
+              ? null
+              : () => engine.setSpeed(speed + kSpeedStep),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final preset in const [0.5, 0.75, 0.9, 1.0])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: ChoiceChip(
+                      label: Text(
+                        preset.toStringAsFixed(preset == 1.0 ? 1 : 2),
+                      ),
+                      selected: !trainer && (speed - preset).abs() < 0.001,
+                      onSelected: trainer
+                          ? null
+                          : (_) => engine.setSpeed(preset),
+                      visualDensity: VisualDensity.compact,
+                    ),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _transportRow(PracticeEngine engine) {
+    final (IconData icon, String tip) = _playIcon(engine);
+    // 每个小按钮平分剩下的宽度，窄屏（360dp）上也不会挤出屏幕。
+    Widget slot(Widget button) => Expanded(child: Center(child: button));
+    return Row(
+      children: [
+        slot(
+          IconButton(
+            icon: const Icon(Icons.bookmarks_outlined),
+            tooltip: '段落',
+            onPressed: _showSegments,
+          ),
+        ),
+        slot(
+          IconButton(
+            icon: const Icon(Icons.skip_previous),
+            tooltip: '上一帧',
+            onPressed: () => engine.stepFrame(-1),
+          ),
+        ),
+        slot(
+          IconButton(
+            icon: const Icon(Icons.replay),
+            tooltip: engine.practiceMode ? '从 A 点重来' : '从头播放',
+            iconSize: 30,
+            onPressed: engine.restart,
+          ),
+        ),
+        SkinPlayButton(icon: icon, tooltip: tip, onPressed: engine.togglePlay),
+        slot(
+          IconButton(
+            icon: const Icon(Icons.skip_next),
+            tooltip: '下一帧',
+            onPressed: () => engine.stepFrame(1),
+          ),
+        ),
+        slot(
+          IconButton(
+            icon: const Icon(Icons.bookmark_add_outlined),
+            tooltip: '保存当前段落',
+            onPressed: _saveSegment,
+          ),
+        ),
+        slot(
+          IconButton(
+            icon: const Icon(Icons.tune),
+            tooltip: '练习设置',
+            onPressed: _showSettings,
+          ),
+        ),
+      ],
+    );
+  }
+}

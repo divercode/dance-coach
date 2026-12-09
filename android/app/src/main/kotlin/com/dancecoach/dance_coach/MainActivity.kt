@@ -1,0 +1,204 @@
+package com.dancecoach.dance_coach
+
+import android.content.Intent
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.media.MediaMuxer
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import java.io.File
+import java.nio.ByteBuffer
+
+private const val TAG = "DanceCoach"
+
+class MainActivity : FlutterActivity() {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var channel: MethodChannel? = null
+    private val exporter by lazy { StackExporter(applicationContext, mainHandler) }
+
+    // 冷启动时收到的分享文字，等 Dart 端准备好后来取。
+    private var pendingShare: String? = null
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        pendingShare = sharedText(intent)
+        val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dance_coach/native")
+        channel = ch
+        ch.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "takeSharedText" -> {
+                    result.success(pendingShare)
+                    pendingShare = null
+                }
+                "mux" -> {
+                    val video = call.argument<String>("video")
+                    val audio = call.argument<String>("audio")
+                    val out = call.argument<String>("out")
+                    if (video == null || audio == null || out == null) {
+                        result.error("ARGS", "缺少参数", null)
+                        return@setMethodCallHandler
+                    }
+                    Log.i(TAG, "mux start: $out")
+                    Thread({
+                        val started = System.currentTimeMillis()
+                        try {
+                            mux(video, audio, out)
+                            Log.i(TAG, "mux done in ${System.currentTimeMillis() - started} ms")
+                            mainHandler.post { result.success(null) }
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "mux failed", e)
+                            File(out).delete()
+                            mainHandler.post { result.error("MUX", e.message ?: e.toString(), null) }
+                        }
+                    }, "dance-mux").start()
+                }
+                "stackExport" -> {
+                    val p = try {
+                        StackParams(
+                            source = call.argument<String>("source")!!,
+                            sourceStartMs = call.argument<Number>("sourceStartMs")!!.toLong(),
+                            sourceEndMs = call.argument<Number>("sourceEndMs")!!.toLong(),
+                            speed = call.argument<Number>("speed")!!.toFloat(),
+                            sourceMirror = call.argument<Boolean>("sourceMirror")!!,
+                            recording = call.argument<String>("recording")!!,
+                            recordingStartMs = call.argument<Number>("recordingStartMs")!!.toLong(),
+                            recordingEndMs = call.argument<Number>("recordingEndMs")!!.toLong(),
+                            recordingMirror = call.argument<Boolean>("recordingMirror")!!,
+                            width = call.argument<Number>("width")!!.toInt(),
+                            topHeight = call.argument<Number>("topHeight")!!.toInt(),
+                            bottomHeight = call.argument<Number>("bottomHeight")!!.toInt(),
+                            out = call.argument<String>("out")!!,
+                        )
+                    } catch (e: Exception) {
+                        result.error("ARGS", "缺少参数：$e", null)
+                        return@setMethodCallHandler
+                    }
+                    exporter.start(
+                        p,
+                        onProgress = { channel?.invokeMethod("stackProgress", it) },
+                        onDone = { result.success(null) },
+                        onError = { result.error("EXPORT", it, null) },
+                    )
+                }
+                "stackCancel" -> {
+                    exporter.cancel()
+                    result.success(null)
+                }
+                "saveToGallery" -> {
+                    val path = call.argument<String>("path")
+                    val name = call.argument<String>("name")
+                    if (path == null || name == null) {
+                        result.error("ARGS", "缺少参数", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread({
+                        try {
+                            val where = StackExporter.saveToGallery(applicationContext, path, name)
+                            mainHandler.post { result.success(where) }
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "saveToGallery failed", e)
+                            mainHandler.post { result.error("SAVE", e.message ?: e.toString(), null) }
+                        }
+                    }, "dance-save").start()
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val text = sharedText(intent) ?: return
+        val ch = channel
+        if (ch == null) pendingShare = text else ch.invokeMethod("sharedText", text)
+    }
+
+    private fun sharedText(i: Intent?): String? {
+        if (i?.action != Intent.ACTION_SEND) return null
+        return i.getStringExtra(Intent.EXTRA_TEXT)
+    }
+
+    /**
+     * 把 B 站 DASH 的视频流和音频流（都是分片 MP4）合并成一个普通 MP4。
+     * 只是重新封装，不转码，几秒就能完成。
+     */
+    private fun mux(videoPath: String, audioPath: String, outPath: String) {
+        val tmp = File("$outPath.part")
+        tmp.delete()
+        val v = MediaExtractor()
+        val a = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        try {
+            v.setDataSource(videoPath)
+            a.setDataSource(audioPath)
+            val m = MediaMuxer(tmp.path, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            muxer = m
+            val vIn = selectTrack(v, "video/")
+            val aIn = selectTrack(a, "audio/")
+            val vFormat = v.getTrackFormat(vIn)
+            val aFormat = a.getTrackFormat(aIn)
+            val vOut = m.addTrack(vFormat)
+            val aOut = m.addTrack(aFormat)
+            m.start()
+
+            val size = maxOf(
+                inputSize(vFormat, 4 * 1024 * 1024),
+                inputSize(aFormat, 256 * 1024),
+            )
+            val buf = ByteBuffer.allocateDirect(size)
+            val info = MediaCodec.BufferInfo()
+            var vDone = false
+            var aDone = false
+            // 按时间交错写入，播放器读起来更顺。
+            while (!vDone || !aDone) {
+                val vt = if (vDone) Long.MAX_VALUE else v.sampleTime
+                val at = if (aDone) Long.MAX_VALUE else a.sampleTime
+                if (vt < 0) { vDone = true; continue }
+                if (at < 0) { aDone = true; continue }
+                val useVideo = vt <= at
+                val ex = if (useVideo) v else a
+                buf.clear()
+                val n = ex.readSampleData(buf, 0)
+                if (n < 0) {
+                    if (useVideo) vDone = true else aDone = true
+                    continue
+                }
+                info.offset = 0
+                info.size = n
+                info.presentationTimeUs = ex.sampleTime
+                info.flags =
+                    if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                m.writeSampleData(if (useVideo) vOut else aOut, buf, info)
+                ex.advance()
+            }
+            m.stop()
+        } finally {
+            try { muxer?.release() } catch (_: Exception) {}
+            v.release()
+            a.release()
+        }
+        val out = File(outPath)
+        out.delete()
+        if (!tmp.renameTo(out)) throw IllegalStateException("无法保存合并后的文件")
+    }
+
+    private fun selectTrack(ex: MediaExtractor, prefix: String): Int {
+        for (i in 0 until ex.trackCount) {
+            val mime = ex.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+            if (mime.startsWith(prefix)) {
+                ex.selectTrack(i)
+                return i
+            }
+        }
+        throw IllegalStateException("文件里没有 $prefix 轨道")
+    }
+
+    private fun inputSize(f: MediaFormat, fallback: Int): Int =
+        if (f.containsKey(MediaFormat.KEY_MAX_INPUT_SIZE)) maxOf(f.getInteger(MediaFormat.KEY_MAX_INPUT_SIZE), fallback) else fallback
+}

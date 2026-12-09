@@ -1,0 +1,121 @@
+import 'package:flutter/services.dart';
+
+/// 用户取消了合成。
+class StackExportCancelled implements Exception {
+  const StackExportCancelled();
+}
+
+/// 和安卓端 MainActivity 通信：合并音视频、接收分享过来的链接、合成对比视频。
+class NativeBridge {
+  static const _ch = MethodChannel('dance_coach/native');
+
+  /// 冷启动时别的 App 分享过来的文字（只能取一次）。
+  static Future<String?> takeSharedText() async {
+    try {
+      return await _ch.invokeMethod<String>('takeSharedText');
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static void Function(String text)? _shareHandler;
+  static void Function(int percent)? _stackProgress;
+
+  static void _listen() {
+    _ch.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'sharedText' when call.arguments is String:
+          _shareHandler?.call(call.arguments as String);
+        case 'stackProgress' when call.arguments is int:
+          _stackProgress?.call(call.arguments as int);
+      }
+    });
+  }
+
+  /// App 已经在运行时，又收到分享。
+  static void onSharedText(void Function(String text) handler) {
+    _shareHandler = handler;
+    _listen();
+  }
+
+  /// 把原视频的 A→B 段（上）和录像（下）拼成一个视频，写到 [out]。
+  static Future<void> stackExport({
+    required String source,
+    required Duration sourceStart,
+    required Duration sourceEnd,
+    required double speed,
+    required bool sourceMirror,
+    required String recording,
+    required Duration recordingStart,
+    required Duration recordingEnd,
+    required bool recordingMirror,
+    required int width,
+    required int topHeight,
+    required int bottomHeight,
+    required String out,
+    void Function(int percent)? onProgress,
+  }) async {
+    _stackProgress = onProgress;
+    _listen();
+    try {
+      await _ch.invokeMethod<void>('stackExport', {
+        'source': source,
+        'sourceStartMs': sourceStart.inMilliseconds,
+        'sourceEndMs': sourceEnd.inMilliseconds,
+        'speed': speed,
+        'sourceMirror': sourceMirror,
+        'recording': recording,
+        'recordingStartMs': recordingStart.inMilliseconds,
+        'recordingEndMs': recordingEnd.inMilliseconds,
+        'recordingMirror': recordingMirror,
+        'width': width,
+        'topHeight': topHeight,
+        'bottomHeight': bottomHeight,
+        'out': out,
+      });
+    } on PlatformException catch (e) {
+      if (e.message == 'CANCELLED') throw const StackExportCancelled();
+      throw Exception('合成失败：${e.message}');
+    } finally {
+      _stackProgress = null;
+    }
+  }
+
+  static Future<void> cancelStackExport() async {
+    try {
+      await _ch.invokeMethod<void>('stackCancel');
+    } on PlatformException {
+      // 已经结束了
+    }
+  }
+
+  /// 复制到系统相册，返回保存位置的说明。
+  static Future<String> saveToGallery(String path, String name) async {
+    try {
+      final where = await _ch.invokeMethod<String>('saveToGallery', {
+        'path': path,
+        'name': name,
+      });
+      return where ?? name;
+    } on PlatformException catch (e) {
+      throw Exception('保存到相册失败：${e.message}');
+    }
+  }
+
+  /// 把视频流和音频流合并成一个 MP4（只重新封装，不转码）。
+  static Future<void> mux({
+    required String video,
+    required String audio,
+    required String out,
+  }) async {
+    try {
+      await _ch.invokeMethod<void>('mux', {
+        'video': video,
+        'audio': audio,
+        'out': out,
+      });
+    } on PlatformException catch (e) {
+      throw Exception('合并音视频失败：${e.message}');
+    }
+  }
+}

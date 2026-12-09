@@ -1,0 +1,448 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:video_player/video_player.dart';
+
+import '../models.dart';
+import '../native_bridge.dart';
+import '../skin/skin.dart';
+
+/// 录完后的对比页：上面原视频（A→B 段），下面自己的录像，一起播放；
+/// 可以把两段上下拼成一个视频存到相册。
+class ComparePage extends StatefulWidget {
+  const ComparePage({
+    super.key,
+    required this.sourcePath,
+    required this.sourceStart,
+    required this.sourceEnd,
+    required this.speed,
+    required this.sourceMirrored,
+    required this.recordingPath,
+    required this.recordingLead,
+    required this.retake,
+  });
+
+  final String sourcePath;
+  final Duration sourceStart;
+  final Duration sourceEnd;
+  final double speed;
+  final bool sourceMirrored;
+  final String recordingPath;
+
+  /// 录像开头多出来的一小段（原视频还没开播），对比和合成时跳过。
+  final Duration recordingLead;
+
+  /// 重录时打开的页面。
+  final Widget Function() retake;
+
+  @override
+  State<ComparePage> createState() => _ComparePageState();
+}
+
+class _ComparePageState extends State<ComparePage> {
+  late final VideoPlayerController _src = VideoPlayerController.file(
+    File(widget.sourcePath),
+  );
+  late final VideoPlayerController _rec = VideoPlayerController.file(
+    File(widget.recordingPath),
+  );
+
+  bool _ready = false;
+  String? _error;
+  bool _playing = false;
+  Timer? _sync;
+
+  /// 对比时间轴上的位置（0 到 [_length]），按真实时间算。
+  final ValueNotifier<Duration> _t = ValueNotifier(Duration.zero);
+  Duration _length = Duration.zero;
+
+  /// 录制时的预览是照镜子的样子，但 CameraX 录出来的文件没翻转（别人看你的方向），
+  /// 默认翻过来，和录的时候看到的一致。
+  bool _recMirrored = true;
+  late bool _srcMirrored = widget.sourceMirrored;
+
+  bool _exporting = false;
+  int _progress = 0;
+  String? _savedWhere;
+  String? _exportPath;
+
+  @override
+  void initState() {
+    super.initState();
+    _init();
+  }
+
+  @override
+  void dispose() {
+    _sync?.cancel();
+    if (_exporting) NativeBridge.cancelStackExport();
+    _src.dispose();
+    _rec.dispose();
+    _t.dispose();
+    // 录像和合成的临时文件不留在手机里；存到相册的那份不受影响。
+    _deleteQuietly(widget.recordingPath);
+    if (_exportPath case final p?) _deleteQuietly(p);
+    super.dispose();
+  }
+
+  void _deleteQuietly(String path) {
+    File(path).delete().catchError((Object _) => File(path));
+  }
+
+  Future<void> _init() async {
+    try {
+      await Future.wait([_src.initialize(), _rec.initialize()]);
+      await _src.setPlaybackSpeed(widget.speed);
+      await _src.setLooping(false);
+      await _rec.setLooping(false);
+      await _rec.setVolume(0);
+      final segment = Duration(
+        microseconds:
+            ((widget.sourceEnd - widget.sourceStart).inMicroseconds /
+                    widget.speed)
+                .round(),
+      );
+      final recAvail = _rec.value.duration - widget.recordingLead;
+      _length = segment < recAvail ? segment : recAvail;
+      if (_length <= Duration.zero) throw Exception('录像太短');
+      await _seek(Duration.zero);
+      if (!mounted) return;
+      setState(() => _ready = true);
+    } catch (e) {
+      if (mounted) setState(() => _error = '打不开录像：$e');
+    }
+  }
+
+  // ------------------------------------------------------------ 同步播放
+
+  Duration _srcAt(Duration t) =>
+      widget.sourceStart +
+      Duration(microseconds: (t.inMicroseconds * widget.speed).round());
+
+  Future<void> _seek(Duration t) async {
+    if (t < Duration.zero) t = Duration.zero;
+    if (t > _length) t = _length;
+    _t.value = t;
+    await Future.wait([
+      _src.seekTo(_srcAt(t)),
+      _rec.seekTo(widget.recordingLead + t),
+    ]);
+  }
+
+  Future<void> _play() async {
+    if (_t.value >= _length - const Duration(milliseconds: 100)) {
+      await _seek(Duration.zero);
+    }
+    await Future.wait([_src.play(), _rec.play()]);
+    if (!mounted) return;
+    setState(() => _playing = true);
+    _sync?.cancel();
+    _sync = Timer.periodic(const Duration(milliseconds: 50), (_) => _onTick());
+  }
+
+  Future<void> _pause() async {
+    _sync?.cancel();
+    await Future.wait([_src.pause(), _rec.pause()]);
+    if (mounted) setState(() => _playing = false);
+  }
+
+  Future<void> _onTick() async {
+    if (!_playing) return;
+    final t = _rec.value.position - widget.recordingLead;
+    _t.value = t < Duration.zero ? Duration.zero : t;
+    if (t >= _length || _src.value.position >= widget.sourceEnd) {
+      await _pause();
+      await _seek(Duration.zero);
+      return;
+    }
+    // 以录像为准，原视频偏得多了就拉回来。
+    final drift = (_src.value.position - _srcAt(t)).inMilliseconds.abs();
+    if (drift > 180) await _src.seekTo(_srcAt(t));
+  }
+
+  // ------------------------------------------------------------ 合成
+
+  Future<void> _export() async {
+    await _pause();
+    setState(() {
+      _exporting = true;
+      _progress = 0;
+    });
+    try {
+      final (width, top, bottom) = _layout();
+      final dir = await getTemporaryDirectory();
+      final stamp = DateTime.now();
+      final out = '${dir.path}/stack_${stamp.millisecondsSinceEpoch}.mp4';
+      _exportPath = out;
+      await NativeBridge.stackExport(
+        source: widget.sourcePath,
+        sourceStart: widget.sourceStart,
+        sourceEnd: _srcAt(_length),
+        speed: widget.speed,
+        sourceMirror: _srcMirrored,
+        recording: widget.recordingPath,
+        recordingStart: widget.recordingLead,
+        recordingEnd: widget.recordingLead + _length,
+        recordingMirror: _recMirrored,
+        width: width,
+        topHeight: top,
+        bottomHeight: bottom,
+        out: out,
+        onProgress: (p) {
+          if (mounted) setState(() => _progress = p);
+        },
+      );
+      final where = await NativeBridge.saveToGallery(
+        out,
+        '舞蹈对比_${_stamp(stamp)}.mp4',
+      );
+      if (!mounted) return;
+      setState(() => _savedWhere = where);
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text('已保存到$where')));
+    } on StackExportCancelled {
+      // 用户点了取消
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
+      );
+    } finally {
+      if (mounted) setState(() => _exporting = false);
+    }
+  }
+
+  Future<void> _cancelExport() => NativeBridge.cancelStackExport();
+
+  /// 输出宽 720：上面原视频、下面录像，都按原比例占满宽度；总高超过 1920 就整体缩小。
+  (int, int, int) _layout() {
+    int even(double v) => (v / 2).round() * 2;
+    final srcAspect = _src.value.aspectRatio > 0
+        ? _src.value.aspectRatio
+        : 16 / 9;
+    final recAspect = _rec.value.aspectRatio > 0
+        ? _rec.value.aspectRatio
+        : 9 / 16;
+    var width = 720.0;
+    var top = width / srcAspect;
+    var bottom = width / recAspect;
+    if (top + bottom > 1920) {
+      final k = 1920 / (top + bottom);
+      width *= k;
+      top *= k;
+      bottom *= k;
+    }
+    return (even(width), even(top), even(bottom));
+  }
+
+  String _stamp(DateTime d) {
+    String two(int v) => v.toString().padLeft(2, '0');
+    return '${d.year}${two(d.month)}${two(d.day)}_'
+        '${two(d.hour)}${two(d.minute)}${two(d.second)}';
+  }
+
+  // ------------------------------------------------------------ 界面
+
+  @override
+  Widget build(BuildContext context) {
+    return PopScope(
+      canPop: !_exporting,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('对比')),
+        body: _error != null
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(32),
+                  child: Text(_error!, textAlign: TextAlign.center),
+                ),
+              )
+            : !_ready
+            ? const Center(child: CircularProgressIndicator())
+            : Stack(
+                children: [
+                  Column(
+                    children: [
+                      Expanded(child: _videoBox(_src, _srcMirrored, '原视频')),
+                      const SizedBox(height: 2),
+                      Expanded(child: _videoBox(_rec, _recMirrored, '我的录像')),
+                      _controls(),
+                    ],
+                  ),
+                  if (_exporting) _exportOverlay(),
+                ],
+              ),
+      ),
+    );
+  }
+
+  Widget _videoBox(VideoPlayerController c, bool mirrored, String label) {
+    final aspect = c.value.aspectRatio;
+    return GestureDetector(
+      onTap: _playing ? _pause : _play,
+      child: ColoredBox(
+        color: Colors.black,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            Center(
+              child: AspectRatio(
+                aspectRatio: aspect > 0 ? aspect : 16 / 9,
+                child: Transform.flip(flipX: mirrored, child: VideoPlayer(c)),
+              ),
+            ),
+            Positioned(
+              left: 10,
+              top: 8,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.55),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: Text(
+                    label,
+                    style: const TextStyle(color: Colors.white, fontSize: 13),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _controls() {
+    final theme = Theme.of(context);
+    final skin = SkinScope.of(context);
+    final ms = _length.inMilliseconds.toDouble();
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(12, 4, 12, 8),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ValueListenableBuilder<Duration>(
+              valueListenable: _t,
+              builder: (context, t, _) => Row(
+                children: [
+                  IconButton.filled(
+                    iconSize: 32,
+                    icon: Icon(_playing ? Icons.pause : Icons.play_arrow),
+                    tooltip: _playing ? '暂停' : '一起播放',
+                    onPressed: _playing ? _pause : _play,
+                  ),
+                  Expanded(
+                    child: Slider(
+                      value: t.inMilliseconds.clamp(0, ms).toDouble(),
+                      max: ms,
+                      onChangeStart: (_) => _pause(),
+                      onChanged: (v) =>
+                          _seek(Duration(milliseconds: v.round())),
+                    ),
+                  ),
+                  Text(
+                    '${formatTime(t)} / ${formatTime(_length)}',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            Row(
+              children: [
+                FilterChip(
+                  label: const Text('原视频镜像'),
+                  selected: _srcMirrored,
+                  onSelected: (v) => setState(() => _srcMirrored = v),
+                ),
+                const SizedBox(width: 8),
+                FilterChip(
+                  label: const Text('录像镜像'),
+                  selected: _recMirrored,
+                  onSelected: (v) => setState(() => _recMirrored = v),
+                ),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: () => Navigator.of(context).pushReplacement(
+                    MaterialPageRoute<void>(builder: (_) => widget.retake()),
+                  ),
+                  icon: const Icon(Icons.replay),
+                  label: const Text('重录'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton.icon(
+                onPressed: _exporting ? null : _export,
+                icon: Icon(_savedWhere == null ? Icons.download : Icons.check),
+                label: Text(_savedWhere == null ? '合成上下视频，保存到相册' : '已保存，再存一份'),
+                style: FilledButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                ),
+              ),
+            ),
+            if (_savedWhere case final where?)
+              Padding(
+                padding: const EdgeInsets.only(top: 6),
+                child: Text(
+                  '在$where',
+                  style: theme.textTheme.bodySmall?.copyWith(color: skin.muted),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _exportOverlay() {
+    final theme = Theme.of(context);
+    return Positioned.fill(
+      child: ColoredBox(
+        color: Colors.black54,
+        child: Center(
+          child: Card(
+            child: Padding(
+              padding: const EdgeInsets.all(24),
+              child: SizedBox(
+                width: 260,
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '正在合成 $_progress%',
+                      style: theme.textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 14),
+                    LinearProgressIndicator(value: _progress / 100),
+                    const SizedBox(height: 10),
+                    Text(
+                      '上面原视频、下面录像，声音用原视频的。',
+                      style: theme.textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 8),
+                    TextButton(
+                      onPressed: _cancelExport,
+                      child: const Text('取消'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
