@@ -43,6 +43,10 @@ class CompareTiming {
 
   Duration recAt(Duration t) => recordingStart + t;
 
+  /// 原视频在 [sourcePosition] 时，对比时间轴走到了哪（[srcAt] 的反函数）。
+  Duration tAtSource(Duration sourcePosition) =>
+      _scale(sourcePosition - sourceFrom, 1 / speed);
+
   CompareTiming withLead(Duration lead) => CompareTiming(
     sourceStart: sourceStart,
     sourceEnd: sourceEnd,
@@ -53,6 +57,69 @@ class CompareTiming {
 
   static Duration _scale(Duration d, double k) =>
       Duration(microseconds: (d.inMicroseconds * k).round());
+}
+
+// ---------------------------------------------------------------- 回放同步
+
+/// 对比回放时怎么把录像拉回到应在的位置。原视频带声音、用户在跟，播放中不动它，
+/// 只校正静音的录像。
+sealed class SyncAction {
+  const SyncAction();
+}
+
+/// 把录像的播放速度设为 [rate]（相对正常速度）。
+class SyncSetRate extends SyncAction {
+  const SyncSetRate(this.rate);
+  final double rate;
+
+  @override
+  bool operator ==(Object other) => other is SyncSetRate && other.rate == rate;
+
+  @override
+  int get hashCode => rate.hashCode;
+
+  @override
+  String toString() => 'SyncSetRate($rate)';
+}
+
+/// 偏差太大，录像直接跳到应在的位置。
+class SyncSeek extends SyncAction {
+  const SyncSeek();
+
+  @override
+  bool operator ==(Object other) => other is SyncSeek;
+
+  @override
+  int get hashCode => 0;
+
+  @override
+  String toString() => 'SyncSeek()';
+}
+
+/// 偏差在这个范围内算对齐。
+const Duration kSyncDeadZone = Duration(milliseconds: 40);
+
+/// 偏差超过这个值就跳转，不再靠调速追。
+const Duration kSyncSeekThreshold = Duration(milliseconds: 500);
+
+/// 每差 1 秒速度调整多少（0.5 即差 100ms 调 5%）。
+const double kSyncGain = 0.5;
+
+/// 调速上限：最多快慢 10%。
+const double kSyncMaxAdjust = 0.10;
+
+/// 按偏差决定怎么校正录像。[drift] = 录像实际位置 − 录像应在的位置；
+/// 正数表示录像超前，要放慢。
+SyncAction recordingCorrection(Duration drift) {
+  final abs = drift.abs();
+  if (abs <= kSyncDeadZone) return const SyncSetRate(1.0);
+  if (abs > kSyncSeekThreshold) return const SyncSeek();
+  final seconds = drift.inMicroseconds / 1e6;
+  final rate = (1 - seconds * kSyncGain)
+      .clamp(1 - kSyncMaxAdjust, 1 + kSyncMaxAdjust)
+      .toDouble();
+  // 保留三位小数，避免浮点尾巴导致反复设置同一个速度。
+  return SyncSetRate((rate * 1000).round() / 1000);
 }
 
 /// 合成视频的尺寸：宽 720，上面原视频、下面录像都按原比例占满宽度；

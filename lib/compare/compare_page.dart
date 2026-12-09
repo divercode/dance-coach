@@ -154,35 +154,83 @@ class _ComparePageState extends State<ComparePage> {
     return '$sign${(ms.abs() / 1000).toStringAsFixed(2)} 秒';
   }
 
+  // 同步策略（BUG-01）：原视频带声音，是用户在跟的那一路，播放中从不跳转它；
+  // 只校正静音的录像——小偏差调速慢慢追，大偏差才跳转。
+
+  /// 录像当前的播放速度（避免重复设置同一个值）。
+  double _recRate = 1.0;
+
+  /// 校正还没做完时跳过下一次检查。
+  bool _syncBusy = false;
+
+  /// 在这个时刻之前不判断偏差（刚开播、刚拖动、刚跳转，两路还没稳定）。
+  final Stopwatch _clock = Stopwatch()..start();
+  Duration _settleUntil = Duration.zero;
+
+  static const Duration _syncInterval = Duration(milliseconds: 100);
+  static const Duration _settleAfterPlay = Duration(milliseconds: 500);
+  static const Duration _settleAfterRecSeek = Duration(seconds: 1);
+
+  Future<void> _setRecRate(double rate) async {
+    if ((rate - _recRate).abs() < 0.001) return;
+    _recRate = rate;
+    await _rec.setPlaybackSpeed(rate);
+  }
+
   Future<void> _play() async {
     if (_t.value >= _length - const Duration(milliseconds: 100)) {
       await _seek(Duration.zero);
     }
+    await _setRecRate(1.0);
     await Future.wait([_src.play(), _rec.play()]);
     if (!mounted) return;
+    _settleUntil = _clock.elapsed + _settleAfterPlay;
     setState(() => _playing = true);
     _sync?.cancel();
-    _sync = Timer.periodic(const Duration(milliseconds: 50), (_) => _onTick());
+    _sync = Timer.periodic(_syncInterval, (_) => _onTick());
   }
 
   Future<void> _pause() async {
     _sync?.cancel();
     await Future.wait([_src.pause(), _rec.pause()]);
+    await _setRecRate(1.0);
     if (mounted) setState(() => _playing = false);
   }
 
   Future<void> _onTick() async {
-    if (!_playing) return;
-    final t = _rec.value.position - _timing.recordingStart;
-    _t.value = t < Duration.zero ? Duration.zero : t;
-    if (t >= _length || _src.value.position >= widget.sourceEnd) {
-      await _pause();
-      await _seek(Duration.zero);
-      return;
+    if (!_playing || _syncBusy) return;
+    _syncBusy = true;
+    try {
+      // 实时位置，而不是插件每 100ms 才更新一次的缓存值。
+      final positions = await Future.wait([_src.position, _rec.position]);
+      if (!_playing || !mounted) return;
+      final srcPos = positions[0] ?? _src.value.position;
+      final recPos = positions[1] ?? _rec.value.position;
+
+      // 进度条和结束判定都按原视频算。
+      final t = _timing.tAtSource(srcPos);
+      _t.value = t < Duration.zero
+          ? Duration.zero
+          : (t > _length ? _length : t);
+      if (t >= _length || srcPos >= widget.sourceEnd) {
+        await _pause();
+        await _seek(Duration.zero);
+        return;
+      }
+
+      if (_clock.elapsed < _settleUntil) return;
+      final expected = _timing.recAt(t);
+      switch (recordingCorrection(recPos - expected)) {
+        case SyncSetRate(:final rate):
+          await _setRecRate(rate);
+        case SyncSeek():
+          await _setRecRate(1.0);
+          await _rec.seekTo(expected);
+          _settleUntil = _clock.elapsed + _settleAfterRecSeek;
+      }
+    } finally {
+      _syncBusy = false;
     }
-    // 以录像为准，原视频偏得多了就拉回来。
-    final drift = (_src.value.position - _srcAt(t)).inMilliseconds.abs();
-    if (drift > 180) await _src.seekTo(_srcAt(t));
   }
 
   // ------------------------------------------------------------ 合成
