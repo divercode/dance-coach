@@ -8,6 +8,7 @@ import 'package:video_player/video_player.dart';
 import '../models.dart';
 import '../native_bridge.dart';
 import '../skin/skin.dart';
+import 'compare_math.dart';
 
 /// 录完后的对比页：上面原视频（A→B 段），下面自己的录像，一起播放；
 /// 可以把两段上下拼成一个视频存到相册。
@@ -56,7 +57,13 @@ class _ComparePageState extends State<ComparePage> {
 
   /// 对比时间轴上的位置（0 到 [_length]），按真实时间算。
   final ValueNotifier<Duration> _t = ValueNotifier(Duration.zero);
-  Duration _length = Duration.zero;
+  late CompareTiming _timing;
+  Duration get _length => _timing.length;
+
+  /// 手动对齐微调：正数表示录像往后挪（原视频相对提前）。
+  Duration _offset = Duration.zero;
+  static const Duration _offsetStep = Duration(milliseconds: 40);
+  static const Duration _offsetMax = Duration(seconds: 2);
 
   /// 录制时的预览是照镜子的样子，但 CameraX 录出来的文件没翻转（别人看你的方向），
   /// 默认翻过来，和录的时候看到的一致。
@@ -98,14 +105,13 @@ class _ComparePageState extends State<ComparePage> {
       await _src.setLooping(false);
       await _rec.setLooping(false);
       await _rec.setVolume(0);
-      final segment = Duration(
-        microseconds:
-            ((widget.sourceEnd - widget.sourceStart).inMicroseconds /
-                    widget.speed)
-                .round(),
+      _timing = CompareTiming(
+        sourceStart: widget.sourceStart,
+        sourceEnd: widget.sourceEnd,
+        speed: widget.speed,
+        recordingDuration: _rec.value.duration,
+        lead: widget.recordingLead,
       );
-      final recAvail = _rec.value.duration - widget.recordingLead;
-      _length = segment < recAvail ? segment : recAvail;
       if (_length <= Duration.zero) throw Exception('录像太短');
       await _seek(Duration.zero);
       if (!mounted) return;
@@ -117,18 +123,35 @@ class _ComparePageState extends State<ComparePage> {
 
   // ------------------------------------------------------------ 同步播放
 
-  Duration _srcAt(Duration t) =>
-      widget.sourceStart +
-      Duration(microseconds: (t.inMicroseconds * widget.speed).round());
+  Duration _srcAt(Duration t) => _timing.srcAt(t);
 
   Future<void> _seek(Duration t) async {
     if (t < Duration.zero) t = Duration.zero;
     if (t > _length) t = _length;
     _t.value = t;
-    await Future.wait([
-      _src.seekTo(_srcAt(t)),
-      _rec.seekTo(widget.recordingLead + t),
-    ]);
+    await Future.wait([_src.seekTo(_srcAt(t)), _rec.seekTo(_timing.recAt(t))]);
+  }
+
+  /// 手动微调对齐，停在当前画面上方便对照。
+  Future<void> _nudgeOffset(Duration delta) async {
+    var next = _offset + delta;
+    if (next > _offsetMax) next = _offsetMax;
+    if (next < -_offsetMax) next = -_offsetMax;
+    final timing = _timing.withLead(widget.recordingLead + next);
+    if (timing.length < const Duration(milliseconds: 500)) return;
+    await _pause();
+    setState(() {
+      _offset = next;
+      _timing = timing;
+    });
+    await _seek(_t.value);
+  }
+
+  /// 正数表示录像跳过更多开头，画面里的动作整体提前。
+  String get _offsetLabel {
+    final ms = _offset.inMilliseconds;
+    final sign = ms > 0 ? '+' : (ms < 0 ? '−' : '±');
+    return '$sign${(ms.abs() / 1000).toStringAsFixed(2)} 秒';
   }
 
   Future<void> _play() async {
@@ -150,7 +173,7 @@ class _ComparePageState extends State<ComparePage> {
 
   Future<void> _onTick() async {
     if (!_playing) return;
-    final t = _rec.value.position - widget.recordingLead;
+    final t = _rec.value.position - _timing.recordingStart;
     _t.value = t < Duration.zero ? Duration.zero : t;
     if (t >= _length || _src.value.position >= widget.sourceEnd) {
       await _pause();
@@ -171,20 +194,23 @@ class _ComparePageState extends State<ComparePage> {
       _progress = 0;
     });
     try {
-      final (width, top, bottom) = _layout();
+      final (width, top, bottom) = stackLayout(
+        _src.value.aspectRatio,
+        _rec.value.aspectRatio,
+      );
       final dir = await getTemporaryDirectory();
       final stamp = DateTime.now();
       final out = '${dir.path}/stack_${stamp.millisecondsSinceEpoch}.mp4';
       _exportPath = out;
       await NativeBridge.stackExport(
         source: widget.sourcePath,
-        sourceStart: widget.sourceStart,
+        sourceStart: _timing.sourceFrom,
         sourceEnd: _srcAt(_length),
         speed: widget.speed,
         sourceMirror: _srcMirrored,
         recording: widget.recordingPath,
-        recordingStart: widget.recordingLead,
-        recordingEnd: widget.recordingLead + _length,
+        recordingStart: _timing.recordingStart,
+        recordingEnd: _timing.recAt(_length),
         recordingMirror: _recMirrored,
         width: width,
         topHeight: top,
@@ -215,27 +241,6 @@ class _ComparePageState extends State<ComparePage> {
   }
 
   Future<void> _cancelExport() => NativeBridge.cancelStackExport();
-
-  /// 输出宽 720：上面原视频、下面录像，都按原比例占满宽度；总高超过 1920 就整体缩小。
-  (int, int, int) _layout() {
-    int even(double v) => (v / 2).round() * 2;
-    final srcAspect = _src.value.aspectRatio > 0
-        ? _src.value.aspectRatio
-        : 16 / 9;
-    final recAspect = _rec.value.aspectRatio > 0
-        ? _rec.value.aspectRatio
-        : 9 / 16;
-    var width = 720.0;
-    var top = width / srcAspect;
-    var bottom = width / recAspect;
-    if (top + bottom > 1920) {
-      final k = 1920 / (top + bottom);
-      width *= k;
-      top *= k;
-      bottom *= k;
-    }
-    return (even(width), even(top), even(bottom));
-  }
 
   String _stamp(DateTime d) {
     String two(int v) => v.toString().padLeft(2, '0');
@@ -380,7 +385,47 @@ class _ComparePageState extends State<ComparePage> {
                 ),
               ],
             ),
-            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '对不齐？我慢了点 +',
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: skin.muted,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.remove),
+                  tooltip: '录像往后挪 0.04 秒',
+                  onPressed: _exporting
+                      ? null
+                      : () => _nudgeOffset(-_offsetStep),
+                ),
+                GestureDetector(
+                  onLongPress: _offset == Duration.zero
+                      ? null
+                      : () => _nudgeOffset(-_offset),
+                  child: SizedBox(
+                    width: 74,
+                    child: Text(
+                      _offsetLabel,
+                      textAlign: TextAlign.center,
+                      style: theme.textTheme.labelLarge?.copyWith(
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: const Icon(Icons.add),
+                  tooltip: '录像往前挪 0.04 秒',
+                  onPressed: _exporting
+                      ? null
+                      : () => _nudgeOffset(_offsetStep),
+                ),
+              ],
+            ),
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(

@@ -112,33 +112,51 @@ class BiliDownloads {
     final vFile = File('${tmpDir.path}${Platform.pathSeparator}$tag.video.m4s');
     final aFile = File('${tmpDir.path}${Platform.pathSeparator}$tag.audio.m4s');
 
-    // 按码率分配进度条：视频约占九成。
-    final vShare = (video.bandwidth + audio.bandwidth) == 0
-        ? 0.9
-        : video.bandwidth / (video.bandwidth + audio.bandwidth) * 0.95;
-    final aShare = 0.95 - vShare;
+    // 视频和音频同时下；进度按两者合计的字节数算，合并占最后 5%。
+    var vGot = 0, vTotal = 0, aGot = 0, aTotal = 0;
+    void report() {
+      final got = vGot + aGot;
+      final total = vTotal + aTotal;
+      final stage = vTotal > 0 && vGot >= vTotal
+          ? BiliStage.audio
+          : BiliStage.video;
+      onProgress(stage, total == 0 ? 0 : 0.95 * got / total, got, total);
+    }
+
+    // 一路失败时把另一路也停掉，免得它继续往要删除的临时文件里写。
+    final both = BiliCancelToken.linked(cancel);
+    Object? firstError;
+    StackTrace? firstStack;
+    Future<void> guard(Future<void> f) =>
+        f.catchError((Object e, StackTrace s) {
+          firstError ??= e;
+          firstStack ??= s;
+          both.cancel();
+        });
     try {
-      await client.download(
-        video,
-        vFile,
-        cancel: cancel,
-        onProgress: (r, t) {
-          onProgress(BiliStage.video, t == 0 ? 0 : vShare * r / t, r, t);
-        },
-      );
-      await client.download(
-        audio,
-        aFile,
-        cancel: cancel,
-        onProgress: (r, t) {
-          onProgress(
-            BiliStage.audio,
-            vShare + (t == 0 ? 0 : aShare * r / t),
-            r,
-            t,
-          );
-        },
-      );
+      await Future.wait([
+        guard(client.download(
+          video,
+          vFile,
+          cancel: both,
+          onProgress: (r, t) {
+            vGot = r;
+            vTotal = t;
+            report();
+          },
+        )),
+        guard(client.download(
+          audio,
+          aFile,
+          cancel: both,
+          onProgress: (r, t) {
+            aGot = r;
+            aTotal = t;
+            report();
+          },
+        )),
+      ]);
+      if (firstError case final e?) Error.throwWithStackTrace(e, firstStack!);
       if (cancel?.isCancelled ?? false) throw BiliException('已取消');
       onProgress(BiliStage.merging, 0.95, 0, 0);
       debugPrint('[bili] merging $tag');

@@ -15,6 +15,7 @@ class FakePlayer implements PlayerPort {
   int playCalls = 0;
   final List<Duration> seeks = [];
   final List<double> speeds = [];
+  int positionCalls = 0;
 
   void advance(Duration wall) {
     if (!playing) return;
@@ -26,7 +27,10 @@ class FakePlayer implements PlayerPort {
   }
 
   @override
-  Future<Duration> position() async => pos;
+  Future<Duration> position() async {
+    positionCalls++;
+    return pos;
+  }
 
   @override
   Future<void> play() async {
@@ -433,6 +437,86 @@ void main() {
     test('时间格式', () {
       expect(formatTime(const Duration(milliseconds: 65300)), '1:05.3');
       expect(formatTime(Duration.zero), '0:00.0');
+    });
+  });
+
+  group('驱动和状态', () {
+    test('离终点远时不每帧查询播放位置，但进度照常更新', () async {
+      final h = Harness(config: noCountdown);
+      h.engine
+        ..setA(Duration.zero)
+        ..setB(const Duration(seconds: 50));
+      await h.engine.togglePlay();
+      h.player.positionCalls = 0;
+      await h.run(const Duration(seconds: 10)); // 1000 帧
+      expect(h.player.positionCalls, lessThan(60));
+      final shown = h.engine.position.value;
+      expect((shown - h.player.pos).inMilliseconds.abs(), lessThan(30));
+    });
+
+    test('接近 B 点时每帧精确查询，跳回不晚于一帧', () async {
+      final h = Harness(config: noCountdown);
+      h.engine
+        ..setA(const Duration(seconds: 5))
+        ..setB(const Duration(seconds: 8));
+      await h.engine.togglePlay();
+      await h.run(const Duration(milliseconds: 3010));
+      expect(h.engine.loopIndex, 2);
+      expect(h.player.seeks.last, const Duration(seconds: 5));
+      // 跳回后已经播了一点点，不会超过两帧。
+      expect(h.player.pos - const Duration(seconds: 5),
+          lessThanOrEqualTo(const Duration(milliseconds: 20)));
+    });
+
+    test('恢复上次的 A/B 点和设置', () async {
+      final h = Harness();
+      await h.engine.restore(
+        a: const Duration(seconds: 3),
+        b: const Duration(seconds: 9),
+        config: const PracticeConfig(speed: 0.75, repeatCount: 4),
+        loopEnabled: false,
+        bpm: 120,
+      );
+      expect(h.engine.a, const Duration(seconds: 3));
+      expect(h.engine.b, const Duration(seconds: 9));
+      expect(h.engine.config.repeatCount, 4);
+      expect(h.engine.loopEnabled, isFalse);
+      expect(h.engine.bpm, 120);
+      expect(h.player.speed, 0.75);
+      expect(h.player.pos, const Duration(seconds: 3));
+      expect(h.engine.phase, PracticePhase.idle);
+    });
+
+    test('逐帧按真实帧率步进', () async {
+      final player = FakePlayer();
+      final engine = PracticeEngine(
+        player,
+        frameStep: const Duration(microseconds: 16667),
+      );
+      await engine.stepFrame(1);
+      expect(player.pos, const Duration(microseconds: 16667));
+      await engine.stepFrame(-1);
+      expect(player.pos, Duration.zero);
+    });
+
+    test('有时钟时用时钟计时，不受逐帧驱动停过的影响', () async {
+      var clock = const Duration(seconds: 100);
+      final player = FakePlayer();
+      final engine = PracticeEngine(
+        player,
+        config: const PracticeConfig(countdownSeconds: 3),
+        clock: () => clock,
+      );
+      engine.setA(const Duration(seconds: 1));
+      // 驱动停了很久，最近一次 tick 还是 0 秒。
+      await engine.togglePlay();
+      expect(engine.phase, PracticePhase.countdown);
+      clock += const Duration(milliseconds: 500);
+      await engine.tick(Duration.zero);
+      expect(engine.countdownRemaining, 3);
+      clock += const Duration(milliseconds: 600);
+      await engine.tick(Duration.zero);
+      expect(engine.countdownRemaining, 2);
     });
   });
 }

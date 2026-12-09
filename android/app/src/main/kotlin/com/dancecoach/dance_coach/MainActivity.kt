@@ -106,6 +106,22 @@ class MainActivity : FlutterActivity() {
                         }
                     }, "dance-save").start()
                 }
+                "frameRate" -> {
+                    val path = call.argument<String>("path")
+                    if (path == null) {
+                        result.error("ARGS", "缺少参数", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread({
+                        val fps = try {
+                            frameRate(path)
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "frameRate failed", e)
+                            null
+                        }
+                        mainHandler.post { result.success(fps) }
+                    }, "dance-fps").start()
+                }
                 else -> result.notImplemented()
             }
         }
@@ -117,6 +133,42 @@ class MainActivity : FlutterActivity() {
         val text = sharedText(intent) ?: return
         val ch = channel
         if (ch == null) pendingShare = text else ch.invokeMethod("sharedText", text)
+    }
+
+    /**
+     * 视频的真实帧率。优先用文件里标的值；没有就按开头几十帧的时间戳算平均间隔。
+     */
+    private fun frameRate(path: String): Double? {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(path)
+            val track = selectTrack(ex, "video/")
+            if (track < 0) return null
+            val format = ex.getTrackFormat(track)
+            if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                val v = try {
+                    format.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
+                } catch (_: ClassCastException) {
+                    format.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble()
+                }
+                if (v in 1.0..240.0) return v
+            }
+            val times = ArrayList<Long>()
+            while (times.size < 61) {
+                val t = ex.sampleTime
+                if (t < 0) break
+                times.add(t)
+                if (!ex.advance()) break
+            }
+            if (times.size < 2) return null
+            times.sort()
+            val span = times.last() - times.first()
+            if (span <= 0) return null
+            val fps = (times.size - 1) * 1_000_000.0 / span
+            return if (fps in 1.0..240.0) fps else null
+        } finally {
+            ex.release()
+        }
     }
 
     private fun sharedText(i: Intent?): String? {

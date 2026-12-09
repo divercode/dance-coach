@@ -102,6 +102,18 @@ class NativeBridge {
     }
   }
 
+  /// 视频的帧率；读不出来时返回 null。
+  static Future<double?> frameRate(String path) async {
+    try {
+      final v = await _ch.invokeMethod<num>('frameRate', {'path': path});
+      return v?.toDouble();
+    } on PlatformException {
+      return null;
+    } on MissingPluginException {
+      return null;
+    }
+  }
+
   /// 把视频流和音频流合并成一个 MP4（只重新封装，不转码）。
   static Future<void> mux({
     required String video,

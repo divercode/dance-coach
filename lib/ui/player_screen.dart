@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/scheduler.dart';
@@ -16,6 +17,7 @@ import '../skin/skin.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
 import '../tick_sound.dart';
+import '../video_library.dart';
 import '../video_port.dart';
 import 'bili_download_page.dart';
 import 'settings_sheet.dart';
@@ -35,6 +37,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   final TickSound _sound = TickSound();
   final TransformationController _zoom = TransformationController();
   late final Ticker _ticker;
+  final Stopwatch _clock = Stopwatch()..start();
+  Timer? _saveTimer;
+  String? _savedSnapshot;
 
   VideoPlayerController? _controller;
   PracticeEngine? _engine;
@@ -55,7 +60,8 @@ class _PlayerScreenState extends State<PlayerScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _ticker = createTicker((elapsed) => _engine?.tick(elapsed))..start();
+    // 只在倒计时、休息、播放时逐帧驱动引擎，空闲时停掉省电。
+    _ticker = createTicker((_) => _engine?.tick(_clock.elapsed));
     WakelockPlus.enable().catchError((Object _) {});
     _sound.init();
     _restoreLastVideo();
@@ -68,7 +74,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _flushSave();
     _ticker.dispose();
+    _engine?.removeListener(_onEngineChanged);
     _engine?.dispose();
     _controller?.dispose();
     _zoom.dispose();
@@ -84,6 +92,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     // 切到后台或来电时停下；回来后按播放键从 A 点重新开始。
     if (state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
+      _flushSave();
       final engine = _engine;
       if (engine != null &&
           (engine.phase == PracticePhase.playing ||
@@ -97,8 +106,15 @@ class _PlayerScreenState extends State<PlayerScreen>
   // ------------------------------------------------------------ 视频载入
 
   Future<void> _restoreLastVideo() async {
-    final path = await Store.lastVideoPath();
-    if (path == null || !await File(path).exists()) return;
+    final last = await Store.lastVideoPath();
+    if (last == null || !await File(last).exists()) return;
+    var path = last;
+    // 旧版本直接用相册选择器在缓存里的拷贝，顺手搬进 App 目录。
+    if (await VideoLibrary.isInCache(path)) {
+      try {
+        path = await VideoLibrary.importPicked(path);
+      } catch (_) {}
+    }
     await _open(path, silent: true);
   }
 
@@ -108,7 +124,14 @@ class _PlayerScreenState extends State<PlayerScreen>
       _engine?.stop();
       final picked = await ImagePicker().pickVideo(source: ImageSource.gallery);
       if (picked == null) return;
-      await _open(picked.path);
+      setState(() => _loading = true);
+      final String path;
+      try {
+        path = await VideoLibrary.importPicked(picked.path, name: picked.name);
+      } finally {
+        if (mounted) setState(() => _loading = false);
+      }
+      await _open(path);
     } catch (e) {
       _toast('无法打开相册：$e');
     }
@@ -150,12 +173,18 @@ class _PlayerScreenState extends State<PlayerScreen>
         controller.value.duration,
       );
       final segments = await Store.loadSegments(key);
+      final saved = await Store.loadState(key);
+      final defaults = saved == null ? await Store.loadDefaults() : null;
+      final fps = await NativeBridge.frameRate(path);
       await Store.setLastVideoPath(path);
+      await Store.rememberKey(path, key);
       if (!mounted) {
         await controller.dispose();
         return;
       }
 
+      // 换视频前把上一个视频的状态存下来。
+      await _flushSave();
       final oldEngine = _engine;
       final oldController = _controller;
       // 标题里写了“镜面/镜像”的视频本身已经左右翻转过，默认就不再镜像。
@@ -164,10 +193,27 @@ class _PlayerScreenState extends State<PlayerScreen>
         '镜面|镜像|mirror',
         caseSensitive: false,
       ).hasMatch(name);
-      final engine = PracticeEngine(VideoPlayerPort(controller));
+      final engine = PracticeEngine(
+        VideoPlayerPort(controller),
+        config: saved?.config ?? defaults,
+        clock: () => _clock.elapsed,
+        frameStep: fps == null
+            ? kFrameStep
+            : Duration(microseconds: (1e6 / fps).round()),
+      );
       engine.onCountTick = (remaining) {
         if (engine.config.countdownSound) _sound.tick(last: remaining == 1);
       };
+      if (saved != null) {
+        await engine.restore(
+          a: saved.a,
+          b: saved.b,
+          config: saved.config,
+          loopEnabled: saved.loopEnabled,
+          bpm: saved.bpm,
+        );
+      }
+      engine.addListener(_onEngineChanged);
       setState(() {
         _controller = controller;
         _engine = engine;
@@ -175,9 +221,15 @@ class _PlayerScreenState extends State<PlayerScreen>
         _videoPath = path;
         _segments = segments;
         _zoom.value = Matrix4.identity();
-        _mirrored = !preMirrored;
+        _mirrored = saved?.mirrored ?? !preMirrored;
+        _savedSnapshot = _snapshot();
       });
-      if (preMirrored && !silent) _toast('这个视频本身已经是镜面版，已关闭镜像');
+      if (saved != null && !silent && (saved.a != null || saved.b != null)) {
+        _toast('已恢复上次的 A/B 点和设置');
+      } else if (saved?.mirrored == null && preMirrored && !silent) {
+        _toast('这个视频本身已经是镜面版，已关闭镜像');
+      }
+      oldEngine?.removeListener(_onEngineChanged);
       oldEngine?.dispose();
       await oldController?.dispose();
     } catch (e) {
@@ -186,6 +238,64 @@ class _PlayerScreenState extends State<PlayerScreen>
     } finally {
       if (mounted) setState(() => _loading = false);
     }
+  }
+
+  // ------------------------------------------------------------ 驱动和自动保存
+
+  /// 引擎状态变了：需要时开关逐帧驱动，并安排自动保存。
+  void _onEngineChanged() {
+    final engine = _engine;
+    if (engine == null) return;
+    if (engine.needsTicks) {
+      if (!_ticker.isActive) _ticker.start();
+    } else if (_ticker.isActive) {
+      _ticker.stop();
+    }
+    _scheduleSave();
+  }
+
+  /// 当前要保存的状态（JSON 字符串，用来判断有没有变化）。
+  String? _snapshot() {
+    final engine = _engine;
+    if (engine == null) return null;
+    return jsonEncode(
+      PracticeState(
+        a: engine.a,
+        b: engine.b,
+        config: engine.config,
+        loopEnabled: engine.loopEnabled,
+        mirrored: _mirrored,
+        bpm: engine.bpm,
+      ).toJson(),
+    );
+  }
+
+  void _scheduleSave() {
+    _saveTimer?.cancel();
+    _saveTimer = Timer(const Duration(seconds: 1), _flushSave);
+  }
+
+  Future<void> _flushSave() async {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    final engine = _engine;
+    final key = _videoKey;
+    final snap = _snapshot();
+    if (engine == null || key == null || snap == null) return;
+    if (snap == _savedSnapshot) return;
+    _savedSnapshot = snap;
+    await Store.saveState(
+      key,
+      PracticeState.fromJson(
+        (jsonDecode(snap) as Map).cast<String, Object?>(),
+      ),
+    );
+    await Store.saveDefaults(engine.config);
+  }
+
+  void _toggleMirror() {
+    setState(() => _mirrored = !_mirrored);
+    _scheduleSave();
   }
 
   void _toast(String message) {
@@ -480,7 +590,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             icon: Icons.flip,
             tooltip: _mirrored ? '取消镜像' : '镜像',
             active: _mirrored,
-            onPressed: () => setState(() => _mirrored = !_mirrored),
+            onPressed: _toggleMirror,
           ),
         ],
       ),
@@ -794,7 +904,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                   icon: Icons.flip,
                   tooltip: _mirrored ? '取消镜像' : '镜像',
                   active: _mirrored,
-                  onPressed: () => setState(() => _mirrored = !_mirrored),
+                  onPressed: _toggleMirror,
                 ),
                 const SizedBox(width: 8),
                 SkinOverlayButton(

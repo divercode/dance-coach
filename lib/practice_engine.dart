@@ -19,12 +19,24 @@ enum PracticePhase { idle, countdown, playing, paused, resting, finished }
 /// 由外部每帧调用 [tick] 驱动，传入单调递增的时间。所有会操作播放器的动作
 /// 都排队串行执行，避免"用户按暂停"和"到达 B 点跳回"互相打架。
 class PracticeEngine extends ChangeNotifier {
-  PracticeEngine(this.player, {PracticeConfig? config, this.onCountTick})
-    : _config = config ?? const PracticeConfig() {
+  PracticeEngine(
+    this.player, {
+    PracticeConfig? config,
+    this.onCountTick,
+    this.clock,
+    this.frameStep = kFrameStep,
+  }) : _config = config ?? const PracticeConfig() {
     _currentSpeed = _config.speed;
   }
 
   final PlayerPort player;
+
+  /// 单调时钟。界面在空闲时会停掉逐帧驱动，用户操作时 [tick] 传进来的时间可能已经
+  /// 过时，所以由时钟直接给出“现在”。不传时用最近一次 [tick] 的时间（测试里这样用）。
+  final Duration Function()? clock;
+
+  /// 逐帧步进的步长，按视频真实帧率算。
+  final Duration frameStep;
 
   /// 倒计时每显示一个数字时回调一次，参数是当前显示的数字。
   void Function(int remaining)? onCountTick;
@@ -65,7 +77,16 @@ class PracticeEngine extends ChangeNotifier {
   /// 设了 A 或 B 且开着循环时，按"练习"方式播放；否则就是普通播放。
   bool get practiceMode => _loopEnabled && (_a != null || _b != null);
 
-  Duration _now = Duration.zero;
+  Duration _lastTick = Duration.zero;
+  Duration get _now => clock?.call() ?? _lastTick;
+
+  // 播放位置：平台通道查询有开销，平时按速度推算，每隔一会儿或接近终点时再精确查。
+  Duration _syncPos = Duration.zero;
+  Duration _syncAt = Duration.zero;
+  bool _needSync = true;
+  static const Duration _syncEvery = Duration(milliseconds: 250);
+  static const Duration _nearEnd = Duration(seconds: 1);
+
   Duration _deadline = Duration.zero;
   Duration _countInterval = const Duration(seconds: 1);
   Duration _ignoreEndUntil = Duration.zero;
@@ -115,9 +136,41 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 每帧调用。有其他动作在执行时直接跳过这一帧。
   Future<void> tick(Duration now) {
-    _now = now;
+    _lastTick = now;
     if (_disposed || _pending > 0) return Future<void>.value();
     return _serial(_tickBody);
+  }
+
+  /// 正在倒计时、休息或播放，需要逐帧驱动。
+  bool get needsTicks =>
+      _phase == PracticePhase.countdown ||
+      _phase == PracticePhase.resting ||
+      _phase == PracticePhase.playing;
+
+  /// 按上次精确位置和速度推算现在的位置。
+  Duration get _estimate =>
+      _syncPos +
+      Duration(
+        microseconds: ((_now - _syncAt).inMicroseconds * _currentSpeed).round(),
+      );
+
+  /// 播放中的位置：离终点远时用推算值，定期或接近终点时向播放器精确查询。
+  /// 返回 (位置, 是否精确)。
+  Future<(Duration, bool)> _playingPosition(Duration end) async {
+    if (!_needSync && _now - _syncAt < _syncEvery) {
+      final guess = _estimate;
+      if (guess < end - _nearEnd) return (guess, false);
+    }
+    final pos = await player.position();
+    _syncPos = pos;
+    _syncAt = _now;
+    _needSync = false;
+    return (pos, true);
+  }
+
+  void _markSeek(Duration pos) {
+    position.value = pos;
+    _needSync = true;
   }
 
   Future<void> _tickBody() async {
@@ -136,18 +189,23 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   Future<void> _tickPlaying() async {
-    final pos = await player.position();
+    final free = _freeRun || !practiceMode;
+    final end = free ? player.duration - _endGuard : effectiveB;
+    final (pos, exact) = await _playingPosition(end);
     if (_phase != PracticePhase.playing) return;
-    position.value = pos;
+    position.value = pos > player.duration ? player.duration : pos;
+    // 终点判定只用精确位置。
+    if (!exact) return;
 
-    if (_freeRun || !practiceMode) {
-      if (pos >= player.duration - _endGuard) {
+    if (free) {
+      if (pos >= end) {
         await player.pause();
         _phase = PracticePhase.finished;
         _notify();
       }
       return;
     }
+    // 查询期间用户可能改了 B 点，用最新的。
     if (pos >= effectiveB) {
       // 刚跳回起点的一小段时间里，播放器可能还报着旧位置，不能算又到了一次 B 点。
       if (_now < _ignoreEndUntil) return;
@@ -215,6 +273,7 @@ class PracticeEngine extends ChangeNotifier {
 
   Future<void> _play() async {
     _phase = PracticePhase.playing;
+    _needSync = true;
     await player.play();
     _notify();
   }
@@ -222,6 +281,7 @@ class PracticeEngine extends ChangeNotifier {
   Future<void> _applySpeed(double s) async {
     final snapped = snapSpeed(s);
     _currentSpeed = snapped;
+    _needSync = true;
     await player.setSpeed(snapped);
   }
 
@@ -238,7 +298,7 @@ class PracticeEngine extends ChangeNotifier {
     await _applyLoopSpeed();
     final start = startPoint;
     await player.seekTo(start);
-    position.value = start;
+    _markSeek(start);
     _ignoreEndUntil = Duration.zero;
     if (_countdownActiveFor(1)) {
       _beginCountdown();
@@ -254,7 +314,7 @@ class PracticeEngine extends ChangeNotifier {
     final pos = await player.position();
     if (pos >= player.duration - _endGuard) {
       await player.seekTo(Duration.zero);
-      position.value = Duration.zero;
+      _markSeek(Duration.zero);
     }
     await _play();
   }
@@ -273,7 +333,7 @@ class PracticeEngine extends ChangeNotifier {
       await player.pause();
       await _applyLoopSpeed();
       await player.seekTo(start);
-      position.value = start;
+      _markSeek(start);
       if (_config.restSeconds > 0) {
         _phase = PracticePhase.resting;
         _restRemaining = _config.restSeconds;
@@ -287,7 +347,7 @@ class PracticeEngine extends ChangeNotifier {
 
     // 不休息也不倒计时：直接跳回起点，不暂停。
     await player.seekTo(start);
-    position.value = start;
+    _markSeek(start);
     _ignoreEndUntil = _now + const Duration(milliseconds: 250);
     await _applyLoopSpeed();
     _notify();
@@ -299,13 +359,13 @@ class PracticeEngine extends ChangeNotifier {
         await player.pause();
         final end = effectiveB;
         await player.seekTo(end);
-        position.value = end;
+        _markSeek(end);
         _phase = PracticePhase.finished;
       case EndAction.backToA:
         await player.pause();
         final start = effectiveA;
         await player.seekTo(start);
-        position.value = start;
+        _markSeek(start);
         _phase = PracticePhase.finished;
       case EndAction.continuePlaying:
         _freeRun = true;
@@ -351,7 +411,7 @@ class PracticeEngine extends ChangeNotifier {
     } else {
       await player.pause();
       await player.seekTo(Duration.zero);
-      position.value = Duration.zero;
+      _markSeek(Duration.zero);
       await _startFree();
     }
     _notify();
@@ -369,7 +429,7 @@ class PracticeEngine extends ChangeNotifier {
     }
     if (_phase == PracticePhase.finished) _phase = PracticePhase.idle;
     await player.seekTo(t);
-    position.value = t;
+    _markSeek(t);
     _ignoreEndUntil = Duration.zero;
     _notify();
   });
@@ -384,9 +444,9 @@ class PracticeEngine extends ChangeNotifier {
       await _cancelToIdle();
     }
     final current = await player.position();
-    final t = _clamp(current + kFrameStep * direction);
+    final t = _clamp(current + frameStep * direction);
     await player.seekTo(t);
-    position.value = t;
+    _markSeek(t);
     _notify();
   });
 
@@ -435,6 +495,29 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   }
 
+  /// 恢复上次离开这个视频时的状态（刚打开视频、还没播放时调用）。
+  Future<void> restore({
+    Duration? a,
+    Duration? b,
+    PracticeConfig? config,
+    bool loopEnabled = true,
+    double? bpm,
+  }) => _serial(() async {
+    _a = a == null ? null : _clamp(a);
+    _b = b == null ? null : _clamp(b);
+    _normalizeAB();
+    if (config != null) _config = config;
+    _loopEnabled = loopEnabled;
+    _bpm = (bpm != null && bpm > 0) ? bpm : null;
+    await _applySpeed(_config.speed);
+    if (_a != null) {
+      final start = startPoint;
+      await player.seekTo(start);
+      _markSeek(start);
+    }
+    _notify();
+  });
+
   /// 载入一个保存的段落并停在它的起点。
   Future<void> loadSegment(Segment s) => _serial(() async {
     await _cancelToIdle();
@@ -447,7 +530,7 @@ class PracticeEngine extends ChangeNotifier {
     await _applySpeed(_config.speed);
     final start = startPoint;
     await player.seekTo(start);
-    position.value = start;
+    _markSeek(start);
     _notify();
   });
 
@@ -500,8 +583,9 @@ class PracticeEngine extends ChangeNotifier {
 
   @override
   void dispose() {
-    // position 不在这里销毁：排队中的动作可能还会写它一次。
+    // 排队中的动作可能还会写一次 position，等队列跑完再销毁它。
     _disposed = true;
+    _chain.whenComplete(position.dispose);
     super.dispose();
   }
 }
