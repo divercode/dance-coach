@@ -342,6 +342,7 @@ class MetronomeSettings {
     this.soundLeadCompatMs,
     this.outputLeads = const {},
     this.btPromptShown = false,
+    this.btPromptedDevices = const {},
   });
 
   /// 输出方式（OPT-07 3.2），和 `start_latency.dart` 的 `AudioOutput` 一致。
@@ -354,7 +355,14 @@ class MetronomeSettings {
 
   /// 提前量下限；上限外放 / 有线 200ms，蓝牙放宽到 500ms（OPT-07 3.2）。
   static const int minLeadMs = -200;
-  static int maxLeadMs(String output) => output == bluetooth ? 500 : 200;
+  static int maxLeadMs(String output) =>
+      kindOf(output) == bluetooth ? 500 : 200;
+
+  /// 输出键里的种类：蓝牙按设备记时输出键是 `bluetooth:设备名`（OPT-08 2.4）。
+  static String kindOf(String output) {
+    final i = output.indexOf(':');
+    return i < 0 ? output : output.substring(0, i);
+  }
 
   static String _engineKey(String? engine) =>
       engine == 'track' ? 'track' : 'pool';
@@ -385,11 +393,35 @@ class MetronomeSettings {
   final int? soundLeadCompatMs;
 
   /// 有线耳机、蓝牙的声音提前量（OPT-07 3.2），键是"发声方式:输出方式"，
-  /// 例如 `pool:bluetooth`。外放的还在 [soundLeadMs]、[soundLeadCompatMs]（旧数据就是外放的）。
+  /// 例如 `pool:wired`；蓝牙按设备记，例如 `pool:bluetooth:AirPods`（OPT-08 2.4，旧版不分设备的
+  /// `pool:bluetooth` 只在不知道设备名时用，新连上的设备按没校准过算）。
+  /// 外放的还在 [soundLeadMs]、[soundLeadCompatMs]（旧数据就是外放的）。
   final Map<String, int> outputLeads;
 
   /// 已经提示过"蓝牙有延迟，建议校准一次"（只提示一次）。
   final bool btPromptShown;
+
+  /// 已经提示过"这个蓝牙设备还没校准"的设备名（OPT-08 2.4，每个设备提示一次）。
+  /// 不知道设备名的蓝牙还用 [btPromptShown]。
+  final Set<String> btPromptedDevices;
+
+  /// [output] 这个蓝牙设备已经提示过。
+  bool btPrompted(String output) {
+    final i = output.indexOf(':');
+    return i < 0
+        ? btPromptShown
+        : btPromptedDevices.contains(output.substring(i + 1));
+  }
+
+  /// 记下 [output] 这个蓝牙设备提示过了。
+  MetronomeSettings withBtPrompted(String output) {
+    final i = output.indexOf(':');
+    return i < 0
+        ? copyWith(btPromptShown: true)
+        : copyWith(
+            btPromptedDevices: {...btPromptedDevices, output.substring(i + 1)},
+          );
+  }
 
   /// [engine]（`pool` 或 `track`）在 [output] 下的声音提前量。
   ///
@@ -404,10 +436,11 @@ class MetronomeSettings {
     final speakerLead = engine == 'track'
         ? (soundLeadCompatMs ?? soundLeadMs)
         : soundLeadMs;
-    if (output == speaker) return speakerLead;
+    final kind = kindOf(output);
+    if (kind == speaker) return speakerLead;
     final own = outputLeads['${_engineKey(engine)}:$output'];
     if (own != null) return own;
-    if (output == bluetooth) {
+    if (kind == bluetooth) {
       return (bluetoothDefaultMs ?? bluetoothFallbackMs).clamp(
         minLeadMs,
         maxLeadMs(bluetooth),
@@ -418,7 +451,7 @@ class MetronomeSettings {
 
   /// [engine] 在 [output] 下单独校准过。外放总是算有（旧数据、默认 0 都是外放的值）。
   bool hasLeadFor(String? engine, String output) =>
-      output == speaker ||
+      kindOf(output) == speaker ||
       outputLeads.containsKey('${_engineKey(engine)}:$output');
 
   /// 改 [engine] 在 [output] 下的声音提前量，别的方式、别的输出的不动。
@@ -428,7 +461,7 @@ class MetronomeSettings {
     String output = speaker,
   }) {
     final v = ms.clamp(minLeadMs, maxLeadMs(output));
-    if (output != speaker) {
+    if (kindOf(output) != speaker) {
       return copyWith(
         outputLeads: {...outputLeads, '${_engineKey(engine)}:$output': v},
       );
@@ -453,9 +486,11 @@ class MetronomeSettings {
     int? soundLeadCompatMs,
     Map<String, int>? outputLeads,
     bool? btPromptShown,
+    Set<String>? btPromptedDevices,
   }) => MetronomeSettings(
     outputLeads: outputLeads ?? this.outputLeads,
     btPromptShown: btPromptShown ?? this.btPromptShown,
+    btPromptedDevices: btPromptedDevices ?? this.btPromptedDevices,
     enabled: enabled ?? this.enabled,
     volume: volume ?? this.volume,
     accent: accent ?? this.accent,
@@ -479,6 +514,8 @@ class MetronomeSettings {
     if (soundLeadCompatMs != null) 'soundLeadCompatMs': soundLeadCompatMs,
     if (outputLeads.isNotEmpty) 'outputLeads': outputLeads,
     if (btPromptShown) 'btPromptShown': true,
+    if (btPromptedDevices.isNotEmpty)
+      'btPromptedDevices': btPromptedDevices.toList(),
   };
 
   static Map<String, int> _outputLeadsFromJson(Object? v) {
@@ -488,7 +525,10 @@ class MetronomeSettings {
         if (e.key is String && e.value is num)
           e.key as String: (e.value as num).toInt().clamp(
             minLeadMs,
-            maxLeadMs((e.key as String).split(':').last),
+            // 键是"发声方式:输出键"，蓝牙的输出键里还有设备名（OPT-08 2.4）。
+            maxLeadMs(
+              (e.key as String).substring((e.key as String).indexOf(':') + 1),
+            ),
           ),
     };
   }
@@ -510,9 +550,17 @@ class MetronomeSettings {
       sound: j['sound'] == MetronomeSound.click.name
           ? MetronomeSound.click
           : MetronomeSound.voice,
-      soundLeadCompatMs: (j['soundLeadCompatMs'] as num?)?.toInt().clamp(-200, 200),
+      soundLeadCompatMs: (j['soundLeadCompatMs'] as num?)?.toInt().clamp(
+        -200,
+        200,
+      ),
       outputLeads: _outputLeadsFromJson(j['outputLeads']),
       btPromptShown: j['btPromptShown'] as bool? ?? false,
+      btPromptedDevices: {
+        if (j['btPromptedDevices'] case final List l)
+          for (final x in l)
+            if (x is String) x,
+      },
     );
   }
 }

@@ -916,7 +916,7 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
           // 结果只写进这种输出方式（OPT-07 3.2）。
           Text(
             '当前：${AudioOutput.label(_output)}'
-            '${_output == AudioOutput.bluetooth ? '（最多 +$maxMs 毫秒）' : ''}',
+            '${AudioOutput.isBluetooth(_output) ? '（最多 +$maxMs 毫秒）' : ''}',
             key: const ValueKey('calibrateOutput'),
             style: muted,
           ),

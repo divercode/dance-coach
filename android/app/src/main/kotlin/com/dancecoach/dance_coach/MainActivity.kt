@@ -1,6 +1,7 @@
 package com.dancecoach.dance_coach
 
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -105,7 +106,7 @@ class MainActivity : FlutterActivity() {
                     )
                 }
                 "audioOutput" -> result.success(audioOutput())
-                "outputLatency" -> result.success(outputLatency())
+                "outputLatency" -> result.success(outputLatencies())
                 "canEncode" -> {
                     val w = call.argument<Number>("width")?.toInt() ?: 1080
                     val h = call.argument<Number>("height")?.toInt() ?: 1920
@@ -210,6 +211,14 @@ class MainActivity : FlutterActivity() {
      * 系统报的输出延迟（毫秒，OPT-07 3.2）：AudioManager 的 getOutputLatency 是隐藏接口，用反射取；
      * 取不到返回 null，Dart 端用 200ms。蓝牙没校准过时拿它作声音提前量的默认值。
      */
+    /**
+     * OPT-08 2.5：两种取法都返回，Dart 端按 track → hidden → 200ms 的顺序用。
+     * track：兼容发声方式的 AudioTrack 用 getTimestamp 量出来的（没用兼容方式或还没出过声时为 null）。
+     * hidden：上面的反射接口。
+     */
+    private fun outputLatencies(): Map<String, Any?> =
+        mapOf("track" to clicks.trackLatencyMs, "hidden" to outputLatency())
+
     private fun outputLatency(): Int? = try {
         val am = getSystemService(AUDIO_SERVICE) as AudioManager
         val m = AudioManager::class.java.getMethod("getOutputLatency", Int::class.javaPrimitiveType)
@@ -228,30 +237,65 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun pushOutput() {
+        clicks.resetLatency() // 换了设备，输出延迟重新量（OPT-08 2.5）
         channel?.invokeMethod("audioOutputChanged", audioOutput())
     }
 
-    private fun audioOutput(): String {
+    /**
+     * 声音设备（OPT-08 2.3）：routed 为 true 时 devices 是媒体声音实际走的设备（Android 13 及以上
+     * getAudioDevicesForAttributes），否则是所有已连接的输出设备。每个设备给出种类
+     * （bluetooth / sco / wired / speaker / other）和名字（getProductName，蓝牙按它分开记，OPT-08 2.4）。
+     * 判成外放 / 有线 / 蓝牙在 Dart 端 classifyOutput 里做，有单元测试。
+     */
+    private fun audioOutput(): Map<String, Any?> {
         val am = getSystemService(AUDIO_SERVICE) as AudioManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val types = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }.toSet()
-            val bt = mutableSetOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                bt += AudioDeviceInfo.TYPE_BLE_HEADSET
-                bt += AudioDeviceInfo.TYPE_BLE_SPEAKER
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+                val routed = am.getAudioDevicesForAttributes(attrs)
+                if (routed.isNotEmpty()) {
+                    return mapOf("routed" to true, "devices" to routed.map(::deviceInfo))
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "getAudioDevicesForAttributes failed", e)
             }
-            if (types.any { it in bt }) return "bluetooth"
-            val wired = mutableSetOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_DEVICE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) wired += AudioDeviceInfo.TYPE_USB_HEADSET
-            if (types.any { it in wired }) return "wired"
-            return "speaker"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val all = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            return mapOf("routed" to false, "devices" to all.map(::deviceInfo))
         }
         @Suppress("DEPRECATION")
-        return when {
-            am.isBluetoothA2dpOn -> "bluetooth"
+        val kind = when {
             am.isWiredHeadsetOn -> "wired"
+            am.isBluetoothA2dpOn -> "bluetooth"
             else -> "speaker"
         }
+        return mapOf("routed" to false, "devices" to listOf(mapOf("kind" to kind, "name" to "")))
+    }
+
+    private fun deviceInfo(d: AudioDeviceInfo): Map<String, Any?> {
+        val bt = mutableSetOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            bt += AudioDeviceInfo.TYPE_BLE_HEADSET
+            bt += AudioDeviceInfo.TYPE_BLE_SPEAKER
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) bt += AudioDeviceInfo.TYPE_BLE_BROADCAST
+        val wired = mutableSetOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_LINE_ANALOG,
+            AudioDeviceInfo.TYPE_AUX_LINE,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) wired += AudioDeviceInfo.TYPE_USB_HEADSET
+        val kind = when (d.type) {
+            in bt -> "bluetooth"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "sco"
+            in wired -> "wired"
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "speaker"
+            else -> "other"
+        }
+        return mapOf("kind" to kind, "name" to (d.productName?.toString() ?: ""))
     }
 
     override fun onNewIntent(intent: Intent) {

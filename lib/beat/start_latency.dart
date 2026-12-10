@@ -13,6 +13,9 @@ import 'beat_grid.dart';
 enum StartKind { resume, seek }
 
 /// 声音输出方式（E3）。
+///
+/// 输出方式在各处用一个字符串（"输出键"）表示：`speaker`、`wired`、`bluetooth`，蓝牙知道设备名时是
+/// `bluetooth:设备名`（OPT-08 2.4，蓝牙的提前量、起播延迟按设备分开记）。
 abstract final class AudioOutput {
   static const speaker = 'speaker';
   static const wired = 'wired';
@@ -20,11 +23,76 @@ abstract final class AudioOutput {
 
   static const all = [speaker, wired, bluetooth];
 
-  static String label(String output) => switch (output) {
+  /// 输出键：蓝牙带上设备名（去掉冒号和首尾空白），别的只有种类。
+  static String key(String kind, [String? device]) {
+    final d = (device ?? '').replaceAll(':', ' ').trim();
+    return kind == bluetooth && d.isNotEmpty ? '$bluetooth:$d' : kind;
+  }
+
+  /// 输出键里的种类（speaker / wired / bluetooth）。
+  static String kindOf(String output) {
+    final i = output.indexOf(':');
+    return i < 0 ? output : output.substring(0, i);
+  }
+
+  /// 输出键里的蓝牙设备名，没有时为 null。
+  static String? deviceOf(String output) {
+    final i = output.indexOf(':');
+    return i < 0 ? null : output.substring(i + 1);
+  }
+
+  static bool isBluetooth(String output) => kindOf(output) == bluetooth;
+
+  /// 界面上显示的名字：蓝牙知道设备名时显示设备名，例如"AirPods"（OPT-08 2.4）。
+  static String label(String output) => switch (kindOf(output)) {
     wired => '有线耳机',
-    bluetooth => '蓝牙',
+    bluetooth => deviceOf(output) ?? '蓝牙',
     _ => '外放',
   };
+}
+
+/// 原生端报的一个声音设备（OPT-08 2.3）。[kind] 是 bluetooth（A2DP / BLE）、sco（通话蓝牙）、
+/// wired（有线 / USB）、speaker 或 other。
+class OutputDevice {
+  const OutputDevice(this.kind, [this.name = '']);
+  final String kind;
+  final String name;
+
+  @override
+  String toString() => name.isEmpty ? kind : '$kind($name)';
+}
+
+/// 从设备列表判断声音从哪里出，返回输出键（OPT-08 2.3，纯函数，有单元测试）：
+/// 有线 / USB 优先，其次蓝牙媒体设备（A2DP / BLE），都没有算外放。通话用的 SCO 不算蓝牙。
+String classifyOutput(List<OutputDevice> devices) {
+  if (devices.any((d) => d.kind == AudioOutput.wired)) return AudioOutput.wired;
+  for (final d in devices) {
+    if (d.kind == AudioOutput.bluetooth) {
+      return AudioOutput.key(AudioOutput.bluetooth, d.name);
+    }
+  }
+  return AudioOutput.speaker;
+}
+
+/// 原生端 audioOutput / audioOutputChanged 的结果转成输出键。旧版原生端直接给种类字符串。
+String? parseOutput(Object? raw) {
+  if (raw is String) return AudioOutput.all.contains(raw) ? raw : null;
+  if (raw is! Map) return null;
+  final list = raw['devices'];
+  if (list is! List) return null;
+  return classifyOutput([
+    for (final d in list)
+      if (d is Map && d['kind'] is String)
+        OutputDevice(d['kind'] as String, (d['name'] as String?) ?? ''),
+  ]);
+}
+
+/// 系统输出延迟按顺序取（OPT-08 2.5）：AudioTrack 时间戳推算的 → 隐藏接口反射的 → null
+/// （调用方用 200ms）。旧版原生端直接给一个数（反射的）。
+int? pickSystemLatency(Object? raw) {
+  int? ok(Object? v) => v is num && v > 0 ? v.round() : null;
+  if (raw is Map) return ok(raw['track']) ?? ok(raw['hidden']);
+  return ok(raw);
 }
 
 /// 起播延迟的估计。纯逻辑，有单元测试。
@@ -135,25 +203,30 @@ class StartLatencyTracker extends ChangeNotifier {
   /// 问原生端现在声音从哪里出。查不到时保持原来的。
   Future<void> refreshOutput() async {
     try {
-      final o = await _ch.invokeMethod<String>('audioOutput');
-      if (o != null) await setOutput(o);
+      await setOutput(await _ch.invokeMethod<Object?>('audioOutput'));
     } catch (_) {}
   }
 
-  /// 输出方式变了（原生端插拔耳机、连上蓝牙时也会推过来，OPT-07 3.2）。
-  /// 换到蓝牙时顺便问一下系统报的输出延迟。
-  Future<void> setOutput(String o) async {
-    if (!AudioOutput.all.contains(o)) return;
+  /// 输出方式变了（原生端插拔耳机、连上蓝牙时也会推过来，OPT-07 3.2）。[raw] 是输出键，
+  /// 或原生端给的设备列表（OPT-08 2.3，用 [parseOutput] 判断）。
+  /// 在蓝牙上时顺便问一下系统报的输出延迟（OPT-08 2.5 的顺序）。
+  Future<void> setOutput(Object? raw) async {
+    final o = raw is String && AudioOutput.all.contains(AudioOutput.kindOf(raw))
+        ? raw
+        : parseOutput(raw);
+    if (o == null) return;
     if (o != _output) {
+      debugPrint('audio output $_output -> $o ($raw)');
       _output = o;
       notifyListeners();
     }
-    if (o == AudioOutput.bluetooth) {
-      int? ms;
+    if (AudioOutput.isBluetooth(o)) {
+      int? v;
       try {
-        ms = await _ch.invokeMethod<int>('outputLatency');
+        final r = await _ch.invokeMethod<Object?>('outputLatency');
+        v = pickSystemLatency(r);
+        debugPrint('system output latency $r -> ${v ?? '默认'}');
       } catch (_) {}
-      final v = ms != null && ms > 0 ? ms : null;
       if (v != _bluetoothDefaultMs) {
         _bluetoothDefaultMs = v;
         notifyListeners();

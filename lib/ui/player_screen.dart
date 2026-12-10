@@ -87,22 +87,26 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 每帧现取：插拔耳机、连上蓝牙后，下一拍起就用新方式的值。
   int get _leadMs => _latency.leadFor(_beat.settings, _click.engine);
 
-  /// 第一次用蓝牙开节拍器、蓝牙还没校准过：提示一次"蓝牙有延迟，建议校准一次"（OPT-07 3.2）。
+  /// 用蓝牙开节拍器、这个蓝牙设备还没校准过：每个设备提示一次（OPT-07 3.2、OPT-08 2.4）。
   void _maybePromptBluetooth() {
     final s = _beat.settings;
+    final output = _latency.output;
     if (!mounted ||
-        s.btPromptShown ||
         !_beat.active ||
-        _latency.output != AudioOutput.bluetooth ||
-        s.hasLeadFor(_click.engine, AudioOutput.bluetooth)) {
+        !AudioOutput.isBluetooth(output) ||
+        s.btPrompted(output) ||
+        s.hasLeadFor(_click.engine, output)) {
       return;
     }
-    _beat.updateSettings(s.copyWith(btPromptShown: true));
+    _beat.updateSettings(s.withBtPrompted(output));
+    final device = AudioOutput.deviceOf(output);
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: const Text('蓝牙有延迟，建议校准一次'),
+          content: Text(
+            device == null ? '蓝牙有延迟，建议校准一次' : '蓝牙设备"$device"还没校准，建议校准一次',
+          ),
           duration: const Duration(seconds: 8),
           action: SnackBarAction(label: '去校准', onPressed: _openCalibrate),
         ),
