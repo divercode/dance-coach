@@ -30,17 +30,21 @@ object AudioDecoder {
     val cancelled = AtomicBoolean(false)
 
     /**
-     * OPT-06 TC-09：视频正在播放。播放时几段按顺序一次只解一段（前面的段解完，后面的才接着解），
-     * 不和界面、播放器抢 CPU；停下后剩下的几段接着并行。解码线程都是后台优先级。
+     * OPT-06 TC-09：视频正在播放。播放时几段按顺序同时只解 [playingParts] 段（前面的段解完，
+     * 后面的才接着解），不和界面、播放器抢 CPU；停下后剩下的几段接着并行。解码线程都是后台优先级。
      */
     val playing = AtomicBoolean(false)
+
+    /** 播放时同时解几段：6 核及以上 2 段，否则 1 段（OPT-06 TC-09）。 */
+    val playingParts: Int
+        get() = if (Runtime.getRuntime().availableProcessors() >= 6) 2 else 1
 
     /** 每段从起点往前多解一点再开始写，跳过解码器刚 seek 后的不稳定输出。 */
     private const val PRE_ROLL_US = 200_000L
 
     /**
      * [onProgress] 在解码线程里调用，参数是 0～100。
-     * 开始时正在播放（[playing]）就只开一段（OPT-06 TC-09）。
+     * 开始时正在播放（[playing]）最多开 [playingParts] 段（OPT-06 TC-09）。
      */
     fun decode(path: String, outRate: Int, maxSeconds: Int, onProgress: (Int) -> Unit = {}): ByteArray {
         cancelled.set(false)
@@ -67,10 +71,13 @@ object AudioDecoder {
         // 时长不明或很短时也只开一段。
         val swName = softwareDecoderName(mime)
         val atStartPlaying = playing.get()
-        val parts = if (atStartPlaying || swName == null || durationUs <= 0 || totalUs < 30_000_000L) {
+        val maxParts = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        val parts = if (swName == null || durationUs <= 0 || totalUs < 30_000_000L) {
             1
+        } else if (atStartPlaying) {
+            playingParts
         } else {
-            Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            maxParts
         }
         val done = DoubleArray(parts)
         var lastReported = -1
@@ -101,8 +108,8 @@ object AudioDecoder {
                 val jobs = (0 until parts).map { i ->
                     val from = i * step
                     val to = if (i == parts - 1) total else (i + 1) * step
-                    // 播放时只有前面的段都解完了，这一段才能解。
-                    val mayRun = { !playing.get() || (0 until i).all { partDone.get(it) == 1 } }
+                    // 播放时前面没解完的段不到 playingParts 个，这一段才能解。
+                    val mayRun = { !playing.get() || (0 until i).count { partDone.get(it) == 0 } < playingParts }
                     pool.submit(Callable {
                         try {
                             decodeRange(path, mayRun, from, to, outRate, out, shiftUs, swName) { report(i, it) }

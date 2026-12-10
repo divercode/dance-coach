@@ -20,8 +20,8 @@ class BeatDetectService {
   /// 识别 [path] 的节拍。视频没有声音轨道时返回"静音"；
   /// 取消时抛 [DecodeCancelled]；解码出错时抛异常。
   /// [onProgress]：0～100（解码占 90%，分析占最后 10%）。
-  /// [playing]：视频正在播放（OPT-06 TC-09）：只开一段解码；中途开始播放时
-  /// 多开的几段改成一段一段解（见 [setPlaying]）。[delay]：先等一下再开始解码（刚打开视频、
+  /// [playing]：视频正在播放（OPT-06 TC-09）：少开几段（6 核及以上 2 段，否则 1 段）；中途开始播放时
+  /// 多开的几段改成按顺序解（见 [setPlaying]）。[delay]：先等一下再开始解码（刚打开视频、
   /// 正在播放时用 [kDetectStartDelay]），不和播放器抢开头那几秒。
   static Future<BeatDetection> detectVideo(
     String path, {
