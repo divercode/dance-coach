@@ -11,18 +11,31 @@ import 'beat_detect.dart';
 Future<BeatDetection> _analyze(Uint8List bytes) =>
     Isolate.run(() => detectBeats(pcm16ToFloat(bytes)));
 
+/// 播放时、刚打开视频时识别，先等这么久再开始解码（OPT-06 TC-09：开头播放器最忙）。
+const Duration kDetectStartDelay = Duration(milliseconds: 1500);
+
 class BeatDetectService {
   static bool _cancelled = false;
 
   /// 识别 [path] 的节拍。视频没有声音轨道时返回"静音"；
   /// 取消时抛 [DecodeCancelled]；解码出错时抛异常。
   /// [onProgress]：0～100（解码占 90%，分析占最后 10%）。
+  /// [playing]：视频正在播放（OPT-06 TC-09）：只开一段解码；中途开始播放时
+  /// 多开的几段改成一段一段解（见 [setPlaying]）。[delay]：先等一下再开始解码（刚打开视频、
+  /// 正在播放时用 [kDetectStartDelay]），不和播放器抢开头那几秒。
   static Future<BeatDetection> detectVideo(
     String path, {
+    bool playing = false,
+    Duration delay = Duration.zero,
     void Function(int percent)? onProgress,
   }) async {
     _cancelled = false;
     final sw = Stopwatch()..start();
+    await setPlaying(playing);
+    if (delay > Duration.zero) {
+      await Future<void>.delayed(delay);
+      if (_cancelled) throw const DecodeCancelled();
+    }
     final bytes = await NativeBridge.decodeAudio(
       path,
       rate: kDetectRate,
@@ -47,6 +60,10 @@ class BeatDetectService {
     );
     return r;
   }
+
+  /// 视频开始 / 停止播放（OPT-06 TC-09）。没在识别时也可以调，开销很小。
+  static Future<void> setPlaying(bool playing) =>
+      NativeBridge.setDecodePlaying(playing);
 
   /// 取消正在进行的识别（修订 V7）。分析那一步停不下来，结果丢掉。
   static Future<void> cancel() async {

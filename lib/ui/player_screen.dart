@@ -486,7 +486,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 修订 V6：旧版本只存了 BPM 的网格（起拍点不可信）也识别，识别出来先问再替换。
       if ((_beat.grid == null || _beat.legacy) && _beat.detected == null) {
         _pendingDetect = null;
-        _autoDetect();
+        _autoDetect(delay: kDetectStartDelay);
       }
       if (saved != null && !silent && (saved.a != null || saved.b != null)) {
         _toast('已恢复上次的 A/B 点和设置');
@@ -586,6 +586,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (engine.phase != _lastPhase) {
       _lastPhase = engine.phase;
       _latency.refreshOutput();
+      // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
+      if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
     }
     // 暂停、倒计时、休息时不响，已经排好的那一声也取消。
     if (engine.phase != PracticePhase.playing) _metro.reset();
@@ -701,7 +703,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   ///
   /// 可信度高 / 中：换成识别出的网格；低 / 失败：不动现在的网格，提示跟拍。
   /// 结果按视频缓存，打开视频时不再自动识别。识别中换了视频就丢掉结果。
-  Future<void> _autoDetect({bool manual = false}) async {
+  Future<void> _autoDetect({
+    bool manual = false,
+    Duration delay = Duration.zero,
+  }) async {
     final path = _videoPath;
     final key = _videoKey;
     if (path == null || key == null || _beat.detecting) return;
@@ -716,6 +721,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     try {
       r = await BeatDetectService.detectVideo(
         path,
+        playing: _practicing,
+        delay: _practicing ? kDetectStartDelay : delay,
         onProgress: (p) {
           if (serial == _detectSerial) _beat.setDetectProgress(p);
         },

@@ -14,6 +14,7 @@ import android.media.MediaMuxer
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -220,6 +221,8 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     Thread({
+                        // OPT-06 TC-09：后台优先级，不和界面、播放器抢 CPU。
+                        Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
                         val started = System.currentTimeMillis()
                         try {
                             val pcm = AudioDecoder.decode(path, rate, maxSeconds) { pct ->
@@ -236,6 +239,10 @@ class MainActivity : FlutterActivity() {
                             mainHandler.post { result.error("DECODE", e.message ?: e.toString(), null) }
                         }
                     }, "dance-decode").start()
+                }
+                "decodePlaying" -> {
+                    AudioDecoder.playing.set(call.arguments as? Boolean ?: false)
+                    result.success(null)
                 }
                 "decodeCancel" -> {
                     AudioDecoder.cancelled.set(true)
@@ -427,6 +434,12 @@ class MainActivity : FlutterActivity() {
             val vOut = m.addTrack(vFormat)
             val aOut = m.addTrack(aFormat)
             m.start()
+            // 音频开头的前置填充（encoder delay）：新版安卓的 MediaExtractor 按 edit list 把它挪成
+            // 负时间；旧版（Android 10 等）不挪，从 0 开始，文件里只标了 encoder-delay。旧版时自己挪，
+            // 两种情况合并出来一样：真正的声音从 0 开始，和画面对齐（OPT-06）。
+            val aDelay = if (aFormat.containsKey("encoder-delay")) aFormat.getInteger("encoder-delay") else 0
+            val aRate = if (aFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) aFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
+            val aShiftUs = if (aDelay > 0 && aRate > 0 && a.sampleTime >= 0) aDelay * 1_000_000L / aRate else 0L
 
             val size = maxOf(
                 inputSize(vFormat, 4 * 1024 * 1024),
@@ -436,10 +449,12 @@ class MainActivity : FlutterActivity() {
             val info = MediaCodec.BufferInfo()
             var vDone = false
             var aDone = false
+            var droppedAudio = 0
+            var droppedVideo = 0
             // 按时间交错写入，播放器读起来更顺。
             while (!vDone || !aDone) {
                 val vt = if (vDone) Long.MAX_VALUE else v.sampleTime
-                val at = if (aDone) Long.MAX_VALUE else a.sampleTime
+                val at = if (aDone) Long.MAX_VALUE else a.sampleTime - aShiftUs
                 // 读完用 sampleTrackIndex 判断：时间戳可以是负的（OPT-06：音频按 edit list
                 // 扣掉前置填充后开头几帧是负时间），不能当成"读完了"，否则整条音轨被丢掉。
                 if (!vDone && v.sampleTrackIndex < 0) { vDone = true; continue }
@@ -454,13 +469,24 @@ class MainActivity : FlutterActivity() {
                 }
                 info.offset = 0
                 info.size = n
-                info.presentationTimeUs = ex.sampleTime
+                val pts = if (useVideo) vt else at
+                if (pts < 0) {
+                    // 旧版安卓的 MediaMuxer 遇到负时间戳会抛 IllegalArgumentException。负的只有音频开头的
+                    // 前置填充（播放时本来就扣掉），直接丢掉；视频时间不动，音画同步不变。
+                    if (!useVideo) droppedAudio++ else droppedVideo++
+                    ex.advance()
+                    continue
+                }
+                info.presentationTimeUs = pts
                 info.flags =
                     if (ex.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 m.writeSampleData(if (useVideo) vOut else aOut, buf, info)
                 ex.advance()
             }
             m.stop()
+            if (droppedAudio + droppedVideo > 0) {
+                Log.i(TAG, "mux dropped negative-pts samples: audio=$droppedAudio video=$droppedVideo shift=${aShiftUs}us")
+            }
         } finally {
             try { muxer?.release() } catch (_: Exception) {}
             v.release()
