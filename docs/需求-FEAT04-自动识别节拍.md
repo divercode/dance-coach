@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 新功能（FEAT-01 三期 P3-1） |
 | 优先级 | 高（现在每个新视频都要先跟着敲 16 下、再校准"1"，节拍器、报数、按八拍练习才能用；这是用户上手的最大门槛） |
-| 状态 | 已完成（`COMMIT`，按 V1～V8 修订版实现），待测试集验收（AC-2）、已知节拍 mp4 的时间轴验证（AC-9）和真机测速（见第 7 节）。需求修订：2026-12-10 按测试评审 V1～V8，修订处标"（修订）" |
+| 状态 | 已完成（`1ef9060`，按 V1～V8 修订版实现），待测试集验收（AC-2）、已知节拍 mp4 的时间轴验证（AC-9）和真机测速（见第 7 节）。需求修订：2026-12-10 按测试评审 V1～V8，修订处标"（修订）" |
 | 来源 | FEAT-01 第 6 节 P3-1；`优化建议.md`"可以先做自动 BPM 检测"；产品经理在 OPT-03 验收后提出，2026-12-10 |
 | 依赖 | FEAT-01（节拍网格）、FEAT-03（吸附、分解练习用得上） |
 | 涉及代码 | 新增 `AudioDecoder.kt`（原生解码）、`lib/beat/beat_detect.dart`（纯计算）、`lib/beat/beat_detect_service.dart`（解码 + isolate）；改 `MainActivity.kt`、`lib/native_bridge.dart`、`lib/beat/metronome.dart`（`BeatController`）、`lib/beat/beat_widgets.dart`、`lib/ui/player_screen.dart`、`lib/ui/settings_sheet.dart`、`lib/store.dart` |
