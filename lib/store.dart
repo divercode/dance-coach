@@ -17,7 +17,20 @@ class PracticeState {
     this.bpm,
     this.beatGrid,
     this.beatGridLegacy = false,
+    this.beatDetected,
+    this.beatAuto,
+    this.beatReviewPrompted = false,
   });
+
+  /// FEAT-04：这个视频自动识别过的结果（`high` / `medium` / `silent` / `noBeat` /
+  /// `tempoChange` / `error`），有值就不再自动识别。
+  final String? beatDetected;
+
+  /// 当前网格是自动识别的、用户没改过：可信度 `high` / `medium`。
+  final String? beatAuto;
+
+  /// 可信度中的网格已经提示过核对。
+  final bool beatReviewPrompted;
 
   final Duration? a;
   final Duration? b;
@@ -43,6 +56,9 @@ class PracticeState {
     if (bpm != null) 'bpm': bpm,
     if (beatGrid != null) 'beatGrid': beatGrid!.toJson(),
     if (beatGridLegacy) 'beatGridLegacy': true,
+    if (beatDetected != null) 'beatDetected': beatDetected,
+    if (beatAuto != null) 'beatAuto': beatAuto,
+    if (beatReviewPrompted) 'beatReviewPrompted': true,
   };
 
   factory PracticeState.fromJson(Map<String, Object?> j) {
@@ -60,6 +76,9 @@ class PracticeState {
     return PracticeState(
       beatGrid: grid,
       beatGridLegacy: legacy,
+      beatDetected: j['beatDetected'] as String?,
+      beatAuto: grid == null ? null : j['beatAuto'] as String?,
+      beatReviewPrompted: j['beatReviewPrompted'] as bool? ?? false,
       a: ms('aMs'),
       b: ms('bMs'),
       config: cfg is Map

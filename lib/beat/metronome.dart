@@ -472,19 +472,77 @@ class BeatController extends ChangeNotifier {
   /// 节拍器真正在响：开着并且有网格。
   bool get active => _settings.enabled && _grid != null;
 
+  // ---- FEAT-04 自动识别
+
+  /// 这个视频识别过的结果（见 `detectOutcome`）；null 表示还没识别过。按视频缓存。
+  String? _detected;
+  String? get detected => _detected;
+
+  /// 当前网格是自动识别出来、用户还没改过的：可信度 `high` / `medium`。否则 null。
+  String? _autoConfidence;
+  String? get autoConfidence => _autoConfidence;
+
+  /// 可信度中的网格，第一次打开节拍器时已经提示过核对了。
+  bool _reviewPrompted = false;
+  bool get reviewPrompted => _reviewPrompted;
+
+  /// 正在识别。
+  bool _detecting = false;
+  bool get detecting => _detecting;
+
+  /// 可信度中、还没提示过核对：第一次打开节拍器时要提示（需求 2.3）。
+  bool get needsReviewPrompt =>
+      _grid != null && _autoConfidence == 'medium' && !_reviewPrompted;
+
   /// 换视频时调用。新视频没有网格时自动关掉节拍器。
-  void load(BeatGrid? grid, {bool legacy = false}) {
+  void load(
+    BeatGrid? grid, {
+    bool legacy = false,
+    String? detected,
+    String? autoConfidence,
+    bool reviewPrompted = false,
+  }) {
     _grid = grid;
     _legacy = grid != null && legacy;
+    _detected = detected;
+    _autoConfidence = grid == null ? null : autoConfidence;
+    _reviewPrompted = reviewPrompted;
+    _detecting = false;
     if (grid == null && _settings.enabled) {
       _settings = _settings.copyWith(enabled: false);
     }
     notifyListeners();
   }
 
+  /// 用户设的网格（跟拍、挪"1"、微调、清除……）。自动识别的网格改过以后就当作已核对。
   void setGrid(BeatGrid? grid) {
     _grid = grid;
     _legacy = false;
+    _autoConfidence = null;
+    notifyListeners();
+  }
+
+  void setDetecting(bool v) {
+    if (_detecting == v) return;
+    _detecting = v;
+    notifyListeners();
+  }
+
+  /// 记下识别结果 [outcome]；[grid] 不为 null 时（可信度高 / 中）换成自动识别的网格。
+  void setDetected(String outcome, {BeatGrid? grid}) {
+    _detected = outcome;
+    _detecting = false;
+    if (grid != null) {
+      _grid = grid;
+      _legacy = false;
+      _autoConfidence = outcome;
+      _reviewPrompted = false;
+    }
+    notifyListeners();
+  }
+
+  void markReviewPrompted() {
+    _reviewPrompted = true;
     notifyListeners();
   }
 

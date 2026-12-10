@@ -140,6 +140,25 @@ class NativeBridge {
     }
   }
 
+  /// FEAT-04：把视频的声音解码成单声道 [rate] Hz 的 16 位小端 PCM，最多 [maxSeconds] 秒。
+  /// 视频没有声音轨道时返回 null；其他错误抛异常。
+  static Future<Uint8List?> decodeAudio(
+    String path, {
+    required int rate,
+    required int maxSeconds,
+  }) async {
+    try {
+      return await _ch.invokeMethod<Uint8List>('decodeAudio', {
+        'path': path,
+        'rate': rate,
+        'maxSeconds': maxSeconds,
+      });
+    } on PlatformException catch (e) {
+      if (e.code == 'NO_AUDIO') return null;
+      throw Exception('读取声音失败：${e.message}');
+    }
+  }
+
   /// 把视频流和音频流合并成一个 MP4（只重新封装，不转码）。
   static Future<void> mux({
     required String video,
