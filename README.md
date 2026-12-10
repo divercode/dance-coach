@@ -99,6 +99,7 @@ v0.1.0 的已知问题：节拍器打开后听不到声音。后续 `bf62998` �
 ## 运行
 
 工具链装在 `D:\dev`（Flutter、JDK 21、安卓 SDK），已加入用户 PATH。新开的终端才会生效。
+nWindows 用户名含中文时，`flutter build apk` 会在编译依赖 `jni` 的原生代码时失败（ninja 处理不了中文路径，见 OPT-04 测试报告第 4 节）。请把环境变量 `PUB_CACHE` 设成纯英文路径（例如 `D:devpub-cache`），再执行 `flutter pub get`。
 
 ```powershell
 flutter test
