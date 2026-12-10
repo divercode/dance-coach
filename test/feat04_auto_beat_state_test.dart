@@ -125,6 +125,23 @@ void main() {
       expect(c.grid, grid);
     });
 
+    test('OPT-06 UT-08 识别进度单独通知，不让设置面板整个重建', () {
+      final c = BeatController()..load(null);
+      c.setDetecting(true);
+      var whole = 0, progress = 0;
+      c.addListener(() => whole++);
+      c.detectProgressListenable.addListener(() => progress++);
+      c.setDetectProgress(5);
+      c.setDetectProgress(10);
+      c.setDetectProgress(10);
+      expect(c.detectProgress, 10);
+      expect(progress, 2, reason: '进度变了才通知');
+      expect(whole, 0, reason: '进度不通知 BeatController 的监听者');
+      c.setDetecting(false);
+      expect(whole, 1);
+      expect(c.detectProgress, 0);
+    });
+
     test('OPT-06 UT-07 取消：不记"识别过"，可以再识别', () {
       final c = BeatController()..load(null);
       c.setDetecting(true);

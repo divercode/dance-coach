@@ -83,6 +83,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   final StartLatencyTracker _latency = StartLatencyTracker.instance;
   PracticePhase? _lastPhase;
 
+  /// 最近一次开始播放（进入播放、倒计时、休息）到现在多久；没在播放时停着（OPT-06 TC-09）。
+  final Stopwatch _sincePlayStart = Stopwatch();
+
   /// 当前发声方式、当前输出方式（外放 / 有线 / 蓝牙）的声音提前量（OPT-07 3.2）。
   /// 每帧现取：插拔耳机、连上蓝牙后，下一拍起就用新方式的值。
   int get _leadMs => _latency.leadFor(_beat.settings, _click.engine);
@@ -486,7 +489,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 修订 V6：旧版本只存了 BPM 的网格（起拍点不可信）也识别，识别出来先问再替换。
       if ((_beat.grid == null || _beat.legacy) && _beat.detected == null) {
         _pendingDetect = null;
-        _autoDetect();
+        _autoDetect(delay: kDetectStartDelay);
       }
       if (saved != null && !silent && (saved.a != null || saved.b != null)) {
         _toast('已恢复上次的 A/B 点和设置');
@@ -586,6 +589,15 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (engine.phase != _lastPhase) {
       _lastPhase = engine.phase;
       _latency.refreshOutput();
+      // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
+      if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
+      if (!_practicing) {
+        _sincePlayStart
+          ..stop()
+          ..reset();
+      } else if (!_sincePlayStart.isRunning) {
+        _sincePlayStart.start();
+      }
     }
     // 暂停、倒计时、休息时不响，已经排好的那一声也取消。
     if (engine.phase != PracticePhase.playing) _metro.reset();
@@ -701,7 +713,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   ///
   /// 可信度高 / 中：换成识别出的网格；低 / 失败：不动现在的网格，提示跟拍。
   /// 结果按视频缓存，打开视频时不再自动识别。识别中换了视频就丢掉结果。
-  Future<void> _autoDetect({bool manual = false}) async {
+  Future<void> _autoDetect({
+    bool manual = false,
+    Duration delay = Duration.zero,
+  }) async {
     final path = _videoPath;
     final key = _videoKey;
     if (path == null || key == null || _beat.detecting) return;
@@ -716,6 +731,11 @@ class _PlayerScreenState extends State<PlayerScreen>
     try {
       r = await BeatDetectService.detectVideo(
         path,
+        playing: _practicing,
+        // 打开视频时照旧等 1.5 秒；播放中开始的，已经播放 1.5 秒以上就不等，否则等剩下的。
+        delay: _practicing
+            ? _maxDuration(delay, playingDetectDelay(_sincePlayStart.elapsed))
+            : delay,
         onProgress: (p) {
           if (serial == _detectSerial) _beat.setDetectProgress(p);
         },
@@ -763,6 +783,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     await _applyDetect(outcome, grid, oneUnsure: oneUnsure, manual: manual);
   }
+
+  static Duration _maxDuration(Duration a, Duration b) => a > b ? a : b;
 
   void _cancelDetect() {
     if (!_beat.detecting) return;
@@ -812,6 +834,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 修订 V6：旧版本只存了 BPM 的网格，识别出来先问再替换。
       final ok = await showDialog<bool>(
         context: context,
+        // OPT-06：可能在播放时弹出，不要淡入淡出（模拟器上这段过渡有 100～180ms 的帧）。
+        animationStyle: AnimationStyle.noAnimation,
         builder: (context) => AlertDialog(
           title: const Text('已重新识别节拍'),
           content: Text(
@@ -970,6 +994,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
     final name = await showDialog<String>(
       context: context,
+      animationStyle: AnimationStyle.noAnimation, // OPT-06：同上，播放时也能存段落
       builder: (context) => AlertDialog(
         title: const Text('保存段落'),
         content: TextField(

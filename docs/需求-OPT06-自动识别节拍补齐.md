@@ -4,9 +4,9 @@
 |---|---|
 | 类型 | 体验优化 / 补做 |
 | 优先级 | 高（V3 不做，识别出的拍点整体偏一个固定值，报数会一直早或晚；V4 不做，正在练的时候突然从头开始） |
-| 状态 | 已完成（`1ef9060`；模拟器补测和修正 `4db7281`；分支 `opt/opt06-feat04-gaps`，PR #39），产品经理已验收（250 个测试全过）；AC-1 在模拟器上通过（误差 ≤ 5ms），低端机和真机没测 |
+| 状态 | 已完成（`1ef9060`；模拟器补测和修正 `4db7281`；分支 `opt/opt06-feat04-gaps`，PR #39），产品经理已验收（250 个测试全过）；AC-1 在模拟器上通过（误差 ≤ 5ms），低端机和真机没测。验收后又修了两处（播放时识别卡顿、旧版安卓合并负时间戳，`379e99d`，分支 `fix/opt06-playback-mux`，见 5.1）；之后又去掉了播放时弹对话框的卡顿、设置面板随识别进度整个重建（见 5.1 最后一节） |
 | 来源 | 产品经理对 FEAT-04（`97b80ea`、`22b34a3`，分支 `feat/feat04-auto-beat`）的只读验收，2026-12-10 |
-| 涉及代码 | `android/.../AudioDecoder.kt`、`lib/beat/beat_detect.dart`、`lib/beat/beat_detect_service.dart`、`lib/beat/metronome.dart`（`BeatController`）、`lib/ui/player_screen.dart`、`lib/store.dart` |
+| 涉及代码 | `android/.../AudioDecoder.kt`、`lib/beat/beat_widgets.dart`（播放时的对话框、识别进度）、`lib/beat/beat_detect.dart`、`lib/beat/beat_detect_service.dart`、`lib/beat/metronome.dart`（`BeatController`）、`lib/ui/player_screen.dart`、`lib/store.dart` |
 | 测试文档 | [测试-OPT06-自动识别节拍补齐.md](测试-OPT06-自动识别节拍补齐.md) |
 | 相关需求 | [FEAT-04](需求-FEAT04-自动识别节拍.md)（以 `docs/feat04-auto-beat` 分支 `ffb8c06` 修订版为准） |
 
@@ -104,3 +104,31 @@
 | G6（V7） | 原生解码每 5% 报一次进度（解码占 90%，分析占 10%）；超过 5 秒节拍区域显示进度条、百分比和"取消"；取消不记"识别过" | UT-07；模拟器上 5 分钟 1080p 视频看到进度条、百分比和"取消"，取消后能再识别。低端机用时没测 |
 | G7（V8） | 优先软件解码器（`isSoftwareOnly`，API 29 以下看名字）；只有软件解码器、视频 ≥ 30 秒时才分 2～4 段并行；没有软件解码器只开一个硬件解码器 | 模拟器日志 `decodeAudio codec=c2.android.aac.decoder parts=4`（软件解码器）。播放 1080p 时识别：播放进度跟得上，解码从 7 秒变成 16.5 秒；识别刚开始的 2 秒里界面有几帧 100～290ms |
 | G8 | `docs/testset-FEAT04.md`（23 个视频的清单、标准答案的做法、ffmpeg 转 wav 的命令）、`lib/beat/beat_eval.dart`（指标和汇总）、`tool/beat_testset.dart`（`dart run tool/beat_testset.dart`） | `test/opt06_beat_eval_test.dart`；清单里的视频和标准答案还没有，需要人工跟拍 |
+
+### 5.1 验收后的两处修复（2026-12-10，分支 `fix/opt06-playback-mux`，`379e99d`）
+
+**播放时识别卡顿（TC-09）**：模拟器补测时，播放 1080p 视频时识别，开头 2 秒有几帧 100～290ms。原因是 4 段解码线程用普通优先级，和界面、播放器抢 CPU；而且打开视频时自动识别就开始了，这时还没播放，用户随后点播放，4 段已经在跑。
+
+- 解码线程都改成后台优先级（`THREAD_PRIORITY_BACKGROUND`）；
+- 播放时同时解几段按 CPU 核数定（`AudioDecoder.playingParts`）：`availableProcessors()` ≥ 6（大部分真机是 8 核）时 2 段，4 核及以下 1 段；
+- 开始识别时正在播放（播放、倒计时、休息）：开这么多段；
+- 识别中途开始播放：Dart 在练习状态变化时告诉原生端（`decodePlaying`），几段**按顺序同时只解 1～2 段**（前面没解完的段不到这个数，后面的段才接着解），停下后剩下的段再并行。一开始做的是"其余几段停下等着"，结果一直播放时识别永远完不成，所以改成按顺序解；
+- 打开视频时的自动识别先等 1.5 秒（`kDetectStartDelay`）再开始解码；播放中开始的识别按离最近一次开始播放（进入播放、倒计时、休息）多久算（`playingDetectDelay`）：已经播放 1.5 秒以上不等，否则只等剩下的时间（例如刚播放 0.5 秒就识别，等 1 秒）；
+- 不在播放时和以前一样分 2～4 段并行；
+- 代价：播放时识别变慢。模拟器上 5 分钟视频，不播放时 4～8 秒；播放时解码用时 6 核（2 段）约 8～12 秒，1 段约 11～18 秒。
+- 2 段和 1 段的对比（6 核模拟器，测试 3.2）：2 段的识别快了 5～6 秒；6 次里 4 次最慢一帧和只播放时一样（49～53ms），2 次是 60ms 和 71ms，没有超过 100ms 的帧，所以 6 核及以上用 2 段。"识别 ≤ 10 秒"在先点播放的情况下还差一点（解码 10.4～11.5 秒，加上先等的 1.5 秒）。
+
+**旧版安卓合并失败（B 站下载）**：`mux` 把 MediaExtractor 给的负时间戳直接写进 MediaMuxer。在 Android 10 模拟器上确认，旧版 MediaMuxer 遇到负时间戳会抛 `IllegalArgumentException: bufferInfo must specify a valid buffer offset, size and presentation time`。
+
+- 音频时间戳 < 0 的采样直接丢掉：负的是音频开头的前置填充，播放时本来就会扣掉；
+- 视频帧不丢（丢了整个 GOP 会花）。合并前先看视频开头 300 帧的最小时间戳，是负的（带 B 帧、按 edit list 挪过的 H.264 可能这样）就把音视频一起往后挪到 ≥ 0，音频挪完还是负的照旧丢掉。日志 `mux dropped negative-pts samples` 记下丢了几帧、挪了多少；
+- 另外发现旧版（Android 10）的 MediaExtractor **不按 edit list 挪时间**：音频从 0 开始，文件里只标了 `encoder-delay`。这样合并出来的视频，声音比画面晚一个前置填充（约 43ms），识别的第一拍也晚 39ms。现在合并时，读到 `encoder-delay`、第一帧又不是负时间，就把音频时间戳往前挪这么多，再丢掉负的部分。新旧安卓合并出来的结果一样：真正的声音从 0 开始；
+- 丢掉的是前置填充所在的整帧（AAC 一帧约 21ms），最后一帧里有几个真实采样也一起丢掉，对识别和播放没有影响。
+
+**播放时打开设置面板、弹对话框的卡顿**（补测 TC-09 时发现，和识别无关）：
+
+- **对话框那一帧慢在哪**：用 profile 包加 `FrameTiming` 日志、systrace 看，慢的是 raster 线程：弹出和关掉"重新自动识别？"时，有一次 `SurfaceFrame::Encode` → `RenderPassGLES::EncodeCommandsInReactor` 约 100ms；UI 线程的 build / layout 只有 1～9ms，不是哪个 widget 太重。这两下正好是对话框的淡入淡出过渡：过渡期间整屏（底下还在播的视频 + 面板 + 遮罩）要先画到一张临时的图上再叠上去，Impeller 在模拟器的 OpenGLES 上建这张图很慢。做过对照：只去掉皮肤预览卡（渐变、裁剪）不管用；只去掉对话框的过渡动画，就没有超过 53ms 的帧了。
+- **做法**：播放时可能弹出的对话框都不要过渡动画（`animationStyle: AnimationStyle.noAnimation`），直接出现、直接消失："重新自动识别？"、改 BPM、"已重新识别节拍"、保存段落。校准对话框打开前会先暂停，不改。设置面板本身是从底下滑上来的，不用临时图，打开那一下最慢 45～52ms，和只播放时一样，不用改。
+- **面板开着时每帧在干什么**：抓 Dart 时间线看，面板开着、关着都是每秒 60 帧，每帧做的事一样：播放页的时间文字和进度条跟着播放位置刷新（`ValueListenableBuilder<Duration>` 每帧 2～3 个）。设置面板本身不会每帧重建；但它整个包在 `ListenableBuilder(engine, beat)` 里，识别进度每涨 5% 就把整个面板（皮肤卡、各个分段按钮、滑块，约 400 个 widget）重建一次。
+- **做法**：识别进度单独放在 `BeatController.detectProgressListenable`（`ValueNotifier<int>`），进度变了不再通知 `BeatController` 的监听者，只有进度条和"…%"两个 `ValueListenableBuilder` 刷新。改后抓 3 秒时间线：节拍区域只建了 1 次（"超过 5 秒"那一下），进度那一小块建了 8 次。
+- **解码变慢不是面板造成的**：之前记的"面板开着解码 13～14 秒、自动识别时 10～11.5 秒"是两次在模拟器不同状态下测的。同一段时间里交替测，面板开着和点完"识别"马上关掉面板，解码用时一样（这台模拟器越跑越慢，同一轮里差不多，见测试 3.2），所以面板开着的解码没有变快，也不用再改。

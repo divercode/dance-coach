@@ -544,9 +544,11 @@ class BeatController extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 识别进度 0～100（修订 V7）。
-  int _detectProgress = 0;
-  int get detectProgress => _detectProgress;
+  /// 识别进度 0～100（修订 V7）。单独通知（OPT-06）：进度变了只刷新进度条和百分比，
+  /// 不通知 [BeatController] 的监听者，免得设置面板整个重建。
+  final ValueNotifier<int> _detectProgress = ValueNotifier(0);
+  int get detectProgress => _detectProgress.value;
+  ValueListenable<int> get detectProgressListenable => _detectProgress;
 
   /// 识别已经超过 5 秒：显示进度和"取消"（修订 V7）。
   bool _detectSlow = false;
@@ -559,15 +561,14 @@ class BeatController extends ChangeNotifier {
   void setDetecting(bool v) {
     if (_detecting == v) return;
     _detecting = v;
-    _detectProgress = 0;
+    _detectProgress.value = 0;
     _detectSlow = false;
     notifyListeners();
   }
 
   void setDetectProgress(int percent) {
-    if (!_detecting || percent == _detectProgress) return;
-    _detectProgress = percent;
-    notifyListeners();
+    if (!_detecting) return;
+    _detectProgress.value = percent;
   }
 
   void setDetectSlow() {
@@ -624,6 +625,12 @@ class BeatController extends ChangeNotifier {
   void updateSettings(MetronomeSettings s) {
     _settings = s;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _detectProgress.dispose();
+    super.dispose();
   }
 }
 

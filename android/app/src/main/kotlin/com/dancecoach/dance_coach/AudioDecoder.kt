@@ -9,6 +9,7 @@ import android.media.MediaFormat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Callable
+import android.os.Process
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -28,11 +29,22 @@ object AudioDecoder {
     /** 取消正在进行的解码（修订 V7）。 */
     val cancelled = AtomicBoolean(false)
 
+    /**
+     * OPT-06 TC-09：视频正在播放。播放时几段按顺序同时只解 [playingParts] 段（前面的段解完，
+     * 后面的才接着解），不和界面、播放器抢 CPU；停下后剩下的几段接着并行。解码线程都是后台优先级。
+     */
+    val playing = AtomicBoolean(false)
+
+    /** 播放时同时解几段：6 核及以上 2 段，否则 1 段（OPT-06 TC-09）。 */
+    val playingParts: Int
+        get() = if (Runtime.getRuntime().availableProcessors() >= 6) 2 else 1
+
     /** 每段从起点往前多解一点再开始写，跳过解码器刚 seek 后的不稳定输出。 */
     private const val PRE_ROLL_US = 200_000L
 
     /**
      * [onProgress] 在解码线程里调用，参数是 0～100。
+     * 开始时正在播放（[playing]）最多开 [playingParts] 段（OPT-06 TC-09）。
      */
     fun decode(path: String, outRate: Int, maxSeconds: Int, onProgress: (Int) -> Unit = {}): ByteArray {
         cancelled.set(false)
@@ -58,10 +70,14 @@ object AudioDecoder {
         // OPT-06 G7：优先软件解码器；只有软件解码器时才并行（硬件解码器实例有限，不和播放器抢）。
         // 时长不明或很短时也只开一段。
         val swName = softwareDecoderName(mime)
+        val atStartPlaying = playing.get()
+        val maxParts = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         val parts = if (swName == null || durationUs <= 0 || totalUs < 30_000_000L) {
             1
+        } else if (atStartPlaying) {
+            playingParts
         } else {
-            Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+            maxParts
         }
         val done = DoubleArray(parts)
         var lastReported = -1
@@ -75,18 +91,32 @@ object AudioDecoder {
                 }
             }
         }
-        Log.i("DanceCoach", "decodeAudio codec=${swName ?: "hardware"} parts=$parts")
+        Log.i("DanceCoach", "decodeAudio codec=${swName ?: "hardware"} parts=$parts playing=$atStartPlaying")
         var written: Int
         if (parts == 1) {
-            written = decodeRange(path, 0, total, outRate, out, shiftUs, swName) { report(0, it) }
+            written = decodeRange(path, { true }, 0, total, outRate, out, shiftUs, swName) { report(0, it) }
         } else {
-            val pool = Executors.newFixedThreadPool(parts)
+            val pool = Executors.newFixedThreadPool(parts) { r ->
+                Thread({
+                    Process.setThreadPriority(Process.THREAD_PRIORITY_BACKGROUND)
+                    r.run()
+                }, "dance-decode-part")
+            }
             try {
                 val step = total / parts
+                val partDone = java.util.concurrent.atomic.AtomicIntegerArray(parts)
                 val jobs = (0 until parts).map { i ->
                     val from = i * step
                     val to = if (i == parts - 1) total else (i + 1) * step
-                    pool.submit(Callable { decodeRange(path, from, to, outRate, out, shiftUs, swName) { report(i, it) } })
+                    // 播放时前面没解完的段不到 playingParts 个，这一段才能解。
+                    val mayRun = { !playing.get() || (0 until i).count { partDone.get(it) == 0 } < playingParts }
+                    pool.submit(Callable {
+                        try {
+                            decodeRange(path, mayRun, from, to, outRate, out, shiftUs, swName) { report(i, it) }
+                        } finally {
+                            partDone.set(i, 1)
+                        }
+                    })
                 }
                 written = 0
                 try {
@@ -148,6 +178,7 @@ object AudioDecoder {
      */
     private fun decodeRange(
         path: String,
+        mayRun: () -> Boolean,
         from: Int,
         to: Int,
         outRate: Int,
@@ -197,6 +228,8 @@ object AudioDecoder {
         try {
             while (!outputDone) {
                 if (cancelled.get()) throw Cancelled()
+                // 正在播放：一次只解一段，轮不到的先等着（OPT-06 TC-09）。
+                while (!mayRun() && !cancelled.get()) Thread.sleep(100)
                 // 能喂就一直喂（不等待），输出那边再短暂等一下。
                 while (!inputDone) {
                     val ii = codec.dequeueInputBuffer(0)
