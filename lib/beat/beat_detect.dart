@@ -27,11 +27,19 @@ const int kDetectMinSeconds = 10;
 /// 短于这个长度时不比较前后两半的速度（拍子太少），可信度最多"中"。
 const int kHalvesMinSeconds = 40;
 
+/// 有音乐的区间合计不到这么多秒：判为几乎没有音乐（OPT-09）。
+const int kMusicMinSeconds = 20;
+
 const int _fftSize = 512;
 const int _hop = 128;
 
 /// 每秒多少帧起音强度。
 const double kOnsetFrameRate = kDetectRate / _hop;
+
+/// 起音强度的峰比真正的起音早一点：窗口（46ms）刚碰到起音时，对数压缩后的变化量就最大了。
+/// 在已知节拍的合成音频上测得早 5～9ms（电脑上，5 种起音、3 种速度），
+/// 模拟器上 AAC 编码后的 mp4 早 12ms（AAC 的前回声让起音更早），取 8ms 补回来（OPT-06 AC-1）。
+const int kOnsetLagUs = 8000;
 
 enum DetectConfidence { high, medium, low }
 
@@ -249,10 +257,7 @@ double estimateTempo(Float64List o) {
       bestBpm = bpm;
     }
   }
-  if (bestBpm >= 80 && bestBpm <= 160) return bestBpm;
-  // 不在舞曲常见范围：看看 2 倍或一半，得分不太差就用它。
-  final alt = bestBpm < 80 ? bestBpm * 2 : bestBpm / 2;
-  if (alt >= 60 && alt <= 200 && tempoScore(o, alt) >= 0.5 * best) return alt;
+  // 2 倍 / 一半的选择在 [chooseLevel] 里做（要看拍点和半拍处的起音强度）。
   return bestBpm;
 }
 
@@ -388,6 +393,151 @@ double refinePhase(Float64List o, double period, double phase) {
   return best;
 }
 
+// ---------------------------------------------------------------- 2 倍 / 一半
+
+/// 一层拍子"半拍处"的起音强度和拍点上的比（拍点上明显更强时远小于 1）。
+double midRatio(Float64List o, double period, double phase) {
+  var on = 0.0;
+  var off = 0.0;
+  for (var x = phase; x < o.length - 1; x += period) {
+    if (x < 0) continue;
+    on += _peakNear(o, x, 2);
+    off += _peakNear(o, x + period / 2, 2);
+  }
+  return on <= 0 ? 1.0 : off / on;
+}
+
+/// 半拍处的强度达到拍点上的这个比例，就认为快一倍那一层每拍一样强
+/// （两层拍点上的平均起音强度相差约 10% 以内）。
+const double kLevelUpRatio = 0.8;
+
+typedef TempoLevel = ({
+  double period,
+  double phase,
+  double midSlow,
+  double midBase,
+});
+
+/// 修订 V2：2 倍 / 一半都说得通时选哪个。
+///
+/// 从最慢的一层往快走：这一层的半拍处和拍点上差不多强（≥ [kLevelUpRatio]），
+/// 说明快一倍那一层每拍都有明显起音，就换成快一倍的；半拍处明显弱就停在这一层。
+/// 所以每拍都有明显起音的 75 BPM 是 75（150 的反拍弱），170 BPM 是 170（85 的半拍处一样强）。
+/// 一直走到 200 BPM 还分不出（每个半拍都一样强）时，才偏向舞曲常见的 80～160。
+TempoLevel chooseLevel(Float64List o, double period, double phase) {
+  double bpmOf(double p) => 60 * kOnsetFrameRate / p;
+  final levels = <(double, double)>[];
+  final slow = period * 2;
+  if (bpmOf(slow) >= 60) {
+    // 慢一倍的拍子落在原来的单数拍还是双数拍上：midRatio ≤ 1 说明 phase 这组更强。
+    final a = midRatio(o, slow, phase);
+    levels.add((slow, a <= 1 ? phase : phase + period));
+  }
+  final base = levels.length;
+  levels.add((period, phase));
+  if (bpmOf(period / 2) <= 200) levels.add((period / 2, phase));
+  final ratios = [for (final (p, ph) in levels) midRatio(o, p, ph)];
+  var i = 0;
+  while (i + 1 < levels.length && ratios[i] >= kLevelUpRatio) {
+    i++;
+  }
+  if (ratios[i] >= kLevelUpRatio) {
+    // 分不出：在走过的层里选落在 80～160 的。
+    for (var k = i; k >= 0; k--) {
+      final b = bpmOf(levels[k].$1);
+      if (b >= 80 && b <= 160) {
+        i = k;
+        break;
+      }
+    }
+  }
+  return (
+    period: levels[i].$1,
+    phase: levels[i].$2,
+    midSlow: base > 0 ? ratios[base - 1] : -1,
+    midBase: ratios[base],
+  );
+}
+
+// ---------------------------------------------------------------- 有音乐的区间（OPT-09 K1）
+
+/// 判断有没有音乐的窗口长度和步长（帧）。
+const int kMusicWindowFrames = 8 * kDetectRate ~/ _hop;
+const int kMusicStepFrames = 2 * kDetectRate ~/ _hop;
+
+/// 一段起音强度的周期性：60～200 BPM 范围里，一拍和两拍两个间隔的归一化自相关的平均，取最大。
+/// 音乐的起音一拍一拍重复，接近 1；讲解、口令的起音间隔不规则，低。
+double periodicity(Float64List o, int from, int to) {
+  if (to - from < 2) return 0;
+  var m = 0.0;
+  for (var i = from; i < to; i++) {
+    m += o[i];
+  }
+  m /= to - from;
+  // 减去窗口平均：起音强度没有负值，不减的话不规则的声音也有一截"相关"。
+  final d = Float64List(to - from);
+  var e = 0.0;
+  for (var i = 0; i < d.length; i++) {
+    d[i] = o[from + i] - m;
+    e += d[i] * d[i];
+  }
+  if (e <= 0) return 0;
+  double r(int lag) {
+    var s = 0.0;
+    for (var i = 0; i + lag < d.length; i++) {
+      s += d[i] * d[i + lag];
+    }
+    return s / e;
+  }
+
+  final lo = (60 * kOnsetFrameRate / 200).floor();
+  final hi = (60 * kOnsetFrameRate / 60).ceil();
+  var best = 0.0;
+  for (var lag = lo; lag <= hi; lag++) {
+    final s = (r(lag) + r(2 * lag)) / 2;
+    if (s > best) best = s;
+  }
+  return best;
+}
+
+/// 每一帧是不是"有音乐"：8 秒的窗口每 2 秒算一次 [periodicity]，
+/// 达到门槛的窗口中间那 2 秒（两头的窗口连同边上）算有音乐。
+///
+/// 门槛 = 窗口得分第 90 百分位的一半（[kMusicRelative]）：同一个视频里有明显的音乐时，
+/// 周期性不到音乐一半的段（讲解、静音）才去掉。门槛不到 [kMusicMinThreshold]
+/// （整个视频都没有明显的周期性：没有音乐，或者音乐本身节奏弱）时不分区间，全部都算，
+/// 和以前一样整段分析。返回 null 表示不分区间。
+const double kMusicRelative = 0.5;
+const double kMusicMinThreshold = 0.2;
+
+Uint8List? musicMask(Float64List o, {List<double>? scores}) {
+  final n = o.length;
+  if (n < kMusicWindowFrames + kMusicStepFrames) return null;
+  final starts = [
+    for (var s = 0; s + kMusicWindowFrames <= n; s += kMusicStepFrames) s,
+  ];
+  final p = [for (final s in starts) periodicity(o, s, s + kMusicWindowFrames)];
+  scores?.addAll(p);
+  final sorted = [...p]..sort();
+  final threshold =
+      sorted[(0.9 * (sorted.length - 1)).round()] * kMusicRelative;
+  if (threshold < kMusicMinThreshold) return null;
+  final mask = Uint8List(n);
+  for (var k = 0; k < starts.length; k++) {
+    if (p[k] < threshold) continue;
+    final c = starts[k] + kMusicWindowFrames ~/ 2;
+    final a = k == 0 ? 0 : c - kMusicStepFrames ~/ 2;
+    final b = k == starts.length - 1 ? n : c + kMusicStepFrames ~/ 2;
+    mask.fillRange(a, math.min(n, b), 1);
+  }
+  // 几乎全是音乐：不分区间，和以前一样（短片段也照常识别）。
+  var music = 0;
+  for (final v in mask) {
+    music += v;
+  }
+  return music >= 0.9 * n ? null : mask;
+}
+
 // ---------------------------------------------------------------- 主流程
 
 /// 识别节拍。[pcm] 是 [kDetectRate] Hz 单声道，范围 −1～1。
@@ -415,44 +565,95 @@ BeatDetection detectBeats(Float32List pcm) {
 
   final env = onsetEnvelope(x);
   final o = env.full;
-  final bpm0 = estimateTempo(o);
+  // OPT-09 K1：只在有音乐的区间里算（讲解、总结的起音会拉低拍点比例、扰乱前后两半比较）。
+  final mask = musicMask(o);
+  bool inMusic(num f) {
+    if (mask == null) return true;
+    final i = f.round();
+    return i >= 0 && i < mask.length && mask[i] == 1;
+  }
+
+  // 讲解段的起音清零后的起音强度：算速度、相位、2 倍 / 一半、前后两半用。
+  final om = mask == null ? o : Float64List(o.length);
+  var musicFrames = o.length;
+  var musicStart = 0;
+  if (mask != null) {
+    musicFrames = 0;
+    musicStart = -1;
+    for (var i = 0; i < o.length; i++) {
+      if (mask[i] == 1) {
+        om[i] = o[i];
+        musicFrames++;
+        if (musicStart < 0) musicStart = i;
+      }
+    }
+  }
+  final musicSeconds = musicFrames / kOnsetFrameRate;
+  // 有音乐的区间合计不到 20 秒：几乎没有音乐。
+  if (mask != null && musicSeconds < kMusicMinSeconds) {
+    return BeatDetection(
+      confidence: DetectConfidence.low,
+      problem: DetectProblem.noBeat,
+      stats: {'rms': rms, 'music': musicSeconds},
+    );
+  }
+  final bpm0 = estimateTempo(om);
   final period0 = 60 * kOnsetFrameRate / bpm0;
-  final beats = trackBeats(o, period0);
+  final beats = [
+    for (final b in trackBeats(o, period0))
+      if (inMusic(b)) b,
+  ];
   final fit = fitGrid(beats, period0);
   if (fit == null) {
     return BeatDetection(
       confidence: DetectConfidence.low,
       problem: DetectProblem.noBeat,
-      stats: {'rms': rms, 'bpm0': bpm0},
+      stats: {'rms': rms, 'bpm0': bpm0, 'music': musicSeconds},
     );
   }
-  final period = fit.period;
-  final phase = refinePhase(o, period, fit.phase);
+  final fitPeriod = fit.period;
+  final fitPhase = refinePhase(om, fitPeriod, fit.phase);
+  // 修订 V2：一半 / 原速 / 两倍里哪一层才是"拍"。
+  final level = chooseLevel(om, fitPeriod, fitPhase);
+  final period = level.period;
+  final phase = level.phase;
 
-  // 前后两半分别拟合：速度差超过 1.5% 就是中途变速。
-  // 太短的片段（每半不到 20 秒）前后两半拍子太少、估不准，不做这项检查，但最多给"中"。
-  final short = o.length < kHalvesMinSeconds * kOnsetFrameRate;
-  final mid = o.length ~/ 2;
+  // 前后两半分别拟合：速度差超过 1.5% 就是中途变速。两半按有音乐的时长平分。
+  // 太短的片段（音乐每半不到 20 秒）前后两半拍子太少、估不准，不做这项检查，但最多给"中"。
+  final short = musicSeconds < kHalvesMinSeconds;
+  var mid = o.length ~/ 2;
+  if (mask != null) {
+    var c = 0;
+    for (var i = 0; i < o.length; i++) {
+      c += mask[i];
+      if (c >= musicFrames ~/ 2) {
+        mid = i;
+        break;
+      }
+    }
+  }
   final first = short
       ? null
       : fitGrid([
           for (final b in beats)
             if (b < mid) b,
-        ], period);
+        ], fitPeriod);
   final second = short
       ? null
       : fitGrid([
           for (final b in beats)
             if (b >= mid) b,
-        ], period);
+        ], fitPeriod);
   final drift = short
       ? 0.0
       : first == null || second == null
       ? 1.0
-      : (first.period - second.period).abs() / period;
+      : (first.period - second.period).abs() / fitPeriod;
   // 前后两半各自估速度：差 3% 以上（又不是正好 2 倍 / 一半）就是变速。
-  final half1 = short ? 0.0 : estimateTempo(Float64List.sublistView(o, 0, mid));
-  final half2 = short ? 0.0 : estimateTempo(Float64List.sublistView(o, mid));
+  final half1 = short
+      ? 0.0
+      : estimateTempo(Float64List.sublistView(om, 0, mid));
+  final half2 = short ? 0.0 : estimateTempo(Float64List.sublistView(om, mid));
   bool near(double r, double target) => (r / target - 1).abs() <= 0.03;
   final halvesDiffer =
       !short &&
@@ -460,21 +661,21 @@ BeatDetection detectBeats(Float32List pcm) {
           near(half1 / half2, 2) ||
           near(half1 / half2, 0.5));
 
-  // 网格上的起音强度比平均高多少（节奏越清楚越高）。
+  // 网格上的起音强度比平均高多少（节奏越清楚越高）。只算有音乐的区间。
   var onBeat = 0.0;
   var offBeat = 0.0;
   var count = 0;
   for (var xk = phase; xk < o.length - 1; xk += period) {
-    if (xk < 0) continue;
+    if (xk < 0 || !inMusic(xk)) continue;
     onBeat += _at(o, xk);
     offBeat += _at(o, xk + period / 2);
     count++;
   }
   var mean = 0.0;
-  for (final v in o) {
-    mean += v;
+  for (var i = 0; i < o.length; i++) {
+    if (mask == null || mask[i] == 1) mean += o[i];
   }
-  mean /= o.length;
+  mean /= musicFrames;
   final pulse = count == 0 || mean == 0 ? 0.0 : onBeat / count / mean;
   final contrast = offBeat <= 0 ? 10.0 : onBeat / offBeat;
 
@@ -488,6 +689,10 @@ BeatDetection detectBeats(Float32List pcm) {
     'drift': drift,
     'half1': half1,
     'half2': half2,
+    'midSlow': level.midSlow,
+    'midBase': level.midBase,
+    'music': musicSeconds,
+    'musicStart': musicStart / kOnsetFrameRate,
   };
 
   final bpm = 60 * kOnsetFrameRate / period;
@@ -521,21 +726,30 @@ BeatDetection detectBeats(Float32List pcm) {
       drift <= 0.01) {
     confidence = DetectConfidence.medium;
   } else {
+    // OPT-09 K4：前后两半各自都很稳、只是速度对不上（小幅变速，一条直线拟合不好）：
+    // 原因是"中途变速"，不是"没有稳定的节拍"。
+    final steadyHalves =
+        first != null &&
+        second != null &&
+        first.inliers >= 0.7 &&
+        second.inliers >= 0.7 &&
+        first.madFrames / kOnsetFrameRate * 1000 <= 20 &&
+        second.madFrames / kOnsetFrameRate * 1000 <= 20;
     return BeatDetection(
       confidence: DetectConfidence.low,
-      problem: drift > 0.015 || halvesDiffer
+      problem: drift > 0.015 || halvesDiffer || (drift > 0.01 && steadyHalves)
           ? DetectProblem.tempoChange
           : DetectProblem.noBeat,
       stats: stats..['bpm'] = bpm,
     );
   }
 
-  // "1"：8 个位置里低音起音（加一点全频段）平均最强的。
+  // "1"：8 个位置里低音起音（加一点全频段）平均最强的。只看有音乐的区间。
   final strength = List<double>.filled(8, 0);
   final counts = List<int>.filled(8, 0);
   var i = 0;
   for (var xk = phase; xk < o.length - 1; xk += period, i++) {
-    if (xk < 0) continue;
+    if (xk < 0 || !inMusic(xk)) continue;
     final s = _peakNear(env.low, xk, 2) + 0.3 * _peakNear(o, xk, 2);
     strength[i % 8] += s;
     counts[i % 8]++;
@@ -551,14 +765,16 @@ BeatDetection detectBeats(Float32List pcm) {
       strength[order.first] / strength[order[1]] >= 1.15;
 
   final downFrames = phase + bar * period;
-  // 第 f 帧代表窗口中心的时刻（窗口从 f × hop 开始，长 512 点）。
+  // 第 f 帧代表窗口中心的时刻（窗口从 f × hop 开始，长 512 点），再加 [kOnsetLagUs]。
   final downbeat = Duration(
-    microseconds: ((downFrames * _hop + _fftSize / 2) / kDetectRate * 1e6)
-        .round(),
+    microseconds:
+        ((downFrames * _hop + _fftSize / 2) / kDetectRate * 1e6).round() +
+        kOnsetLagUs,
   );
   return BeatDetection(
     confidence: confidence,
-    grid: BeatGrid(bpm: (bpm * 100).round() / 100, downbeat: downbeat),
+    // 修订 V1：BPM 不取整（每差 0.01，4 分钟末尾就偏约 20ms）。
+    grid: BeatGrid(bpm: bpm, downbeat: downbeat),
     downbeatSure: sure,
     stats: stats
       ..['bpm'] = bpm
@@ -603,6 +819,9 @@ Float32List pcm16ToFloat(Uint8List bytes) {
 /// 解码出错是 `error`。
 String detectOutcome(BeatDetection r) =>
     r.ok ? r.confidence.name : (r.problem ?? DetectProblem.noBeat).name;
+
+/// 同一个视频连续解码出错这么多次才停止自动识别（OPT-09 K3）。
+const int kDetectMaxErrors = 3;
 
 /// 没识别出来时给用户的提示（需求 2.3、2.6）。
 String detectFailMessage(String outcome) => switch (outcome) {

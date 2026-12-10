@@ -1,7 +1,9 @@
 package com.dancecoach.dance_coach
 
+import android.Manifest
 import android.content.Intent
 import android.media.AudioAttributes
+import android.content.pm.PackageManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -20,6 +22,7 @@ import java.io.File
 import java.nio.ByteBuffer
 
 private const val TAG = "DanceCoach"
+private const val REQ_MIC = 7305
 
 class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -32,7 +35,42 @@ class MainActivity : FlutterActivity() {
             (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(deviceCallback)
         }
         clicks.release()
+        mic.stop()
         super.onDestroy()
+    }
+
+    // ------------------------------------------------------------ 录音权限（FEAT-05）
+
+    private val mic by lazy { MicRecorder() }
+    private var pendingMic: MethodChannel.Result? = null
+
+    /** 有录音权限返回 "granted"；没有就申请，用户拒绝返回 "denied"，选了"不再询问"返回 "blocked"。 */
+    private fun requestMic(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success("granted")
+            return
+        }
+        pendingMic?.success("denied")
+        pendingMic = result
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_MIC) return
+        val r = pendingMic ?: return
+        pendingMic = null
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        r.success(
+            when {
+                granted -> "granted"
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                    !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) -> "blocked"
+                else -> "denied"
+            },
+        )
     }
 
     // 冷启动时收到的分享文字，等 Dart 端准备好后来取。
@@ -105,6 +143,18 @@ class MainActivity : FlutterActivity() {
                         onError = { result.error("EXPORT", it, null) },
                     )
                 }
+                "micPermission" -> requestMic(result)
+                "micStart" -> {
+                    try {
+                        mic.start()
+                        result.success(null)
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "mic start failed", e)
+                        mic.stop()
+                        result.error("MIC", e.message ?: e.toString(), null)
+                    }
+                }
+                "micStop" -> result.success(mic.stop())
                 "audioOutput" -> result.success(audioOutput())
                 "outputLatency" -> result.success(outputLatencies())
                 "canEncode" -> {
@@ -172,16 +222,24 @@ class MainActivity : FlutterActivity() {
                     Thread({
                         val started = System.currentTimeMillis()
                         try {
-                            val pcm = AudioDecoder.decode(path, rate, maxSeconds)
+                            val pcm = AudioDecoder.decode(path, rate, maxSeconds) { pct ->
+                                mainHandler.post { channel?.invokeMethod("decodeProgress", pct) }
+                            }
                             Log.i(TAG, "decodeAudio ${pcm.size / 2} samples in ${System.currentTimeMillis() - started} ms")
                             mainHandler.post { result.success(pcm) }
                         } catch (e: AudioDecoder.NoAudio) {
                             mainHandler.post { result.error("NO_AUDIO", e.message, null) }
+                        } catch (e: AudioDecoder.Cancelled) {
+                            mainHandler.post { result.error("CANCELLED", e.message, null) }
                         } catch (e: Throwable) {
                             Log.e(TAG, "decodeAudio failed", e)
                             mainHandler.post { result.error("DECODE", e.message ?: e.toString(), null) }
                         }
                     }, "dance-decode").start()
+                }
+                "decodeCancel" -> {
+                    AudioDecoder.cancelled.set(true)
+                    result.success(null)
                 }
                 "frameRate" -> {
                     val path = call.argument<String>("path")
@@ -382,8 +440,10 @@ class MainActivity : FlutterActivity() {
             while (!vDone || !aDone) {
                 val vt = if (vDone) Long.MAX_VALUE else v.sampleTime
                 val at = if (aDone) Long.MAX_VALUE else a.sampleTime
-                if (vt < 0) { vDone = true; continue }
-                if (at < 0) { aDone = true; continue }
+                // 读完用 sampleTrackIndex 判断：时间戳可以是负的（OPT-06：音频按 edit list
+                // 扣掉前置填充后开头几帧是负时间），不能当成"读完了"，否则整条音轨被丢掉。
+                if (!vDone && v.sampleTrackIndex < 0) { vDone = true; continue }
+                if (!aDone && a.sampleTrackIndex < 0) { aDone = true; continue }
                 val useVideo = vt <= at
                 val ex = if (useVideo) v else a
                 buf.clear()

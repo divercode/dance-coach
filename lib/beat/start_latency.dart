@@ -123,9 +123,17 @@ class StartLatencyModel {
   int count(String output, StartKind kind) => samples(output, kind).length;
 
   /// 估计值（毫秒）：有实测值时按已有样本（不满 8 次也行）取中位数，没有时用默认值（E4）。
+  ///
+  /// 跳回还没有样本、同一输出方式的起播已有样本时，用起播的估计值作种子（FEAT-05 3.2）：
+  /// 两者都是"发命令到走起来"，比固定的 100ms 接近。两者都没有才用默认值。
   int estimateMs(String output, StartKind kind) {
     final s = samples(output, kind);
-    if (s.isEmpty) return defaultMs;
+    if (s.isEmpty) {
+      if (kind == StartKind.seek && count(output, StartKind.resume) > 0) {
+        return estimateMs(output, StartKind.resume);
+      }
+      return defaultMs;
+    }
     final sorted = List.of(s)..sort();
     final n = sorted.length;
     final m = n.isOdd

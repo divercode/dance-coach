@@ -126,9 +126,7 @@ class BeatGrid {
     final per = (j['beatsPerBar'] as num?)?.toInt();
     return BeatGrid(
       bpm: bpm,
-      downbeat: Duration(
-        microseconds: (j['downbeatUs'] as num?)?.toInt() ?? 0,
-      ),
+      downbeat: Duration(microseconds: (j['downbeatUs'] as num?)?.toInt() ?? 0),
       beatsPerBar: per == 4 ? 4 : 8,
     );
   }
@@ -270,8 +268,7 @@ TapFit fitTaps(List<Duration> taps, {int beatsPerBar = 8}) {
   // BPM 保留一位小数，然后按这个 BPM 重新求起点，让拍子位置和敲击对得最好。
   final bpm = (60 / period * 10).round() / 10;
   final p = 60 / bpm;
-  final mean =
-      used.fold(0.0, (s, e) => s + (e.$2 - e.$1 * p)) / used.length;
+  final mean = used.fold(0.0, (s, e) => s + (e.$2 - e.$1 * p)) / used.length;
   final firstK = used.map((e) => e.$1).reduce(math.min);
   final downbeat = mean + firstK * p;
 
@@ -341,8 +338,8 @@ class MetronomeSettings {
     this.sound = MetronomeSound.voice,
     this.soundLeadCompatMs,
     this.outputLeads = const {},
-    this.btPromptShown = false,
-    this.btPromptedDevices = const {},
+    this.promptedOutputs = const {},
+    this.calibrated = const {},
   });
 
   /// 输出方式（OPT-07 3.2），和 `start_latency.dart` 的 `AudioOutput` 一致。
@@ -398,29 +395,26 @@ class MetronomeSettings {
   /// 外放的还在 [soundLeadMs]、[soundLeadCompatMs]（旧数据就是外放的）。
   final Map<String, int> outputLeads;
 
-  /// 已经提示过"蓝牙有延迟，建议校准一次"（只提示一次）。
-  final bool btPromptShown;
+  /// 已经提示过"自动校准一次"的输出键（每种输出方式、每个蓝牙设备只提示一次，FEAT-05 2.4、
+  /// OPT-08 2.4；OPT-07 时只有蓝牙）。蓝牙知道设备名时是 `bluetooth:设备名`。
+  final Set<String> promptedOutputs;
 
-  /// 已经提示过"这个蓝牙设备还没校准"的设备名（OPT-08 2.4，每个设备提示一次）。
-  /// 不知道设备名的蓝牙还用 [btPromptShown]。
-  final Set<String> btPromptedDevices;
+  /// 已经提示过蓝牙校准（OPT-07 3.2）。
+  bool get btPromptShown => promptedOutputs.contains(bluetooth);
 
-  /// [output] 这个蓝牙设备已经提示过。
-  bool btPrompted(String output) {
-    final i = output.indexOf(':');
-    return i < 0
-        ? btPromptShown
-        : btPromptedDevices.contains(output.substring(i + 1));
-  }
+  /// 校准过（自动、听两声对齐、设置里 ±10 调过）的"发声方式:输出方式"（FEAT-05 2.4）。
+  final Set<String> calibrated;
 
-  /// 记下 [output] 这个蓝牙设备提示过了。
-  MetronomeSettings withBtPrompted(String output) {
-    final i = output.indexOf(':');
-    return i < 0
-        ? copyWith(btPromptShown: true)
-        : copyWith(
-            btPromptedDevices: {...btPromptedDevices, output.substring(i + 1)},
-          );
+  /// [engine] 在 [output] 下校准过。旧数据：外放的提前量不是默认 0、有线 / 蓝牙单独记过值，也算。
+  bool isCalibrated(String? engine, String output) {
+    final key = '${_engineKey(engine)}:$output';
+    if (calibrated.contains(key)) return true;
+    if (output == speaker) {
+      return engine == 'track'
+          ? (soundLeadCompatMs ?? soundLeadMs) != 0
+          : soundLeadMs != 0;
+    }
+    return outputLeads.containsKey(key);
   }
 
   /// [engine]（`pool` 或 `track`）在 [output] 下的声音提前量。
@@ -461,16 +455,17 @@ class MetronomeSettings {
     String output = speaker,
   }) {
     final v = ms.clamp(minLeadMs, maxLeadMs(output));
+    final key = '${_engineKey(engine)}:$output';
+    final done = {...calibrated, key};
     if (kindOf(output) != speaker) {
-      return copyWith(
-        outputLeads: {...outputLeads, '${_engineKey(engine)}:$output': v},
-      );
+      return copyWith(outputLeads: {...outputLeads, key: v}, calibrated: done);
     }
     return engine == 'track'
-        ? copyWith(soundLeadCompatMs: v)
+        ? copyWith(soundLeadCompatMs: v, calibrated: done)
         : copyWith(
             soundLeadMs: v,
             soundLeadCompatMs: soundLeadCompatMs ?? soundLeadMs,
+            calibrated: done,
           );
   }
 
@@ -485,12 +480,12 @@ class MetronomeSettings {
     MetronomeSound? sound,
     int? soundLeadCompatMs,
     Map<String, int>? outputLeads,
-    bool? btPromptShown,
-    Set<String>? btPromptedDevices,
+    Set<String>? promptedOutputs,
+    Set<String>? calibrated,
   }) => MetronomeSettings(
     outputLeads: outputLeads ?? this.outputLeads,
-    btPromptShown: btPromptShown ?? this.btPromptShown,
-    btPromptedDevices: btPromptedDevices ?? this.btPromptedDevices,
+    promptedOutputs: promptedOutputs ?? this.promptedOutputs,
+    calibrated: calibrated ?? this.calibrated,
     enabled: enabled ?? this.enabled,
     volume: volume ?? this.volume,
     accent: accent ?? this.accent,
@@ -513,10 +508,16 @@ class MetronomeSettings {
     'sound': sound.name,
     if (soundLeadCompatMs != null) 'soundLeadCompatMs': soundLeadCompatMs,
     if (outputLeads.isNotEmpty) 'outputLeads': outputLeads,
-    if (btPromptShown) 'btPromptShown': true,
-    if (btPromptedDevices.isNotEmpty)
-      'btPromptedDevices': btPromptedDevices.toList(),
+    if (promptedOutputs.isNotEmpty) 'promptedOutputs': promptedOutputs.toList(),
+    if (calibrated.isNotEmpty) 'calibrated': calibrated.toList(),
   };
+
+  static Set<String> _strings(Object? v) => v is List
+      ? {
+          for (final x in v)
+            if (x is String) x,
+        }
+      : const {};
 
   static Map<String, int> _outputLeadsFromJson(Object? v) {
     if (v is! Map) return const {};
@@ -555,12 +556,12 @@ class MetronomeSettings {
         200,
       ),
       outputLeads: _outputLeadsFromJson(j['outputLeads']),
-      btPromptShown: j['btPromptShown'] as bool? ?? false,
-      btPromptedDevices: {
-        if (j['btPromptedDevices'] case final List l)
-          for (final x in l)
-            if (x is String) x,
+      promptedOutputs: {
+        ..._strings(j['promptedOutputs']),
+        // OPT-07 时只记了蓝牙提示过没有。
+        if (j['btPromptShown'] == true) bluetooth,
       },
+      calibrated: _strings(j['calibrated']),
     );
   }
 }

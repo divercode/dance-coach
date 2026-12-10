@@ -126,11 +126,16 @@ void main() {
           final numbers = [for (final (_, n) in s.heard) n];
           // 每遍 1～8 都念到（"八"不丢），最后停在 B 点念"1"。
           for (var l = 0; l < 4; l++) {
-            expect(
-              numbers.sublist(l * 8, l * 8 + 8),
-              [1, 2, 3, 4, 5, 6, 7, 8],
-              reason: '$numbers',
-            );
+            expect(numbers.sublist(l * 8, l * 8 + 8), [
+              1,
+              2,
+              3,
+              4,
+              5,
+              6,
+              7,
+              8,
+            ], reason: '$numbers');
           }
           final beat = 60000 / bpm / 1.25;
           // 每个字按这一遍"一"之后的拍子网格算该在什么时候，接缝（"八"→"一"）也按一拍。
@@ -291,18 +296,19 @@ void outputTests() {
       expect(old.hasLeadFor('pool', a), isFalse);
       expect(old.leadMsFor('pool', output: a), 200);
     });
-    test('每个设备提示一次，存档后还记得', () {
+    test('每个蓝牙设备各自记"提示过""校准过"，存档后还记得（和 FEAT-05 的提示合并）', () {
       var s = const MetronomeSettings();
-      expect(s.btPrompted(a), isFalse);
-      s = s.withBtPrompted(a);
-      expect(s.btPrompted(a), isTrue);
-      expect(s.btPrompted(b), isFalse);
-      expect(s.btPrompted(bt), isFalse);
-      final back = MetronomeSettings.fromJson(
-        s.withLeadFor('pool', 480, output: b).toJson(),
-      );
-      expect(back.btPrompted(a), isTrue);
-      expect(back.btPrompted(b), isFalse);
+      s = s.copyWith(promptedOutputs: {...s.promptedOutputs, a});
+      expect(s.promptedOutputs.contains(a), isTrue);
+      expect(s.promptedOutputs.contains(b), isFalse);
+      expect(s.btPromptShown, isFalse); // 不知道设备名的蓝牙还没提示过
+      s = s.withLeadFor('pool', 480, output: b);
+      expect(s.isCalibrated('pool', b), isTrue);
+      expect(s.isCalibrated('pool', a), isFalse);
+      expect(s.isCalibrated('track', b), isFalse);
+      final back = MetronomeSettings.fromJson(s.toJson());
+      expect(back.promptedOutputs, {a});
+      expect(back.isCalibrated('pool', b), isTrue);
       // 存档里的设备键按蓝牙的上限（500）收，不按 200。
       expect(back.leadMsFor('pool', output: b), 480);
     });

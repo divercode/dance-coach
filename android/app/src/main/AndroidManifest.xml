@@ -4,6 +4,9 @@
     <!-- 录制对比：前置摄像头录自己跳舞（不录声音） -->
     <uses-permission android:name="android.permission.CAMERA"/>
     <uses-feature android:name="android.hardware.camera.front" android:required="false"/>
+    <!-- FEAT-05：自动校准声音提前量时录音（只在内存里分析，不保存、不上传） -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <application
         android:label="舞蹈跟练"
         android:name="${applicationName}"
