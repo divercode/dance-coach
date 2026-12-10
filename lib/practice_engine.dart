@@ -46,6 +46,14 @@ class PracticeEngine extends ChangeNotifier {
   /// 倒计时每显示一个数字时回调一次，参数是当前显示的数字。
   void Function(int remaining)? onCountTick;
 
+  /// 按拍倒计时的字要比各自的时刻提前多少发声（声音提前量 + 字的听感起点，取最大的，FEAT-05 3.1）。
+  /// 倒计时先整体等这么久再开始，第一下也来得及提前念；屏幕上的数字、视频起播时刻跟着往后挪。
+  /// 不设、或倒计时不由节拍器念时为 0（和原来一样）。
+  Duration Function()? countdownLead;
+
+  /// 倒计时开始前最多等这么久。
+  static const Duration _maxCountdownWait = Duration(seconds: 1);
+
   /// 当前播放位置。单独用 ValueNotifier，避免每帧重建整个界面。
   final ValueNotifier<Duration> position = ValueNotifier(Duration.zero);
 
@@ -199,6 +207,9 @@ class PracticeEngine extends ChangeNotifier {
   /// 按拍倒计时：起点不在拍子上时，最后一下到开始播放要少等这么久，让第一拍正好隔一拍（FEAT-03 2.4）。
   Duration _countLastGap = Duration.zero;
   Duration _countStart = Duration.zero;
+
+  /// 倒计时开始前还在等（FEAT-05 3.1），还没显示第一个数。
+  bool _countWaiting = false;
   int _countdownTotal = 0;
   bool _countByBeats = false;
   List<int> _countNumbers = const [];
@@ -536,6 +547,10 @@ class PracticeEngine extends ChangeNotifier {
 
   Future<void> _tickCountdown() async {
     await _maybeLaunch(countdownPlayAt);
+    if (_countWaiting && _now >= _countStart) {
+      _countWaiting = false;
+      _notify(); // 等完了，显示第一个数
+    }
     if (_now < _deadline) return;
     _countdownRemaining--;
     if (_countdownRemaining <= 0) {
@@ -576,6 +591,12 @@ class PracticeEngine extends ChangeNotifier {
         loopIndex == 1;
   }
 
+  Duration _countdownWait() {
+    final d = countdownLead?.call() ?? Duration.zero;
+    if (d <= Duration.zero) return Duration.zero;
+    return d > _maxCountdownWait ? _maxCountdownWait : d;
+  }
+
   void _beginCountdown() {
     // 按拍倒计时需要 BPM；没有就退回按秒。
     final byBeats =
@@ -612,8 +633,11 @@ class PracticeEngine extends ChangeNotifier {
         : countdownNumbers(_countdownTotal);
     _phase = PracticePhase.countdown;
     _launched = false;
-    _countStart = _now;
-    _deadline = _now + _countInterval;
+    // 字要提前念：先整体等一下，第一下也来得及（FEAT-05 3.1）。按秒倒计时用的滴答声不提前，不用等。
+    final wait = byBeats ? _countdownWait() : Duration.zero;
+    _countWaiting = wait > Duration.zero;
+    _countStart = _now + wait;
+    _deadline = _countStart + _countInterval;
     if (_countdownRemaining == 1) _deadline -= _countLastGap;
     onCountTick?.call(_countdownRemaining);
     _notify();
@@ -1117,9 +1141,14 @@ class PracticeEngine extends ChangeNotifier {
   /// 按拍倒计时每一下念的数：起播后第一拍之前那几拍的真实拍号（OPT-04 3.3）；不是按拍倒计时为空。
   List<int> get countdownNumberList => _countNumbers;
 
+  /// 倒计时开始前还在等（字要提前念，FEAT-05 3.1）：这时还不显示数字。
+  bool get countdownWaiting =>
+      _phase == PracticePhase.countdown && _countWaiting && _now < _countStart;
+
   /// 按拍倒计时时，现在显示 / 念的数；不是按拍倒计时为 null。
   int? get countdownNumber {
     if (_phase != PracticePhase.countdown || !_countByBeats) return null;
+    if (countdownWaiting) return null;
     final nums = _countNumbers;
     if (nums.isEmpty) return null;
     final i = (_countdownTotal - _countdownRemaining).clamp(0, nums.length - 1);

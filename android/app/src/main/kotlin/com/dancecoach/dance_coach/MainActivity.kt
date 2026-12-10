@@ -1,6 +1,8 @@
 package com.dancecoach.dance_coach
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -19,6 +21,7 @@ import java.io.File
 import java.nio.ByteBuffer
 
 private const val TAG = "DanceCoach"
+private const val REQ_MIC = 7305
 
 class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -31,7 +34,42 @@ class MainActivity : FlutterActivity() {
             (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(deviceCallback)
         }
         clicks.release()
+        mic.stop()
         super.onDestroy()
+    }
+
+    // ------------------------------------------------------------ 录音权限（FEAT-05）
+
+    private val mic by lazy { MicRecorder() }
+    private var pendingMic: MethodChannel.Result? = null
+
+    /** 有录音权限返回 "granted"；没有就申请，用户拒绝返回 "denied"，选了"不再询问"返回 "blocked"。 */
+    private fun requestMic(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success("granted")
+            return
+        }
+        pendingMic?.success("denied")
+        pendingMic = result
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_MIC) return
+        val r = pendingMic ?: return
+        pendingMic = null
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        r.success(
+            when {
+                granted -> "granted"
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                    !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) -> "blocked"
+                else -> "denied"
+            },
+        )
     }
 
     // 冷启动时收到的分享文字，等 Dart 端准备好后来取。
@@ -104,6 +142,18 @@ class MainActivity : FlutterActivity() {
                         onError = { result.error("EXPORT", it, null) },
                     )
                 }
+                "micPermission" -> requestMic(result)
+                "micStart" -> {
+                    try {
+                        mic.start()
+                        result.success(null)
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "mic start failed", e)
+                        mic.stop()
+                        result.error("MIC", e.message ?: e.toString(), null)
+                    }
+                }
+                "micStop" -> result.success(mic.stop())
                 "audioOutput" -> result.success(audioOutput())
                 "outputLatency" -> result.success(outputLatency())
                 "canEncode" -> {

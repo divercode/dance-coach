@@ -87,24 +87,30 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 每帧现取：插拔耳机、连上蓝牙后，下一拍起就用新方式的值。
   int get _leadMs => _latency.leadFor(_beat.settings, _click.engine);
 
-  /// 第一次用蓝牙开节拍器、蓝牙还没校准过：提示一次"蓝牙有延迟，建议校准一次"（OPT-07 3.2）。
-  void _maybePromptBluetooth() {
+  /// 第一次用某种输出方式开节拍器、这种方式还没校准过：提示一次"自动校准一次"（FEAT-05 2.4；
+  /// OPT-07 3.2 时只提示蓝牙）。每种输出方式只提示一次，关掉就不再提示。
+  void _maybePromptCalibrate() {
     final s = _beat.settings;
+    final output = _latency.output;
     if (!mounted ||
-        s.btPromptShown ||
         !_beat.active ||
-        _latency.output != AudioOutput.bluetooth ||
-        s.hasLeadFor(_click.engine, AudioOutput.bluetooth)) {
+        s.promptedOutputs.contains(output) ||
+        s.isCalibrated(_click.engine, output)) {
       return;
     }
-    _beat.updateSettings(s.copyWith(btPromptShown: true));
+    _beat.updateSettings(
+      s.copyWith(promptedOutputs: {...s.promptedOutputs, output}),
+    );
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(
-          content: const Text('蓝牙有延迟，建议校准一次'),
+          content: Text(
+            '${output == AudioOutput.bluetooth ? '蓝牙有延迟，' : ''}'
+            '自动校准一次，报数会更准（约 10 秒）',
+          ),
           duration: const Duration(seconds: 8),
-          action: SnackBarAction(label: '去校准', onPressed: _openCalibrate),
+          action: SnackBarAction(label: '校准', onPressed: _openCalibrate),
         ),
       );
   }
@@ -155,7 +161,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     NativeBridge.onSharedText(_openBili);
     // 插拔耳机、连上蓝牙：下一拍起用新输出方式的提前量（OPT-07 3.2）。
     NativeBridge.onAudioOutputChanged(_latency.setOutput);
-    _latency.addListener(_maybePromptBluetooth);
+    _latency.addListener(_maybePromptCalibrate);
     NativeBridge.takeSharedText().then((text) {
       if (text != null) _openBili(text);
     });
@@ -175,7 +181,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _click.dispose();
     _detectSlowTimer?.cancel();
     _beat.removeListener(_onBeatChanged);
-    _latency.removeListener(_maybePromptBluetooth);
+    _latency.removeListener(_maybePromptCalibrate);
     _beat.dispose();
     _hideTimer?.cancel();
     _cancelCountdown();
@@ -256,6 +262,13 @@ class _PlayerScreenState extends State<PlayerScreen>
         }),
       );
     }
+  }
+
+  /// 按拍倒计时由节拍器念时，字要提前多少（FEAT-05 3.1）：引擎先整体等这么久再开始倒计时。
+  Duration _countdownLead(PracticeEngine engine) {
+    if (!engine.config.countdownSound || !_metroCountdown) return Duration.zero;
+    final d = Duration(milliseconds: _leadMs) + _click.maxLead;
+    return d.isNegative ? Duration.zero : d;
   }
 
   void _cancelCountdown() {
@@ -424,6 +437,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       engine.onCountTick = (remaining) => _onCountTick(engine, remaining);
       engine.onNotice = _toast;
       engine.preRoll = _preRoll;
+      engine.countdownLead = () => _countdownLead(engine);
       // 起播延迟补偿（OPT-05）：按当前输出方式的估计值补偿，每次起播量一次记下来。
       engine.startLatency = _latency.estimate;
       engine.onStartLatency = _latency.record;
@@ -606,7 +620,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _click.setSound(s.sound);
     }
     _applyMusicVolume();
-    _maybePromptBluetooth(); // 刚打开节拍器、正连着蓝牙（OPT-07 3.2）
+    _maybePromptCalibrate(); // 刚打开节拍器（FEAT-05 2.4）
     _updateClickActive();
     _scheduleSave();
   }
@@ -1640,7 +1654,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 倒计时、休息的大数字。
   List<Widget> _phaseOverlays(PracticeEngine engine, Skin skin) => [
-    if (engine.phase == PracticePhase.countdown)
+    if (engine.phase == PracticePhase.countdown && !engine.countdownWaiting)
       CountdownOverlay(
         // 按拍倒计时显示念的数（五六七八），和报数、左上角拍号一致（FEAT-03 2.4）。
         number: '${engine.countdownNumber ?? engine.countdownRemaining}',

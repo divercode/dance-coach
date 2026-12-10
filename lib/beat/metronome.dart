@@ -159,6 +159,18 @@ class ClickSound extends ChangeNotifier {
     return i >= 0 && i < _onsets.length ? _onsets[i] : Duration.zero;
   }
 
+  /// 所有声音里最大的 [leadFor]（报数时是听感起点最晚的那个字，嗒嗒声为 0）。
+  Duration get maxLead {
+    var m = Duration.zero;
+    for (var n = 1; n <= 8; n++) {
+      for (final level in ClickLevel.values) {
+        final d = leadFor(n, level);
+        if (d > m) m = d;
+      }
+    }
+    return m;
+  }
+
   static Future<VoiceAssets> _loadVoiceAssets() async {
     final wavs = [
       for (final name in voiceAssets)
