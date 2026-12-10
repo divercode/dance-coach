@@ -18,8 +18,8 @@ class TickSound {
       final dir = await getTemporaryDirectory();
       _lowPath = '${dir.path}/tick_low.wav';
       _highPath = '${dir.path}/tick_high.wav';
-      await File(_lowPath!).writeAsBytes(_beepWav(frequency: 880));
-      await File(_highPath!).writeAsBytes(_beepWav(frequency: 1320));
+      await File(_lowPath!).writeAsBytes(beepWav(frequency: 880));
+      await File(_highPath!).writeAsBytes(beepWav(frequency: 1320));
 
       // 不抢音频焦点，否则会把视频的声音挤掉。
       final context = AudioContext(
@@ -51,7 +51,8 @@ class TickSound {
   }
 
   /// 生成一段带衰减的单声道 16 位正弦波 WAV。
-  static Uint8List _beepWav({
+  static Uint8List beepWav({
+    double decay = 35,
     required double frequency,
     int sampleRate = 44100,
     int milliseconds = 90,
@@ -82,7 +83,7 @@ class TickSound {
 
     for (var i = 0; i < samples; i++) {
       final t = i / sampleRate;
-      final envelope = math.exp(-t * 35);
+      final envelope = math.exp(-t * decay);
       final v = math.sin(2 * math.pi * frequency * t) * envelope * 0.8;
       data.setInt16(44 + i * 2, (v * 32767).round(), Endian.little);
     }

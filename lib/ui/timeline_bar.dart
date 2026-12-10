@@ -1,6 +1,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../beat/beat_grid.dart';
+import '../beat/eights.dart';
 import '../skin/skin.dart';
 
 /// 时间轴：显示播放进度、A/B 点和 AB 区间，点按或拖动可跳转。
@@ -13,6 +15,8 @@ class TimelineBar extends StatelessWidget {
     required this.onSeek,
     this.a,
     this.b,
+    this.grid,
+    this.highlight,
     this.height = 50,
   });
 
@@ -22,6 +26,12 @@ class TimelineBar extends StatelessWidget {
   final Duration? a;
   final Duration? b;
   final double height;
+
+  /// 节拍网格：有就画拍子刻度（FEAT-03 2.1）。
+  final BeatGrid? grid;
+
+  /// 分解练习当前这一步的范围，比 AB 区间更亮（FEAT-03 2.5）。
+  final EightRange? highlight;
 
   static const double _inset = 14;
 
@@ -54,6 +64,8 @@ class TimelineBar extends StatelessWidget {
                 position: pos,
                 a: a,
                 b: b,
+                grid: grid,
+                highlight: highlight,
                 inset: _inset,
                 skin: skin,
                 scheme: Theme.of(context).colorScheme,
@@ -72,6 +84,8 @@ class _TimelinePainter extends CustomPainter {
     required this.position,
     required this.a,
     required this.b,
+    required this.grid,
+    required this.highlight,
     required this.inset,
     required this.skin,
     required this.scheme,
@@ -81,6 +95,8 @@ class _TimelinePainter extends CustomPainter {
   final Duration position;
   final Duration? a;
   final Duration? b;
+  final BeatGrid? grid;
+  final EightRange? highlight;
   final double inset;
   final Skin skin;
   final ColorScheme scheme;
@@ -90,6 +106,87 @@ class _TimelinePainter extends CustomPainter {
     if (total <= 0) return inset;
     final f = (d.inMilliseconds / total).clamp(0.0, 1.0);
     return inset + (size.width - inset * 2) * f;
+  }
+
+  /// 分解练习当前这一步：比 AB 区间更亮的一段。
+  void _paintHighlight(
+    Canvas canvas,
+    Size size,
+    double cy,
+    double h,
+    Radius r,
+  ) {
+    final hl = highlight;
+    if (hl == null) return;
+    canvas.drawRRect(
+      RRect.fromRectAndRadius(
+        Rect.fromLTRB(
+          _x(hl.start, size),
+          cy - h / 2,
+          _x(hl.end, size),
+          cy + h / 2,
+        ),
+        r,
+      ),
+      Paint()..color = skin.colorA.withValues(alpha: 0.6),
+    );
+  }
+
+  /// 拍子刻度：每拍一条短线，"1"是强调色长线；太密时按 [tickPlan] 省略（FEAT-03 2.1）。
+  void _paintTicks(
+    Canvas canvas,
+    Size size,
+    double cy,
+    double trackH, {
+    required Color beatColor,
+    required Color oneColor,
+  }) {
+    final g = grid;
+    final total = duration.inMicroseconds;
+    if (g == null || total <= 0) return;
+    final width = size.width - inset * 2;
+    final plan = tickPlan(g.beatMicros / total * width, g.beatsPerBar);
+    final first = g.beatIndexAt(Duration.zero).ceil();
+    final last = g.beatIndexAt(duration).floor();
+    final per = g.beatsPerBar;
+    final short = Paint()
+      ..color = beatColor
+      ..strokeWidth = 1;
+    final long = Paint()
+      ..color = oneColor
+      ..strokeWidth = 2;
+    void tick(int i) {
+      final x = _x(g.beatTime(i), size);
+      final isOne = ((i % per) + per) % per == 0;
+      if (isOne) {
+        canvas.drawLine(
+          Offset(x, cy - trackH / 2 - 6),
+          Offset(x, cy + trackH / 2 + 6),
+          long,
+        );
+      } else {
+        canvas.drawLine(
+          Offset(x, cy - trackH / 2),
+          Offset(x, cy + trackH / 2),
+          short,
+        );
+      }
+    }
+
+    if (plan.allBeats) {
+      for (var i = first; i <= last; i++) {
+        tick(i);
+      }
+      return;
+    }
+    // 只画"1"：从第一个不早于视频开头的"1"起，每 barStride 组画一个。
+    final stride = plan.barStride;
+    var bar = (first / per).ceil();
+    final rem = ((bar % stride) + stride) % stride;
+    if (rem != 0) bar += stride - rem;
+    for (; bar * per <= last; bar += stride) {
+      tick(bar * per);
+    }
   }
 
   /// 经典界面：改版前的细轨道、小圆头、小号粗体字母。
@@ -119,9 +216,24 @@ class _TimelinePainter extends CustomPainter {
         Paint()..color = skin.colorA.withValues(alpha: 0.22),
       );
     }
+    _paintHighlight(
+      canvas,
+      size,
+      cy,
+      trackH + 8,
+      Radius.circular((trackH + 8) / 2),
+    );
 
     final xp = _x(position, size);
     canvas.drawRRect(bar(left, xp, trackH), Paint()..color = scheme.primary);
+    _paintTicks(
+      canvas,
+      size,
+      cy,
+      trackH,
+      beatColor: scheme.onSurface.withValues(alpha: 0.35),
+      oneColor: scheme.tertiary,
+    );
 
     var nudge = 0.0;
     if (hasA && hasB) {
@@ -218,6 +330,13 @@ class _TimelinePainter extends CustomPainter {
         Paint()..color = skin.colorA.withValues(alpha: manga ? 0.3 : 0.25),
       );
     }
+    _paintHighlight(
+      canvas,
+      size,
+      cy,
+      trackH + 10,
+      Radius.circular(manga ? 2 : (trackH + 10) / 2),
+    );
 
     // 已播放部分
     final xp = _x(position, size);
@@ -239,6 +358,17 @@ class _TimelinePainter extends CustomPainter {
       }
       canvas.drawRRect(bar(left, xp, trackH), played);
     }
+
+    _paintTicks(
+      canvas,
+      size,
+      cy,
+      trackH,
+      beatColor: (skin.isDark ? Colors.white : skin.ink).withValues(
+        alpha: 0.35,
+      ),
+      oneColor: skin.secondary,
+    );
 
     if (manga) {
       canvas.drawRRect(
@@ -322,5 +452,7 @@ class _TimelinePainter extends CustomPainter {
       old.duration != duration ||
       old.a != a ||
       old.b != b ||
+      old.grid != grid ||
+      old.highlight != highlight ||
       old.skin.id != skin.id;
 }

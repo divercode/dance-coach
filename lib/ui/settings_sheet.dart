@@ -1,23 +1,36 @@
 import 'package:material_ui/material_ui.dart';
 
+import '../beat/beat_widgets.dart';
+import '../beat/eights.dart';
+import '../beat/metronome.dart';
 import '../models.dart';
 import '../practice_engine.dart';
 import '../skin/skin_widgets.dart';
 
-/// 练习设置：循环、倒计时、渐进加速。改动立即生效。
+/// 练习设置：节拍、循环、倒计时、渐进加速。改动立即生效。
 class SettingsSheet extends StatefulWidget {
-  const SettingsSheet({super.key, required this.engine});
+  const SettingsSheet({
+    super.key,
+    required this.engine,
+    required this.beat,
+    required this.click,
+    required this.onStartTapAlong,
+  });
 
   final PracticeEngine engine;
+  final BeatController beat;
+
+  /// 节拍器声音：试听、显示载入状态（BUG-02）。
+  final ClickSound click;
+
+  /// 关掉设置面板，开始跟拍。
+  final VoidCallback onStartTapAlong;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
 }
 
 class _SettingsSheetState extends State<SettingsSheet> {
-  // 敲击测速需要单调时钟。
-  final Stopwatch _clock = Stopwatch()..start();
-
   PracticeEngine get engine => widget.engine;
 
   void _set(PracticeConfig next) => engine.updateConfig(next);
@@ -25,7 +38,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: engine,
+      listenable: Listenable.merge([engine, widget.beat]),
       builder: (context, _) {
         final c = engine.config;
         return SafeArea(
@@ -38,8 +51,42 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 const SizedBox(height: 4),
                 const SkinPicker(),
                 const SizedBox(height: 8),
+                const _SectionTitle('节拍'),
+                BeatSettingsSection(
+                  beat: widget.beat,
+                  click: widget.click,
+                  engine: engine,
+                  onStartTapAlong: widget.onStartTapAlong,
+                ),
                 const _SectionTitle('循环'),
                 _repeatRow(c),
+                const _FieldLabel('分解练习（按八拍拆开练）'),
+                SegmentedButton<DrillMode>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: DrillMode.off, label: Text('关')),
+                    ButtonSegment(value: DrillMode.each, label: Text('逐个八拍')),
+                    ButtonSegment(value: DrillMode.build, label: Text('累加')),
+                  ],
+                  selected: {c.drillMode},
+                  onSelectionChanged: (s) =>
+                      _set(c.copyWith(drillMode: s.first)),
+                ),
+                _drillHint(context, c),
+                const _FieldLabel('设 A/B 点时对齐到'),
+                SegmentedButton<SnapMode>(
+                  showSelectedIcon: false,
+                  segments: const [
+                    ButtonSegment(value: SnapMode.one, label: Text('"1"')),
+                    ButtonSegment(value: SnapMode.beat, label: Text('最近的拍子')),
+                    ButtonSegment(value: SnapMode.off, label: Text('不对齐')),
+                  ],
+                  selected: {c.snapMode},
+                  onSelectionChanged: (s) =>
+                      _set(c.copyWith(snapMode: s.first)),
+                ),
+                if (widget.beat.grid == null && c.snapMode != SnapMode.off)
+                  _note(context, '没设节拍时不对齐。'),
                 _SliderRow(
                   label: '每遍之间休息',
                   valueText: c.restSeconds == 0 ? '不休息' : '${c.restSeconds} 秒',
@@ -113,7 +160,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     selected: c.countdownBeats,
                     onSelected: (v) => _set(c.copyWith(countdownBeats: v)),
                   ),
-                  _bpmRow(context),
+                  _bpmHint(context),
                 ],
                 if (c.countdownType != CountdownType.off) ...[
                   const _FieldLabel('什么时候倒计时'),
@@ -231,45 +278,61 @@ class _SettingsSheetState extends State<SettingsSheet> {
     );
   }
 
-  Widget _bpmRow(BuildContext context) {
-    final bpm = engine.bpm;
+  /// 分解练习能不能用、会怎么练（FEAT-03 第 4 节）。
+  Widget _drillHint(BuildContext context, PracticeConfig c) {
+    if (c.drillMode == DrillMode.off) {
+      return _note(context, '打开后按八拍把 A～B 拆成几步，一步一步练。');
+    }
+    final grid = widget.beat.grid;
+    final group = grid?.beatsPerBar == 4 ? '四拍' : '八拍';
+    if (grid == null) {
+      return _note(context, '先设置节拍：分解练习要按节拍切八拍。', warn: true);
+    }
+    if (!engine.practiceMode) {
+      return _note(context, '先设好 A、B 点（并开着循环）。', warn: true);
+    }
+    final n = engine.eights.length;
+    if (n == 0) {
+      return _note(context, '段落太短，至少要一个$group。', warn: true);
+    }
+    final steps = engine.drillPlan.length;
+    final k = c.repeatCount == 0
+        ? '每步练 ${PracticeEngine.manualDrillRepeat} 遍后停下，点"下一步"继续'
+        : '每步 ${c.repeatCount} 遍';
+    final text = '段落有 $n 个$group，分 $steps 步，$k。';
+    if (c.drillMode == DrillMode.build && n > kLongDrillGroups) {
+      return _note(context, '$text段落较长，建议拆成几段。', warn: true);
+    }
+    return _note(context, text);
+  }
+
+  Widget _note(BuildContext context, String text, {bool warn = false}) {
     final theme = Theme.of(context);
     return Padding(
-      padding: const EdgeInsets.only(top: 8),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Expanded(
-                child: Text(
-                  bpm == null ? 'BPM 未设置' : 'BPM ${bpm.toStringAsFixed(0)}',
-                  style: theme.textTheme.titleMedium,
-                ),
-              ),
-              if (bpm != null)
-                TextButton(
-                  onPressed: () => engine.setBpm(null),
-                  child: const Text('清除'),
-                ),
-              const SizedBox(width: 8),
-              FilledButton.tonal(
-                onPressed: () => engine.tapTempo(_clock.elapsed),
-                child: const Text('跟着音乐敲这里'),
-              ),
-            ],
-          ),
-          if (bpm == null)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                '没有 BPM 时会改用按秒倒计时。',
-                style: theme.textTheme.bodySmall?.copyWith(
-                  color: theme.colorScheme.onSurfaceVariant,
-                ),
-              ),
-            ),
-        ],
+      padding: const EdgeInsets.only(top: 6),
+      child: Text(
+        text,
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: warn
+              ? theme.colorScheme.error
+              : theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+    );
+  }
+
+  Widget _bpmHint(BuildContext context) {
+    final theme = Theme.of(context);
+    final grid = widget.beat.grid;
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Text(
+        grid == null
+            ? '还没设置节拍，会改用按秒倒计时。在上面的"节拍"里跟拍设置。'
+            : '按 BPM ${grid.bpm.toStringAsFixed(1)} 倒计时。',
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
       ),
     );
   }

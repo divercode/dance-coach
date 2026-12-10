@@ -6,8 +6,10 @@ import 'package:material_ui/material_ui.dart';
 import '../bili/bili_client.dart';
 import '../bili/bili_downloads.dart';
 import '../skin/skin_widgets.dart';
+import '../store.dart';
+import '../video_library.dart';
 
-/// 从 B 站下载视频。下载完成或在“已下载”里点一个视频，会把文件路径返回给播放页。
+/// 从 B 站下载视频。下载完成或在“我的视频”里点一个视频，会把文件路径返回给播放页。
 class BiliDownloadPage extends StatefulWidget {
   const BiliDownloadPage({super.key, this.initialText});
 
@@ -37,6 +39,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   double _fraction = 0;
   int _received = 0;
   int _total = 0;
+  DateTime _lastProgressPaint = DateTime(0);
 
   List<File> _downloaded = [];
 
@@ -60,7 +63,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   }
 
   Future<void> _refreshDownloaded() async {
-    final list = await BiliDownloads.list();
+    final list = await VideoLibrary.list();
     if (mounted) setState(() => _downloaded = list);
   }
 
@@ -171,6 +174,14 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
         cancel: cancel,
         onProgress: (stage, fraction, received, total) {
           if (!mounted) return;
+          // 每收到一块数据都会回调，界面最多每 0.1 秒刷新一次；换阶段时立即刷新。
+          final now = DateTime.now();
+          if (stage == _stage &&
+              now.difference(_lastProgressPaint) <
+                  const Duration(milliseconds: 100)) {
+            return;
+          }
+          _lastProgressPaint = now;
           setState(() {
             _stage = stage;
             _fraction = fraction;
@@ -216,6 +227,8 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
     try {
       await f.delete();
     } catch (_) {}
+    // 段落和练习状态也一起清掉。
+    await Store.forgetVideo(f.path);
     await _refreshDownloaded();
   }
 
@@ -526,8 +539,8 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   Widget _progress() {
     final theme = Theme.of(context);
     final label = switch (_stage) {
-      BiliStage.video => '下载画面',
-      BiliStage.audio => '下载声音',
+      BiliStage.video => '下载画面和声音',
+      BiliStage.audio => '画面已下完，下载声音',
       BiliStage.merging => '合并音视频',
     };
     final detail = _stage == BiliStage.merging || _total == 0
@@ -568,13 +581,13 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('已下载', style: theme.textTheme.titleSmall),
+        Text('我的视频', style: theme.textTheme.titleSmall),
         const SizedBox(height: 4),
         if (_downloaded.isEmpty)
           Padding(
             padding: const EdgeInsets.symmetric(vertical: 12),
             child: Text(
-              '还没有下载过视频',
+              '还没有视频。下载的和从相册导入的都会出现在这里',
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
               ),

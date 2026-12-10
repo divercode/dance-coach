@@ -7,6 +7,12 @@ enum CountdownType { off, seconds, beats }
 
 enum CountdownTrigger { firstLoopOnly, everyLoop }
 
+/// 设 A/B 点时对齐到哪里（FEAT-03 2.2）：最近的"1"、最近的拍子、不对齐。
+enum SnapMode { one, beat, off }
+
+/// 分解练习（FEAT-03 2.5）：关、逐个八拍、累加。
+enum DrillMode { off, each, build }
+
 const double kMinSpeed = 0.25;
 const double kMaxSpeed = 1.5;
 const double kSpeedStep = 0.05;
@@ -48,6 +54,8 @@ class PracticeConfig {
     this.trainerTarget = 1.0,
     this.trainerStep = 0.1,
     this.trainerEveryLoops = 2,
+    this.snapMode = SnapMode.one,
+    this.drillMode = DrillMode.off,
   });
 
   /// 播放速率。
@@ -77,6 +85,12 @@ class PracticeConfig {
   final double trainerStep;
   final int trainerEveryLoops;
 
+  /// 设 A/B 点时的对齐方式（FEAT-03），按视频保存。
+  final SnapMode snapMode;
+
+  /// 分解练习模式（FEAT-03），按视频保存。
+  final DrillMode drillMode;
+
   /// 渐进加速开启时，第 [loopIndex] 遍（从 1 开始）应使用的速度。
   double trainerSpeedFor(int loopIndex) {
     final every = trainerEveryLoops < 1 ? 1 : trainerEveryLoops;
@@ -105,6 +119,8 @@ class PracticeConfig {
     double? trainerTarget,
     double? trainerStep,
     int? trainerEveryLoops,
+    SnapMode? snapMode,
+    DrillMode? drillMode,
   }) {
     return PracticeConfig(
       speed: speed ?? this.speed,
@@ -122,6 +138,8 @@ class PracticeConfig {
       trainerTarget: trainerTarget ?? this.trainerTarget,
       trainerStep: trainerStep ?? this.trainerStep,
       trainerEveryLoops: trainerEveryLoops ?? this.trainerEveryLoops,
+      snapMode: snapMode ?? this.snapMode,
+      drillMode: drillMode ?? this.drillMode,
     );
   }
 
@@ -141,6 +159,8 @@ class PracticeConfig {
     'trainerTarget': trainerTarget,
     'trainerStep': trainerStep,
     'trainerEveryLoops': trainerEveryLoops,
+    'snapMode': snapMode.name,
+    'drillMode': drillMode.name,
   };
 
   factory PracticeConfig.fromJson(Map<String, Object?> j) {
@@ -175,6 +195,8 @@ class PracticeConfig {
       trainerTarget: snapSpeed(num_('trainerTarget', d.trainerTarget)),
       trainerStep: num_('trainerStep', d.trainerStep),
       trainerEveryLoops: int_('trainerEveryLoops', d.trainerEveryLoops),
+      snapMode: _enumByName(SnapMode.values, j['snapMode'], d.snapMode),
+      drillMode: _enumByName(DrillMode.values, j['drillMode'], d.drillMode),
     );
   }
 }

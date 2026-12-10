@@ -20,6 +20,12 @@ class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: MethodChannel? = null
     private val exporter by lazy { StackExporter(applicationContext, mainHandler) }
+    private val clicks by lazy { ClickPlayer(applicationContext, mainHandler) }
+
+    override fun onDestroy() {
+        clicks.release()
+        super.onDestroy()
+    }
 
     // 冷启动时收到的分享文字，等 Dart 端准备好后来取。
     private var pendingShare: String? = null
@@ -70,8 +76,11 @@ class MainActivity : FlutterActivity() {
                             recordingEndMs = call.argument<Number>("recordingEndMs")!!.toLong(),
                             recordingMirror = call.argument<Boolean>("recordingMirror")!!,
                             width = call.argument<Number>("width")!!.toInt(),
-                            topHeight = call.argument<Number>("topHeight")!!.toInt(),
-                            bottomHeight = call.argument<Number>("bottomHeight")!!.toInt(),
+                            half = call.argument<Number>("half")!!.toInt(),
+                            divider = call.argument<Number>("divider")!!.toInt(),
+                            labels = call.argument<Boolean>("labels") ?: true,
+                            sourceLabel = call.argument<String>("sourceLabel") ?: "原视频",
+                            recordingLabel = call.argument<String>("recordingLabel") ?: "我的录像",
                             out = call.argument<String>("out")!!,
                         )
                     } catch (e: Exception) {
@@ -84,6 +93,38 @@ class MainActivity : FlutterActivity() {
                         onDone = { result.success(null) },
                         onError = { result.error("EXPORT", it, null) },
                     )
+                }
+                "canEncode" -> {
+                    val w = call.argument<Number>("width")?.toInt() ?: 1080
+                    val h = call.argument<Number>("height")?.toInt() ?: 1920
+                    result.success(StackExporter.canEncode(w, h))
+                }
+                "clickLoad" -> {
+                    // BUG-02：Dart 端直接传声音数据和发声方式，结果里带上失败原因。
+                    val wavs = call.argument<List<ByteArray>>("wavs")
+                    if (wavs.isNullOrEmpty()) {
+                        result.error("ARGS", "缺少参数", null)
+                        return@setMethodCallHandler
+                    }
+                    val mode = call.argument<String>("mode") ?: "pool"
+                    clicks.load(wavs, mode) { r -> mainHandler.post { result.success(r) } }
+                }
+                "clickPlay" -> {
+                    result.success(
+                        clicks.play(
+                            call.argument<Number>("level")?.toInt() ?: 2,
+                            call.argument<Number>("volume")?.toFloat() ?: 1f,
+                            call.argument<Boolean>("cut") ?: false,
+                        ),
+                    )
+                }
+                "clickActive" -> {
+                    clicks.setActive(call.argument<Boolean>("active") ?: false)
+                    result.success(null)
+                }
+                "clickRelease" -> {
+                    clicks.release()
+                    result.success(null)
                 }
                 "stackCancel" -> {
                     exporter.cancel()
@@ -106,6 +147,22 @@ class MainActivity : FlutterActivity() {
                         }
                     }, "dance-save").start()
                 }
+                "frameRate" -> {
+                    val path = call.argument<String>("path")
+                    if (path == null) {
+                        result.error("ARGS", "缺少参数", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread({
+                        val fps = try {
+                            frameRate(path)
+                        } catch (e: Throwable) {
+                            Log.w(TAG, "frameRate failed", e)
+                            null
+                        }
+                        mainHandler.post { result.success(fps) }
+                    }, "dance-fps").start()
+                }
                 else -> result.notImplemented()
             }
         }
@@ -117,6 +174,42 @@ class MainActivity : FlutterActivity() {
         val text = sharedText(intent) ?: return
         val ch = channel
         if (ch == null) pendingShare = text else ch.invokeMethod("sharedText", text)
+    }
+
+    /**
+     * 视频的真实帧率。优先用文件里标的值；没有就按开头几十帧的时间戳算平均间隔。
+     */
+    private fun frameRate(path: String): Double? {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(path)
+            val track = selectTrack(ex, "video/")
+            if (track < 0) return null
+            val format = ex.getTrackFormat(track)
+            if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                val v = try {
+                    format.getInteger(MediaFormat.KEY_FRAME_RATE).toDouble()
+                } catch (_: ClassCastException) {
+                    format.getFloat(MediaFormat.KEY_FRAME_RATE).toDouble()
+                }
+                if (v in 1.0..240.0) return v
+            }
+            val times = ArrayList<Long>()
+            while (times.size < 61) {
+                val t = ex.sampleTime
+                if (t < 0) break
+                times.add(t)
+                if (!ex.advance()) break
+            }
+            if (times.size < 2) return null
+            times.sort()
+            val span = times.last() - times.first()
+            if (span <= 0) return null
+            val fps = (times.size - 1) * 1_000_000.0 / span
+            return if (fps in 1.0..240.0) fps else null
+        } finally {
+            ex.release()
+        }
     }
 
     private fun sharedText(i: Intent?): String? {

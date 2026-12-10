@@ -4,6 +4,12 @@ package com.dancecoach.dance_coach
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.media.MediaCodecList
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
@@ -20,7 +26,10 @@ import androidx.media3.common.VideoCompositorSettings
 import androidx.media3.common.audio.SpeedProvider
 import androidx.media3.common.util.Size
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.effect.BitmapOverlay
+import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
+import androidx.media3.effect.TextureOverlay
 import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.effect.StaticOverlaySettings
 import androidx.media3.transformer.Composition
@@ -46,9 +55,16 @@ data class StackParams(
     val recordingStartMs: Long,
     val recordingEndMs: Long,
     val recordingMirror: Boolean,
+    /** 整体宽度（1080 或 720）。 */
     val width: Int,
-    val topHeight: Int,
-    val bottomHeight: Int,
+    /** 上下两半各自的高度，不含分隔线。 */
+    val half: Int,
+    /** 分隔线高度。 */
+    val divider: Int,
+    /** 在视频里烧录"原视频""我的录像"标签。 */
+    val labels: Boolean,
+    val sourceLabel: String,
+    val recordingLabel: String,
     val out: String,
 )
 
@@ -73,12 +89,12 @@ class StackExporter(private val context: Context, private val handler: Handler) 
         File(p.out).delete()
 
         val source = EditedMediaItem.Builder(clip(p.source, p.sourceStartMs, p.sourceEndMs))
-            .setEffects(Effects(listOf(), videoEffects(p.sourceMirror, p.width, p.topHeight)))
+            .setEffects(Effects(listOf(), tileEffects(p, top = true)))
             .apply { if (p.speed != 1f) setSpeed(ConstantSpeed(p.speed)) }
             .build()
         val recording = EditedMediaItem.Builder(clip(p.recording, p.recordingStartMs, p.recordingEndMs))
             .setRemoveAudio(true)
-            .setEffects(Effects(listOf(), videoEffects(p.recordingMirror, p.width, p.bottomHeight)))
+            .setEffects(Effects(listOf(), tileEffects(p, top = false)))
             .build()
 
         val top = EditedMediaItemSequence.Builder(setOf(C.TRACK_TYPE_AUDIO, C.TRACK_TYPE_VIDEO))
@@ -88,7 +104,7 @@ class StackExporter(private val context: Context, private val handler: Handler) 
             .addItem(recording)
             .build()
 
-        val outSize = Size(p.width, p.topHeight + p.bottomHeight)
+        val outSize = Size(p.width, p.half * 2 + p.divider)
         val layout = object : VideoCompositorSettings {
             override fun getOutputSize(inputSizes: List<Size>): Size = outSize
 
@@ -182,11 +198,58 @@ class StackExporter(private val context: Context, private val handler: Handler) 
             )
             .build()
 
-    private fun videoEffects(mirror: Boolean, width: Int, height: Int): List<Effect> {
+    /**
+     * 上半或下半的一整块：视频按原比例完整放进去、居中，空的地方是黑边（和对比页一样）；
+     * 再盖一层图：分隔线的一半（上半在底边、下半在顶边）和左上角的标签。
+     * 两块上下拼起来正好是整个画面。
+     */
+    private fun tileEffects(p: StackParams, top: Boolean): List<Effect> {
+        val lineTop = p.divider / 2
+        val lineBottom = p.divider - lineTop
+        val tileHeight = p.half + if (top) lineTop else lineBottom
         val list = mutableListOf<Effect>()
-        if (mirror) list += ScaleAndRotateTransformation.Builder().setScale(-1f, 1f).build()
-        list += Presentation.createForWidthAndHeight(width, height, Presentation.LAYOUT_SCALE_TO_FIT)
+        if (if (top) p.sourceMirror else p.recordingMirror) {
+            list += ScaleAndRotateTransformation.Builder().setScale(-1f, 1f).build()
+        }
+        list += Presentation.createForWidthAndHeight(p.width, tileHeight, Presentation.LAYOUT_SCALE_TO_FIT)
+        val bitmap = tileOverlay(
+            width = p.width,
+            height = tileHeight,
+            lineAtTop = !top,
+            line = if (top) lineTop else lineBottom,
+            label = if (!p.labels) null else if (top) p.sourceLabel else p.recordingLabel,
+        )
+        list += OverlayEffect(listOf<TextureOverlay>(BitmapOverlay.createStaticBitmapOverlay(bitmap)))
         return list
+    }
+
+    /** 和整块一样大的透明图，画分隔线和标签。标签样式按对比页等比例放大。 */
+    private fun tileOverlay(width: Int, height: Int, lineAtTop: Boolean, line: Int, label: String?): Bitmap {
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        if (line > 0) {
+            val paint = Paint().apply { color = 0xFF3A3A3A.toInt() }
+            val y = if (lineAtTop) 0f else (height - line).toFloat()
+            canvas.drawRect(0f, y, width.toFloat(), y + line, paint)
+        }
+        if (label != null) {
+            // 对比页在 400dp 左右宽的屏上：字 13、左右内边距 10、上下 4，离边 10 / 8。
+            val s = width / 400f
+            val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = 13f * s
+            }
+            val fm = text.fontMetrics
+            val textW = text.measureText(label)
+            val textH = fm.descent - fm.ascent
+            val left = 10f * s
+            val topY = (if (lineAtTop) line.toFloat() else 0f) + 8f * s
+            val rect = RectF(left, topY, left + textW + 20f * s, topY + textH + 8f * s)
+            val bg = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(140, 0, 0, 0) }
+            canvas.drawRoundRect(rect, rect.height() / 2, rect.height() / 2, bg)
+            canvas.drawText(label, left + 10f * s, topY + 4f * s - fm.ascent, text)
+        }
+        return bitmap
     }
 
     /** 整段同一个速度。 */
@@ -196,6 +259,20 @@ class StackExporter(private val context: Context, private val handler: Handler) 
     }
 
     companion object {
+        /** 手机有没有能编码这个尺寸的 H.264 编码器（竖着或横着都算，Transformer 会自己转）。 */
+        fun canEncode(width: Int, height: Int): Boolean = try {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                info.isEncoder &&
+                    info.supportedTypes.any { it.equals(MimeTypes.VIDEO_H264, ignoreCase = true) } &&
+                    info.getCapabilitiesForType(MimeTypes.VIDEO_H264).videoCapabilities?.let {
+                        it.isSizeSupported(width, height) || it.isSizeSupported(height, width)
+                    } == true
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "canEncode failed", e)
+            true
+        }
+
         /**
          * 复制到系统相册（Movies/舞蹈跟练），返回给用户看的位置。
          * 在后台线程调用。

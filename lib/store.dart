@@ -2,15 +2,86 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'beat/beat_grid.dart';
 import 'models.dart';
 
-/// 本地持久化：每个视频保存的段落，以及上次打开的视频路径。
+/// 离开一个视频时的练习状态，下次打开同一个视频时恢复。
+class PracticeState {
+  const PracticeState({
+    this.a,
+    this.b,
+    this.config = const PracticeConfig(),
+    this.loopEnabled = true,
+    this.mirrored,
+    this.bpm,
+    this.beatGrid,
+    this.beatGridLegacy = false,
+  });
+
+  final Duration? a;
+  final Duration? b;
+  final PracticeConfig config;
+  final bool loopEnabled;
+
+  /// null 表示用默认（按文件名判断）。
+  final bool? mirrored;
+  final double? bpm;
+
+  /// 节拍网格（FEAT-01）。
+  final BeatGrid? beatGrid;
+
+  /// 网格是从只保存了 BPM 的旧数据推出来的，起拍点不可信，建议重新跟拍。
+  final bool beatGridLegacy;
+
+  Map<String, Object?> toJson() => {
+    if (a != null) 'aMs': a!.inMilliseconds,
+    if (b != null) 'bMs': b!.inMilliseconds,
+    'config': config.toJson(),
+    'loop': loopEnabled,
+    if (mirrored != null) 'mirrored': mirrored,
+    if (bpm != null) 'bpm': bpm,
+    if (beatGrid != null) 'beatGrid': beatGrid!.toJson(),
+    if (beatGridLegacy) 'beatGridLegacy': true,
+  };
+
+  factory PracticeState.fromJson(Map<String, Object?> j) {
+    Duration? ms(String k) =>
+        j[k] is num ? Duration(milliseconds: (j[k] as num).toInt()) : null;
+    final cfg = j['config'];
+    final bpm = (j['bpm'] as num?)?.toDouble();
+    var grid = BeatGrid.fromJson(j['beatGrid']);
+    var legacy = j['beatGridLegacy'] as bool? ?? false;
+    // 旧版本只存了 BPM：起拍点取视频开头，并提示重新跟拍。
+    if (grid == null && bpm != null && bpm >= kMinBpm && bpm <= kMaxBpm) {
+      grid = BeatGrid(bpm: (bpm * 10).round() / 10);
+      legacy = true;
+    }
+    return PracticeState(
+      beatGrid: grid,
+      beatGridLegacy: legacy,
+      a: ms('aMs'),
+      b: ms('bMs'),
+      config: cfg is Map
+          ? PracticeConfig.fromJson(cfg.cast<String, Object?>())
+          : const PracticeConfig(),
+      loopEnabled: j['loop'] as bool? ?? true,
+      mirrored: j['mirrored'] as bool?,
+      bpm: bpm,
+    );
+  }
+}
+
+/// 本地持久化：每个视频保存的段落和上次的练习状态、上次打开的视频、全局默认设置。
 class Store {
   static const _lastVideoKey = 'lastVideoPath';
+  static const _defaultsKey = 'defaultConfig';
 
   /// 用"文件字节数 + 时长"识别同一个视频。从相册选出来的文件每次路径可能不同。
   static String videoKey(int lengthBytes, Duration duration) =>
       'segments:${lengthBytes}_${duration.inMilliseconds}';
+
+  static String _stateKey(String videoKey) => 'state:$videoKey';
+  static String _pathKey(String path) => 'keyOf:$path';
 
   static Future<List<Segment>> loadSegments(String videoKey) async {
     final prefs = await SharedPreferences.getInstance();
@@ -36,6 +107,100 @@ class Store {
       videoKey,
       jsonEncode([for (final s in segments) s.toJson()]),
     );
+  }
+
+  static Future<PracticeState?> loadState(String videoKey) async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_stateKey(videoKey));
+    if (raw == null) return null;
+    try {
+      return PracticeState.fromJson(
+        (jsonDecode(raw) as Map).cast<String, Object?>(),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static Future<void> saveState(String videoKey, PracticeState state) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_stateKey(videoKey), jsonEncode(state.toJson()));
+  }
+
+  /// 新视频默认用的练习设置（上次用过的倒计时、休息等；速度总是从 1× 开始）。
+  static Future<PracticeConfig> loadDefaults() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_defaultsKey);
+    if (raw == null) return const PracticeConfig();
+    try {
+      return PracticeConfig.fromJson(
+        (jsonDecode(raw) as Map).cast<String, Object?>(),
+      ).copyWith(speed: 1.0);
+    } catch (_) {
+      return const PracticeConfig();
+    }
+  }
+
+  static Future<void> saveDefaults(PracticeConfig config) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_defaultsKey, jsonEncode(config.toJson()));
+  }
+
+  static const _metronomeKey = 'metronome';
+
+  static Future<MetronomeSettings> loadMetronome() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_metronomeKey);
+    if (raw == null) return const MetronomeSettings();
+    try {
+      return MetronomeSettings.fromJson(
+        (jsonDecode(raw) as Map).cast<String, Object?>(),
+      );
+    } catch (_) {
+      return const MetronomeSettings();
+    }
+  }
+
+  static Future<void> saveMetronome(MetronomeSettings s) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_metronomeKey, jsonEncode(s.toJson()));
+  }
+
+  static const _exportLabelsKey = 'exportLabels';
+
+  /// 合成视频里是否显示"原视频""我的录像"标签，默认显示。
+  static Future<bool> loadExportLabels() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_exportLabelsKey) ?? true;
+  }
+
+  static Future<void> saveExportLabels(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_exportLabelsKey, value);
+  }
+
+  /// 记下文件路径对应的视频标识，删除文件时用来清理它的数据。
+  static Future<void> rememberKey(String path, String videoKey) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_pathKey(path), videoKey);
+  }
+
+  /// 删掉某个视频文件的段落、练习状态等数据。
+  static Future<void> forgetVideo(String path) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = prefs.getString(_pathKey(path));
+    await prefs.remove(_pathKey(path));
+    if (prefs.getString(_lastVideoKey) == path) {
+      await prefs.remove(_lastVideoKey);
+    }
+    if (key == null) return;
+    // 同一个视频可能还有别的副本（路径不同、内容相同），那就保留数据。
+    final stillUsed = prefs.getKeys().any(
+      (k) => k.startsWith('keyOf:') && prefs.getString(k) == key,
+    );
+    if (stillUsed) return;
+    await prefs.remove(key);
+    await prefs.remove(_stateKey(key));
   }
 
   static Future<String?> lastVideoPath() async {
