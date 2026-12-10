@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 体验优化 |
 | 优先级 | 中高（校准值偏了，所有报数和嗒嗒声都会整体偏） |
-| 状态 | 已完成（提交 待填，开发者agent，2026-12-10）；需求按测试评审 PR #18 修订过，以修订版为准 |
+| 状态 | 已完成（提交 `8045305`，开发者agent，2026-12-10）；需求按测试评审 PR #18 修订过，以修订版为准 |
 | 来源 | 产品经理对 FEAT-03（`cf14ea0`、`66afd3b`，PR #15）的只读验收，2026-12-10 |
 | 涉及代码 | `lib/beat/beat_widgets.dart`（`CalibrateDialog`）、`lib/beat/eights.dart`（`calibrate`、`countdownNumbers`）、`lib/practice_engine.dart`、`lib/ui/player_screen.dart` |
 | 测试文档 | [测试-OPT04-校准和倒计时报数.md](测试-OPT04-校准和倒计时报数.md) |
