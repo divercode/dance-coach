@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 缺陷修复（Q1 是 OPT-07 带来的回归）+ 体验优化 |
 | 优先级 | **高**（Q1：反复练一两拍的难点动作时循环乱掉，先修） |
-| 状态 | 已完成（产品经理已验收 `6de8c7a`；收尾：并入集成分支 4311710 和 FEAT-05 / PR #48、提示合并、"二"按时念 `1fb066f`），代码 `f49bf59`（Q1、J1～J3）+ `b71a46a`（J4～J6）+ `1fb066f`，分支 `opt/opt08-short-loop-output`，PR #52 |
+| 状态 | 已完成（产品经理已验收 `6de8c7a`；收尾：并入集成分支 4311710 和 FEAT-05 / PR #48、提示合并、"二"按时念 `1fb066f`），代码 `f49bf59`（Q1、J1～J3）+ `b71a46a`（J4～J6）+ `1fb066f`，分支 `opt/opt08-short-loop-output`，PR #52；收尾版 `e81f171` 产品经理已验收（352 个测试全过），已合入集成分支 `integration/2026-12`，待真机 |
 | 来源 | 测试报告 OPT-07（PR #40，Q1）、OPT-07 文档评审（PR #36，J1～J6）、测试报告 OPT-05（PR #35，P1、P2），产品经理汇总，2026-12-10 |
 | 涉及代码 | `lib/practice_engine.dart`（`_maybeScheduleJump`、`_planAhead`、`_applyLoopSpeed`）、`lib/beat/metronome.dart`、`MainActivity.kt`（`audioOutput`、`outputLatency`）、`lib/beat/start_latency.dart`、`lib/beat/beat_grid.dart`（`outputLeads`） |
 | 测试文档 | [测试-OPT08-短段循环和输出设备.md](测试-OPT08-短段循环和输出设备.md) |
