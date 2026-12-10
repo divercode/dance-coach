@@ -9,6 +9,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../beat/beat_detect.dart';
+import '../beat/beat_detect_service.dart';
 import '../beat/beat_grid.dart';
 import '../beat/beat_widgets.dart';
 import '../beat/eights.dart';
@@ -378,7 +380,13 @@ class _PlayerScreenState extends State<PlayerScreen>
         _tapAlong = false;
         _controller = controller;
         _engine = engine;
-        _beat.load(saved?.beatGrid, legacy: saved?.beatGridLegacy ?? false);
+        _beat.load(
+          saved?.beatGrid,
+          legacy: saved?.beatGridLegacy ?? false,
+          detected: saved?.beatDetected,
+          autoConfidence: saved?.beatAuto,
+          reviewPrompted: saved?.beatReviewPrompted ?? false,
+        );
         _videoKey = key;
         _videoPath = path;
         _segments = segments;
@@ -387,6 +395,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         _savedSnapshot = _snapshot();
       });
       _applyMusicVolume();
+      // FEAT-04：没有网格、也没识别过的视频，后台自动识别一次。
+      if (_beat.grid == null && _beat.detected == null) _autoDetect();
       if (saved != null && !silent && (saved.a != null || saved.b != null)) {
         _toast('已恢复上次的 A/B 点和设置');
       } else if (saved?.mirrored == null && preMirrored && !silent) {
@@ -520,6 +530,10 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _toggleMetronome() {
     if (_beat.grid == null) {
+      if (_beat.detecting) {
+        _toast('正在识别节拍，稍等一下');
+        return;
+      }
       _toast('先设置节拍');
       _showSettings();
       return;
@@ -528,8 +542,77 @@ class _PlayerScreenState extends State<PlayerScreen>
     _beat.updateSettings(s.copyWith(enabled: !s.enabled));
     if (!s.enabled && _click.status == ClickStatus.failed) {
       _toast(ClickSound.failedMessage);
+    } else if (!s.enabled && _beat.needsReviewPrompt) {
+      // FEAT-04 2.3：可信度中的网格，第一次打开节拍器时提示核对。
+      _beat.markReviewPrompted();
+      _toast(
+        '节拍是自动识别的，建议核对：听报数，该念"一"的地方不是"一"，'
+        '就在设置里点"\'1\'不对？"改',
+        actionLabel: '去设置',
+        onAction: _showSettings,
+        long: true,
+      );
     } else {
       _toast(s.enabled ? '节拍器已关' : '节拍器已开');
+    }
+  }
+
+  // ------------------------------------------------------------ FEAT-04 自动识别节拍
+
+  int _detectSerial = 0;
+
+  /// 识别当前视频的节拍。[manual]：用户点了"自动识别"（已确认覆盖）。
+  ///
+  /// 可信度高 / 中：换成识别出的网格；低 / 失败：不动现在的网格，提示跟拍。
+  /// 结果按视频缓存，打开视频时不再自动识别。识别中换了视频就丢掉结果。
+  Future<void> _autoDetect({bool manual = false}) async {
+    final path = _videoPath;
+    final key = _videoKey;
+    if (path == null || key == null || _beat.detecting) return;
+    final serial = ++_detectSerial;
+    _beat.setDetecting(true);
+    String outcome;
+    BeatDetection? r;
+    try {
+      r = await BeatDetectService.detectVideo(path);
+      outcome = detectOutcome(r);
+    } catch (e) {
+      debugPrint('DanceCoach beat detect failed: $e');
+      outcome = 'error';
+    }
+    if (!mounted || serial != _detectSerial || key != _videoKey) return;
+    final grid = r?.grid;
+    // 识别期间用户自己跟拍设好了：自动打开视频时的识别不覆盖（RG-01）。
+    final keepUser = !manual && _beat.grid != null;
+    _beat.setDetected(outcome, grid: keepUser ? null : grid);
+    await _flushSave();
+    if (keepUser) return;
+    if (grid != null) {
+      final bpm = grid.bpm.toStringAsFixed(grid.bpm % 1 == 0 ? 0 : 1);
+      if (outcome == 'high') {
+        _toast(
+          '已自动识别节拍：$bpm BPM。"1"不对的话点这里调整',
+          actionLabel: '调整',
+          onAction: _showSettings,
+          long: true,
+        );
+      } else {
+        _toast(
+          '已自动识别节拍：$bpm BPM，建议核对',
+          actionLabel: '核对',
+          onAction: _showSettings,
+          long: true,
+        );
+      }
+    } else {
+      _toast(
+        manual && _beat.grid != null
+            ? '${detectFailMessage(outcome)}（已保留现在的节拍设置）'
+            : detectFailMessage(outcome),
+        actionLabel: '跟拍',
+        onAction: _startTapAlong,
+        long: true,
+      );
     }
   }
 
@@ -560,6 +643,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         bpm: _beat.grid?.bpm ?? engine.bpm,
         beatGrid: _beat.grid,
         beatGridLegacy: _beat.legacy,
+        beatDetected: _beat.detected,
+        beatAuto: _beat.autoConfidence,
+        beatReviewPrompted: _beat.reviewPrompted,
       ).toJson(),
     );
   }
@@ -590,11 +676,24 @@ class _PlayerScreenState extends State<PlayerScreen>
     _scheduleSave();
   }
 
-  void _toast(String message) {
+  void _toast(
+    String message, {
+    String? actionLabel,
+    VoidCallback? onAction,
+    bool long = false,
+  }) {
     if (!mounted) return;
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(message)));
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          duration: Duration(seconds: long ? 6 : 4),
+          action: actionLabel == null || onAction == null
+              ? null
+              : SnackBarAction(label: actionLabel, onPressed: onAction),
+        ),
+      );
   }
 
   // ------------------------------------------------------------ 段落
@@ -739,6 +838,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               Navigator.pop(context);
               _startTapAlong();
             },
+            onAutoDetect: () => _autoDetect(manual: true),
           ),
         ),
       ),

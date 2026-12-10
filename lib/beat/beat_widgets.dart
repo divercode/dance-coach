@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../practice_engine.dart';
 import '../skin/skin.dart';
+import 'beat_detect.dart';
 import 'beat_grid.dart';
 import 'calibrate.dart';
 import 'calibrate_video.dart';
@@ -285,12 +286,16 @@ class BeatSettingsSection extends StatelessWidget {
     required this.engine,
     required this.click,
     required this.onStartTapAlong,
+    required this.onAutoDetect,
   });
 
   final BeatController beat;
   final PracticeEngine engine;
   final ClickSound click;
   final VoidCallback onStartTapAlong;
+
+  /// FEAT-04：开始自动识别（已经确认过覆盖）。
+  final VoidCallback onAutoDetect;
 
   @override
   Widget build(BuildContext context) {
@@ -321,7 +326,7 @@ class BeatSettingsSection extends StatelessWidget {
             Expanded(
               child: Text(
                 grid == null
-                    ? '未设置'
+                    ? (beat.detecting ? '正在识别节拍…' : '未设置')
                     : 'BPM ${grid.bpm.toStringAsFixed(1)} · '
                           '${grid.beatsPerBar} 拍一组',
                 style: theme.textTheme.titleMedium,
@@ -332,18 +337,45 @@ class BeatSettingsSection extends StatelessWidget {
                 onPressed: () => beat.setGrid(null),
                 child: const Text('清除'),
               ),
-            const SizedBox(width: 4),
+          ],
+        ),
+        const SizedBox(height: 4),
+        Wrap(
+          spacing: 8,
+          runSpacing: 4,
+          children: [
             FilledButton.tonal(
               onPressed: onStartTapAlong,
               child: Text(grid == null ? '跟拍设置' : '重新跟拍'),
             ),
+            OutlinedButton(
+              onPressed: beat.detecting ? null : () => _autoDetect(context),
+              child: Text(beat.detecting ? '正在识别…' : '自动识别'),
+            ),
           ],
         ),
-        if (grid == null)
+        if (grid != null && beat.detecting)
+          _hint('正在重新识别节拍…', muted, theme),
+        if (grid == null && !beat.detecting && beat.detected != null)
+          _hint(detectFailMessage(beat.detected!), muted, theme)
+        else if (grid == null)
           _hint('播放时跟着音乐敲出拍子，就能打开节拍器、显示当前拍，按拍倒计时也会用它。', muted, theme)
+        else if (beat.autoConfidence == 'medium')
+          _hint(
+            '自动识别，建议核对：打开节拍器听报数，该念"一"的地方不是"一"，就用下面的"\'1\'不对？"改。',
+            theme.colorScheme.tertiary,
+            theme,
+          )
+        else if (beat.autoConfidence == 'high')
+          _hint('自动识别。"1"不对的话用下面的"\'1\'不对？"改。', muted, theme)
         else if (beat.legacy)
           _hint('拍子位置可能不准（旧版本只记了 BPM），建议重新跟拍。', muted, theme),
         if (grid != null) ...[
+          _row("'1'不对？", [
+            for (var k = 1; k <= grid.beatsPerBar; k++)
+              _digit(k, () => setGrid(moveOneTo(grid, k))),
+          ]),
+          _hint('播放时听报数：该念"一"的那一拍现在念几，就点几。', muted, theme),
           const SizedBox(height: 8),
           Wrap(
             spacing: 8,
@@ -562,6 +594,31 @@ class BeatSettingsSection extends StatelessWidget {
     );
   }
 
+  /// 已经有网格时先确认再覆盖（需求 2.1）。
+  Future<void> _autoDetect(BuildContext context) async {
+    if (beat.grid != null) {
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('重新自动识别？'),
+          content: const Text('识别出结果后会覆盖现在的节拍设置（BPM、"1"的位置）。没识别出来时保留现在的设置。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('识别'),
+            ),
+          ],
+        ),
+      );
+      if (ok != true) return;
+    }
+    onAutoDetect();
+  }
+
   Future<void> _editBpm(BuildContext context, BeatGrid grid) async {
     final controller = TextEditingController(text: grid.bpm.toStringAsFixed(1));
     final value = await showDialog<double>(
@@ -617,6 +674,19 @@ class BeatSettingsSection extends StatelessWidget {
           ),
         ),
       ],
+    ),
+  );
+
+  /// "'1'不对？"的数字按钮：窄一点，8 个一行放得下。
+  static Widget _digit(int k, VoidCallback onPressed) => SizedBox(
+    width: 34,
+    child: TextButton(
+      onPressed: onPressed,
+      style: TextButton.styleFrom(
+        minimumSize: const Size(34, 36),
+        padding: EdgeInsets.zero,
+      ),
+      child: Text('$k'),
     ),
   );
 
