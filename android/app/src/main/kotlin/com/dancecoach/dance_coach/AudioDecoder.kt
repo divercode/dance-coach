@@ -1,12 +1,16 @@
 package com.dancecoach.dance_coach
 
 import android.media.MediaCodec
+import android.media.MediaCodecList
+import android.os.Build
+import android.util.Log
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * FEAT-04：把视频里的声音解码成单声道、低采样率的 16 位 PCM（小端），交给 Dart 识别节拍。
@@ -19,18 +23,28 @@ import java.util.concurrent.Executors
  */
 object AudioDecoder {
     class NoAudio : Exception("视频里没有声音轨道")
+    class Cancelled : Exception("已取消")
+
+    /** 取消正在进行的解码（修订 V7）。 */
+    val cancelled = AtomicBoolean(false)
 
     /** 每段从起点往前多解一点再开始写，跳过解码器刚 seek 后的不稳定输出。 */
     private const val PRE_ROLL_US = 200_000L
 
-    fun decode(path: String, outRate: Int, maxSeconds: Int): ByteArray {
+    /**
+     * [onProgress] 在解码线程里调用，参数是 0～100。
+     */
+    fun decode(path: String, outRate: Int, maxSeconds: Int, onProgress: (Int) -> Unit = {}): ByteArray {
+        cancelled.set(false)
         val probe = MediaExtractor()
         val durationUs: Long
+        val shiftUs: Long
         try {
             probe.setDataSource(path)
             val track = audioTrack(probe) ?: throw NoAudio()
             val f = probe.getTrackFormat(track)
             durationUs = if (f.containsKey(MediaFormat.KEY_DURATION)) f.getLong(MediaFormat.KEY_DURATION) else -1L
+            shiftUs = priming(probe, f)
         } finally {
             probe.release()
         }
@@ -45,9 +59,21 @@ object AudioDecoder {
         } else {
             Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         }
+        val done = DoubleArray(parts)
+        var lastReported = -1
+        val report = { i: Int, frac: Double ->
+            synchronized(done) {
+                done[i] = frac
+                val pct = (done.sum() / parts * 100).toInt()
+                if (pct >= lastReported + 5) {
+                    lastReported = pct
+                    onProgress(pct)
+                }
+            }
+        }
         var written: Int
         if (parts == 1) {
-            written = decodeRange(path, 0, total, outRate, out)
+            written = decodeRange(path, 0, total, outRate, out, shiftUs) { report(0, it) }
         } else {
             val pool = Executors.newFixedThreadPool(parts)
             try {
@@ -55,10 +81,14 @@ object AudioDecoder {
                 val jobs = (0 until parts).map { i ->
                     val from = i * step
                     val to = if (i == parts - 1) total else (i + 1) * step
-                    pool.submit(Callable { decodeRange(path, from, to, outRate, out) })
+                    pool.submit(Callable { decodeRange(path, from, to, outRate, out, shiftUs) { report(i, it) } })
                 }
                 written = 0
-                for (j in jobs) written = maxOf(written, j.get())
+                try {
+                    for (j in jobs) written = maxOf(written, j.get())
+                } catch (e: java.util.concurrent.ExecutionException) {
+                    throw e.cause ?: e
+                }
             } finally {
                 pool.shutdown()
             }
@@ -68,6 +98,40 @@ object AudioDecoder {
         val bytes = ByteBuffer.allocate(n * 2).order(ByteOrder.LITTLE_ENDIAN)
         bytes.asShortBuffer().put(out, 0, n)
         return bytes.array()
+    }
+
+    /**
+     * 修订 V3：AAC 等编码开头有"前置填充"（encoder delay）。播放器（ExoPlayer）播放时会扣掉，
+     * 所以播放器的 0 秒对应解码出来的第 delay 个采样。MediaExtractor 按 edit list 把开头的时间戳
+     * 挪成负数时已经扣过了；没挪（第一帧时间戳 ≥ 0）而文件里标了 encoder-delay 时要自己扣。
+     * 返回还要自己扣掉的微秒数。
+     */
+    private fun priming(ex: MediaExtractor, f: MediaFormat): Long {
+        val delay = if (f.containsKey("encoder-delay")) f.getInteger("encoder-delay") else 0
+        val rate = f.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+        ex.selectTrack(audioTrack(ex) ?: return 0)
+        val first = ex.sampleTime
+        val shift = if (delay > 0 && first >= 0) delay * 1_000_000L / rate else 0L
+        Log.i("DanceCoach", "decodeAudio priming: encoder-delay=$delay rate=$rate firstPts=${first}us shift=${shift}us")
+        return shift
+    }
+
+    /** 修订 V8：优先用软件解码器，不和正在播放的视频抢硬件解码器。 */
+    private fun softwareDecoder(mime: String): MediaCodec {
+        for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
+            if (info.isEncoder || info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+            val sw = if (Build.VERSION.SDK_INT >= 29) {
+                info.isSoftwareOnly
+            } else {
+                info.name.startsWith("OMX.google.") || info.name.startsWith("c2.android.")
+            }
+            if (!sw) continue
+            try {
+                return MediaCodec.createByCodecName(info.name)
+            } catch (_: Exception) {
+            }
+        }
+        return MediaCodec.createDecoderByType(mime)
     }
 
     private fun audioTrack(ex: MediaExtractor): Int? {
@@ -81,7 +145,15 @@ object AudioDecoder {
      * 解码输出样本 [from, to) 这一段写进 [out]，返回写到的最大位置 + 1。
      * 输出位置按每个输出缓冲的时间戳算，几段拼起来时间是对的。
      */
-    private fun decodeRange(path: String, from: Int, to: Int, outRate: Int, out: ShortArray): Int {
+    private fun decodeRange(
+        path: String,
+        from: Int,
+        to: Int,
+        outRate: Int,
+        out: ShortArray,
+        shiftUs: Long,
+        progress: (Double) -> Unit,
+    ): Int {
         val extractor = MediaExtractor()
         extractor.setDataSource(path)
         val track = audioTrack(extractor) ?: run {
@@ -92,9 +164,9 @@ object AudioDecoder {
         val format = extractor.getTrackFormat(track)
         val startUs = from * 1_000_000L / outRate
         val endUs = to * 1_000_000L / outRate
-        if (from > 0) extractor.seekTo(maxOf(0L, startUs - PRE_ROLL_US), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+        if (from > 0) extractor.seekTo(maxOf(0L, startUs + shiftUs - PRE_ROLL_US), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
-        val codec = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
+        val codec = softwareDecoder(format.getString(MediaFormat.KEY_MIME)!!)
         codec.configure(format, null, null, 0)
         codec.start()
 
@@ -121,6 +193,7 @@ object AudioDecoder {
         var outputDone = false
         try {
             while (!outputDone) {
+                if (cancelled.get()) throw Cancelled()
                 // 能喂就一直喂（不等待），输出那边再短暂等一下。
                 while (!inputDone) {
                     val ii = codec.dequeueInputBuffer(0)
@@ -128,7 +201,7 @@ object AudioDecoder {
                     val buf = codec.getInputBuffer(ii)!!
                     val n = extractor.readSampleData(buf, 0)
                     val t = extractor.sampleTime
-                    if (n < 0 || t > endUs) {
+                    if (n < 0 || t > endUs + shiftUs) {
                         codec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inputDone = true
                     } else {
@@ -153,7 +226,7 @@ object AudioDecoder {
                         shorts.get(chunk, 0, n)
                         val frames = n / channels
                         // 这个缓冲第一个样本在输入里的位置（按时间戳）。
-                        val base = info.presentationTimeUs * inRate / 1_000_000L
+                        val base = (info.presentationTimeUs - shiftUs) * inRate / 1_000_000L
                         var p = 0
                         for (fi in 0 until frames) {
                             val o = ((base + fi) * outRate / inRate).toInt()
@@ -167,6 +240,7 @@ object AudioDecoder {
                             accN++
                         }
                         codec.releaseOutputBuffer(oi, false)
+                        if (cur > from) progress(((cur - from).toDouble() / (to - from)).coerceAtMost(1.0))
                         if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0 || cur >= to) outputDone = true
                     }
                 }

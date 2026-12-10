@@ -116,6 +116,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _sound.dispose();
     _metro.dispose();
     _click.dispose();
+    _detectSlowTimer?.cancel();
     _beat.removeListener(_onBeatChanged);
     _beat.dispose();
     _hideTimer?.cancel();
@@ -396,7 +397,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       });
       _applyMusicVolume();
       // FEAT-04：没有网格、也没识别过的视频，后台自动识别一次。
-      if (_beat.grid == null && _beat.detected == null) _autoDetect();
+      // 修订 V6：旧版本只存了 BPM 的网格（起拍点不可信）也识别，识别出来先问再替换。
+      if ((_beat.grid == null || _beat.legacy) && _beat.detected == null) {
+        _pendingDetect = null;
+        _autoDetect();
+      }
       if (saved != null && !silent && (saved.a != null || saved.b != null)) {
         _toast('已恢复上次的 A/B 点和设置');
       } else if (saved?.mirrored == null && preMirrored && !silent) {
@@ -493,6 +498,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _metro.cancelPrime();
     }
     if (engine.phase != PracticePhase.countdown) _cancelCountdown();
+    _checkPendingDetect();
     _updateClickActive();
     _scheduleSave();
   }
@@ -530,6 +536,10 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _toggleMetronome() {
     if (_beat.grid == null) {
+      if (_beat.detectPending) {
+        _toast('节拍已识别，这一遍练完（或暂停）后就能用');
+        return;
+      }
       if (_beat.detecting) {
         _toast('正在识别节拍，稍等一下');
         return;
@@ -560,6 +570,18 @@ class _PlayerScreenState extends State<PlayerScreen>
   // ------------------------------------------------------------ FEAT-04 自动识别节拍
 
   int _detectSerial = 0;
+  Timer? _detectSlowTimer;
+
+  /// 识别完了但正在练，先存着（修订 V4）。
+  ({String outcome, BeatGrid grid, bool manual, int loop})? _pendingDetect;
+
+  /// 正在练：播放、倒计时、休息。
+  bool get _practicing {
+    final p = _engine?.phase;
+    return p == PracticePhase.playing ||
+        p == PracticePhase.countdown ||
+        p == PracticePhase.resting;
+  }
 
   /// 识别当前视频的节拍。[manual]：用户点了"自动识别"（已确认覆盖）。
   ///
@@ -570,47 +592,138 @@ class _PlayerScreenState extends State<PlayerScreen>
     final key = _videoKey;
     if (path == null || key == null || _beat.detecting) return;
     final serial = ++_detectSerial;
+    _pendingDetect = null;
     _beat.setDetecting(true);
+    // 修订 V7：超过 5 秒显示进度、可以取消。
+    _detectSlowTimer?.cancel();
+    _detectSlowTimer = Timer(const Duration(seconds: 5), _beat.setDetectSlow);
     String outcome;
     BeatDetection? r;
     try {
-      r = await BeatDetectService.detectVideo(path);
+      r = await BeatDetectService.detectVideo(
+        path,
+        onProgress: (p) {
+          if (serial == _detectSerial) _beat.setDetectProgress(p);
+        },
+      );
       outcome = detectOutcome(r);
+    } on DecodeCancelled {
+      outcome = 'cancelled';
     } catch (e) {
       debugPrint('DanceCoach beat detect failed: $e');
       outcome = 'error';
     }
+    _detectSlowTimer?.cancel();
     if (!mounted || serial != _detectSerial || key != _videoKey) return;
     final grid = r?.grid;
-    // 识别期间用户自己跟拍设好了：自动打开视频时的识别不覆盖（RG-01）。
-    final keepUser = !manual && _beat.grid != null;
-    _beat.setDetected(outcome, grid: keepUser ? null : grid);
-    await _flushSave();
-    if (keepUser) return;
-    if (grid != null) {
-      final bpm = grid.bpm.toStringAsFixed(grid.bpm % 1 == 0 ? 0 : 1);
-      if (outcome == 'high') {
-        _toast(
-          '已自动识别节拍：$bpm BPM。"1"不对的话点这里调整',
-          actionLabel: '调整',
-          onAction: _showSettings,
-          long: true,
-        );
-      } else {
-        _toast(
-          '已自动识别节拍：$bpm BPM，建议核对',
-          actionLabel: '核对',
-          onAction: _showSettings,
-          long: true,
-        );
-      }
-    } else {
+    if (outcome == 'cancelled') {
+      _beat.setDetected(outcome);
+      await _flushSave();
+      _toast('已取消识别节拍');
+      return;
+    }
+    if (grid != null && _practicing) {
+      // 修订 V4：正在练时不打断，这一遍结束或停下后再用。
+      _pendingDetect = (
+        outcome: outcome,
+        grid: grid,
+        manual: manual,
+        loop: _engine?.loopIndex ?? 0,
+      );
+      _beat.setDetectPending(true);
+      return;
+    }
+    await _applyDetect(outcome, grid, manual: manual);
+  }
+
+  void _cancelDetect() {
+    if (!_beat.detecting) return;
+    BeatDetectService.cancel();
+  }
+
+  /// 正在练时挂起的识别结果：这一遍结束（换到下一遍）或停下、暂停时再用。
+  void _checkPendingDetect() {
+    final p = _pendingDetect;
+    final engine = _engine;
+    if (p == null || engine == null) return;
+    if (_practicing && engine.loopIndex == p.loop) return;
+    _pendingDetect = null;
+    _applyDetect(p.outcome, p.grid, manual: p.manual);
+  }
+
+  Future<void> _applyDetect(
+    String outcome,
+    BeatGrid? grid, {
+    required bool manual,
+  }) async {
+    final hadGrid = _beat.grid != null;
+    if (grid == null) {
+      _beat.setDetected(outcome);
+      await _flushSave();
+      // 自动识别旧数据（legacy）的网格没识别出来：不打扰，保留原来的。
+      if (!manual && hadGrid) return;
       _toast(
-        manual && _beat.grid != null
+        manual && hadGrid
             ? '${detectFailMessage(outcome)}（已保留现在的节拍设置）'
             : detectFailMessage(outcome),
         actionLabel: '跟拍',
         onAction: _startTapAlong,
+        long: true,
+      );
+      return;
+    }
+    final bpm = grid.bpm.toStringAsFixed(1);
+    if (!manual && hadGrid) {
+      if (!_beat.legacy) {
+        // 识别期间用户自己设好了网格：不覆盖（RG-01）。
+        _beat.setDetected(outcome);
+        await _flushSave();
+        return;
+      }
+      // 修订 V6：旧版本只存了 BPM 的网格，识别出来先问再替换。
+      final ok = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('已重新识别节拍'),
+          content: Text(
+            '识别出 $bpm BPM（原来是 ${_beat.grid!.bpm.toStringAsFixed(1)} BPM，'
+            '旧版本只记了速度，拍子位置可能不准）。替换原来的吗？',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('保留原来的'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('替换'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted) return;
+      if (ok != true) {
+        _beat.setDetected(outcome);
+        await _flushSave();
+        return;
+      }
+    }
+    final drilling = _engine?.drilling ?? false;
+    _beat.setDetected(outcome, grid: grid);
+    await _flushSave();
+    final restart = drilling ? '，从头开始' : '';
+    if (outcome == 'high') {
+      _toast(
+        '已自动识别节拍：$bpm BPM$restart。"1"不对的话点这里调整',
+        actionLabel: '调整',
+        onAction: _showSettings,
+        long: true,
+      );
+    } else {
+      _toast(
+        '已自动识别节拍：$bpm BPM，建议核对$restart',
+        actionLabel: '核对',
+        onAction: _showSettings,
         long: true,
       );
     }
@@ -839,6 +952,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               _startTapAlong();
             },
             onAutoDetect: () => _autoDetect(manual: true),
+            onCancelDetect: _cancelDetect,
           ),
         ),
       ),

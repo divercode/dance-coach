@@ -508,6 +508,7 @@ class BeatController extends ChangeNotifier {
     _autoConfidence = grid == null ? null : autoConfidence;
     _reviewPrompted = reviewPrompted;
     _detecting = false;
+    _detectPending = false;
     if (grid == null && _settings.enabled) {
       _settings = _settings.copyWith(enabled: false);
     }
@@ -522,9 +523,42 @@ class BeatController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 识别进度 0～100（修订 V7）。
+  int _detectProgress = 0;
+  int get detectProgress => _detectProgress;
+
+  /// 识别已经超过 5 秒：显示进度和"取消"（修订 V7）。
+  bool _detectSlow = false;
+  bool get detectSlow => _detectSlow;
+
+  /// 识别完了，但正在练，等这一遍结束或暂停后再用（修订 V4）。
+  bool _detectPending = false;
+  bool get detectPending => _detectPending;
+
   void setDetecting(bool v) {
     if (_detecting == v) return;
     _detecting = v;
+    _detectProgress = 0;
+    _detectSlow = false;
+    notifyListeners();
+  }
+
+  void setDetectProgress(int percent) {
+    if (!_detecting || percent == _detectProgress) return;
+    _detectProgress = percent;
+    notifyListeners();
+  }
+
+  void setDetectSlow() {
+    if (!_detecting || _detectSlow) return;
+    _detectSlow = true;
+    notifyListeners();
+  }
+
+  void setDetectPending(bool v) {
+    if (_detectPending == v) return;
+    _detectPending = v;
+    if (v) _detecting = false;
     notifyListeners();
   }
 
@@ -532,6 +566,7 @@ class BeatController extends ChangeNotifier {
   void setDetected(String outcome, {BeatGrid? grid}) {
     _detected = outcome;
     _detecting = false;
+    _detectPending = false;
     if (grid != null) {
       _grid = grid;
       _legacy = false;
