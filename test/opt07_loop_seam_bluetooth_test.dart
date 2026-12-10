@@ -272,9 +272,14 @@ void main() {
 
     test('第一次提示后记住，不再提示', () {
       const s = MetronomeSettings();
-      final shown = s.copyWith(btPromptShown: true);
+      // FEAT-05 2.4 起按输出方式记（promptedOutputs）；OPT-07 存的 btPromptShown 读回来还算数。
+      final shown = s.copyWith(promptedOutputs: {bt});
       expect(MetronomeSettings.fromJson(shown.toJson()).btPromptShown, isTrue);
       expect(MetronomeSettings.fromJson(s.toJson()).btPromptShown, isFalse);
+      expect(
+        MetronomeSettings.fromJson(const {'btPromptShown': true}).btPromptShown,
+        isTrue,
+      );
     });
 
     test('校准滑块：蓝牙上限 500，外放 200', () {

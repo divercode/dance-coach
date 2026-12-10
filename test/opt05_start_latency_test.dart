@@ -83,7 +83,8 @@ void main() {
     test('起播和跳回分开记', () {
       final m = StartLatencyModel();
       m.record(speaker, StartKind.resume, 150);
-      expect(m.estimateMs(speaker, StartKind.seek), 100);
+      // FEAT-05 3.2：跳回还没有样本时用起播的估计值作种子（原来是默认 100ms）。
+      expect(m.estimateMs(speaker, StartKind.seek), 150);
       m.record(speaker, StartKind.seek, 30);
       expect(m.estimateMs(speaker, StartKind.resume), 150);
       expect(m.estimateMs(speaker, StartKind.seek), 30);
