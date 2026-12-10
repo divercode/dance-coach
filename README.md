@@ -92,7 +92,7 @@ v0.1.0 的"节拍器打开后听不到声音"已在 v0.2.0 修正（`bf62998` �
 | `assets/fonts/` | 站酷黄油体（舞台、漫画）和站酷快乐体（糖果），OFL 授权；两套字体让安装包大了约 10MB，以后可以只保留用到的字 |
 | `assets/voice/` | 节拍器报数素材（“一”～“八”和重音版“一”“五”），espeak-ng 合成，约 73KB；`onsets.json` 是每个字的听感起点；来源、授权和真人录音规范见目录里的 `README.txt` |
 | `lib/ui/` | 界面：播放页（A/B 吸附、按拍微调、分解练习进度、报数倒计时）、时间轴（拍子刻度、当前步高亮）、设置面板、B 站下载页 |
-| `test/` | 单元测试：练习引擎、节拍网格和节拍器、按八拍练习（`feat03_eights_test.dart`）、循环起点第一拍（`opt03_first_beat_test.dart`，引擎和节拍器连起来用假时钟模拟）、校准和倒计时报数（`opt04_calibrate_countdown_test.dart`）、起播延迟和参考声（`opt05_start_latency_test.dart`）、循环接缝和蓝牙（`opt07_loop_seam_bluetooth_test.dart`）、麦克风自动校准（`feat05_mic_calibrate_test.dart` 用合成录音，`feat05_countdown_seed_test.dart` 蓝牙倒计时、第一次跳回、校准流程和对话框）、自动识别节拍（`feat04_beat_detect_test.dart` 用合成音频，`feat04_auto_beat_state_test.dart` 缓存、来源、待生效和取消，`opt06_beat_eval_test.dart` 测试集评估，`opt09_beat_speech_test.dart` 有讲解的视频和"1"没把握）、对比时间换算、本地存储、B 站链接解析 |
+| `test/` | 单元测试：练习引擎、节拍网格和节拍器、按八拍练习（`feat03_eights_test.dart`）、循环起点第一拍（`opt03_first_beat_test.dart`，引擎和节拍器连起来用假时钟模拟）、校准和倒计时报数（`opt04_calibrate_countdown_test.dart`）、起播延迟和参考声（`opt05_start_latency_test.dart`）、循环接缝和蓝牙（`opt07_loop_seam_bluetooth_test.dart`）、麦克风自动校准（`feat05_mic_calibrate_test.dart` 用合成录音，`feat05_countdown_seed_test.dart` 蓝牙倒计时、第一次跳回、校准流程和对话框）、自动识别节拍（`feat04_beat_detect_test.dart` 用合成音频，`feat04_auto_beat_state_test.dart` 缓存、来源、待生效和取消，`opt06_beat_eval_test.dart` 测试集评估，`opt06_detect_delay_test.dart` 播放中识别前的等待，`opt09_beat_speech_test.dart` 有讲解的视频和"1"没把握）、对比时间换算、本地存储、B 站链接解析 |
 
 ## 文档
 

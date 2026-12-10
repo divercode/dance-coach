@@ -83,6 +83,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   final StartLatencyTracker _latency = StartLatencyTracker.instance;
   PracticePhase? _lastPhase;
 
+  /// 最近一次开始播放（进入播放、倒计时、休息）到现在多久；没在播放时停着（OPT-06 TC-09）。
+  final Stopwatch _sincePlayStart = Stopwatch();
+
   /// 当前发声方式、当前输出方式（外放 / 有线 / 蓝牙）的声音提前量（OPT-07 3.2）。
   /// 每帧现取：插拔耳机、连上蓝牙后，下一拍起就用新方式的值。
   int get _leadMs => _latency.leadFor(_beat.settings, _click.engine);
@@ -588,6 +591,13 @@ class _PlayerScreenState extends State<PlayerScreen>
       _latency.refreshOutput();
       // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
       if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
+      if (!_practicing) {
+        _sincePlayStart
+          ..stop()
+          ..reset();
+      } else if (!_sincePlayStart.isRunning) {
+        _sincePlayStart.start();
+      }
     }
     // 暂停、倒计时、休息时不响，已经排好的那一声也取消。
     if (engine.phase != PracticePhase.playing) _metro.reset();
@@ -722,7 +732,10 @@ class _PlayerScreenState extends State<PlayerScreen>
       r = await BeatDetectService.detectVideo(
         path,
         playing: _practicing,
-        delay: _practicing ? kDetectStartDelay : delay,
+        // 打开视频时照旧等 1.5 秒；播放中开始的，已经播放 1.5 秒以上就不等，否则等剩下的。
+        delay: _practicing
+            ? _maxDuration(delay, playingDetectDelay(_sincePlayStart.elapsed))
+            : delay,
         onProgress: (p) {
           if (serial == _detectSerial) _beat.setDetectProgress(p);
         },
@@ -770,6 +783,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     await _applyDetect(outcome, grid, oneUnsure: oneUnsure, manual: manual);
   }
+
+  static Duration _maxDuration(Duration a, Duration b) => a > b ? a : b;
 
   void _cancelDetect() {
     if (!_beat.detecting) return;

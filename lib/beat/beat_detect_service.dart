@@ -14,6 +14,14 @@ Future<BeatDetection> _analyze(Uint8List bytes) =>
 /// 播放时、刚打开视频时识别，先等这么久再开始解码（OPT-06 TC-09：开头播放器最忙）。
 const Duration kDetectStartDelay = Duration(milliseconds: 1500);
 
+/// 播放中开始识别要先等多久（OPT-06 TC-09）。[sincePlayStart]：离最近一次开始播放多久，
+/// 没在播放传 null（不等）。已经播放了 [kDetectStartDelay] 以上就不等，否则只等剩下的时间。
+Duration playingDetectDelay(Duration? sincePlayStart) {
+  if (sincePlayStart == null) return Duration.zero;
+  final left = kDetectStartDelay - sincePlayStart;
+  return left.isNegative ? Duration.zero : left;
+}
+
 class BeatDetectService {
   static bool _cancelled = false;
 
@@ -22,7 +30,7 @@ class BeatDetectService {
   /// [onProgress]：0～100（解码占 90%，分析占最后 10%）。
   /// [playing]：视频正在播放（OPT-06 TC-09）：少开几段（6 核及以上 2 段，否则 1 段）；中途开始播放时
   /// 多开的几段改成按顺序解（见 [setPlaying]）。[delay]：先等一下再开始解码（刚打开视频、
-  /// 正在播放时用 [kDetectStartDelay]），不和播放器抢开头那几秒。
+  /// 刚开始播放时用 [kDetectStartDelay]、[playingDetectDelay]），不和播放器抢开头那几秒。
   static Future<BeatDetection> detectVideo(
     String path, {
     bool playing = false,
