@@ -440,6 +440,9 @@ class MainActivity : FlutterActivity() {
             val aDelay = if (aFormat.containsKey("encoder-delay")) aFormat.getInteger("encoder-delay") else 0
             val aRate = if (aFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) aFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE) else 0
             val aShiftUs = if (aDelay > 0 && aRate > 0 && a.sampleTime >= 0) aDelay * 1_000_000L / aRate else 0L
+            // 视频帧也可能是负时间（带 B 帧、按 edit list 挪过的 H.264）。视频帧不能丢（丢了整个 GOP 会花），
+            // 这时音视频一起往后挪到 ≥ 0，音频挪完还是负的照旧丢掉。
+            val vShiftUs = maxOf(0L, -minVideoPts(videoPath))
 
             val size = maxOf(
                 inputSize(vFormat, 4 * 1024 * 1024),
@@ -453,8 +456,8 @@ class MainActivity : FlutterActivity() {
             var droppedVideo = 0
             // 按时间交错写入，播放器读起来更顺。
             while (!vDone || !aDone) {
-                val vt = if (vDone) Long.MAX_VALUE else v.sampleTime
-                val at = if (aDone) Long.MAX_VALUE else a.sampleTime - aShiftUs
+                val vt = if (vDone) Long.MAX_VALUE else v.sampleTime + vShiftUs
+                val at = if (aDone) Long.MAX_VALUE else a.sampleTime - aShiftUs + vShiftUs
                 // 读完用 sampleTrackIndex 判断：时间戳可以是负的（OPT-06：音频按 edit list
                 // 扣掉前置填充后开头几帧是负时间），不能当成"读完了"，否则整条音轨被丢掉。
                 if (!vDone && v.sampleTrackIndex < 0) { vDone = true; continue }
@@ -471,8 +474,9 @@ class MainActivity : FlutterActivity() {
                 info.size = n
                 val pts = if (useVideo) vt else at
                 if (pts < 0) {
-                    // 旧版安卓的 MediaMuxer 遇到负时间戳会抛 IllegalArgumentException。负的只有音频开头的
-                    // 前置填充（播放时本来就扣掉），直接丢掉；视频时间不动，音画同步不变。
+                    // 旧版安卓的 MediaMuxer 遇到负时间戳会抛 IllegalArgumentException。负的音频是开头的
+                    // 前置填充（播放时本来就扣掉），直接丢掉。视频已经整体挪过，正常不会再有负的
+                    // （只看了开头 300 帧找最小时间戳，万一后面还有更小的才会走到这里）。
                     if (!useVideo) droppedAudio++ else droppedVideo++
                     ex.advance()
                     continue
@@ -484,9 +488,7 @@ class MainActivity : FlutterActivity() {
                 ex.advance()
             }
             m.stop()
-            if (droppedAudio + droppedVideo > 0) {
-                Log.i(TAG, "mux dropped negative-pts samples: audio=$droppedAudio video=$droppedVideo shift=${aShiftUs}us")
-            }
+            Log.i(TAG, "mux dropped negative-pts samples: audio=$droppedAudio video=$droppedVideo audioShift=${aShiftUs}us videoShift=${vShiftUs}us")
         } finally {
             try { muxer?.release() } catch (_: Exception) {}
             v.release()
@@ -495,6 +497,24 @@ class MainActivity : FlutterActivity() {
         val out = File(outPath)
         out.delete()
         if (!tmp.renameTo(out)) throw IllegalStateException("无法保存合并后的文件")
+    }
+
+    /** 视频开头 300 帧里最小的时间戳（带 B 帧时第一帧不一定最小）。 */
+    private fun minVideoPts(path: String): Long {
+        val ex = MediaExtractor()
+        try {
+            ex.setDataSource(path)
+            selectTrack(ex, "video/")
+            var min = Long.MAX_VALUE
+            for (i in 0 until 300) {
+                if (ex.sampleTrackIndex < 0) break
+                min = minOf(min, ex.sampleTime)
+                if (!ex.advance()) break
+            }
+            return if (min == Long.MAX_VALUE) 0L else min
+        } finally {
+            ex.release()
+        }
     }
 
     private fun selectTrack(ex: MediaExtractor, prefix: String): Int {

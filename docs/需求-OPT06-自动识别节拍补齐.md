@@ -118,6 +118,7 @@
 
 **旧版安卓合并失败（B 站下载）**：`mux` 把 MediaExtractor 给的负时间戳直接写进 MediaMuxer。在 Android 10 模拟器上确认，旧版 MediaMuxer 遇到负时间戳会抛 `IllegalArgumentException: bufferInfo must specify a valid buffer offset, size and presentation time`。
 
-- 时间戳 < 0 的采样直接丢掉。负的只有音频开头的前置填充，播放时本来就会扣掉，视频的时间不动；
+- 音频时间戳 < 0 的采样直接丢掉：负的是音频开头的前置填充，播放时本来就会扣掉；
+- 视频帧不丢（丢了整个 GOP 会花）。合并前先看视频开头 300 帧的最小时间戳，是负的（带 B 帧、按 edit list 挪过的 H.264 可能这样）就把音视频一起往后挪到 ≥ 0，音频挪完还是负的照旧丢掉。日志 `mux dropped negative-pts samples` 记下丢了几帧、挪了多少；
 - 另外发现旧版（Android 10）的 MediaExtractor **不按 edit list 挪时间**：音频从 0 开始，文件里只标了 `encoder-delay`。这样合并出来的视频，声音比画面晚一个前置填充（约 43ms），识别的第一拍也晚 39ms。现在合并时，读到 `encoder-delay`、第一帧又不是负时间，就把音频时间戳往前挪这么多，再丢掉负的部分。新旧安卓合并出来的结果一样：真正的声音从 0 开始；
 - 丢掉的是前置填充所在的整帧（AAC 一帧约 21ms），最后一帧里有几个真实采样也一起丢掉，对识别和播放没有影响。
