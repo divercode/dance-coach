@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 体验优化 |
 | 优先级 | 高（FEAT-03 默认把 A/B 吸附到"1"，这里的问题会在每一遍循环开头出现） |
-| 状态 | 已完成（提交 待填，开发者agent，2026-12-10） |
+| 状态 | 已完成（提交 `6a9b0ff`，开发者agent，2026-12-10） |
 | 来源 | 产品经理对 OPT-02（`8232e9a`，PR #13）的只读验收，2026-12-09 |
 | 涉及代码 | `lib/beat/metronome.dart`（`MetronomeDriver`）、`lib/practice_engine.dart`（开始播放、AB 跳回、倒计时结束）、`tool/voice/process.dart` |
 | 测试文档 | [测试-OPT03-循环起点第一拍.md](测试-OPT03-循环起点第一拍.md) |
