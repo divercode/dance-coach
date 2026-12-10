@@ -237,7 +237,12 @@ class CalibrationSession {
       final rec = await mic.stop();
       recording = false;
       if (!_running) return null;
-      return analyzeMicRecording(rec.pcm, rec.rate);
+      // 量程保护：偏差差一个周期也说得通（两种结果都在提前量范围里）时判失败。
+      return analyzeMicRecording(
+        rec.pcm,
+        rec.rate,
+        leadRange: (auto.leadMs, kCalibrateMinMs, maxMs),
+      );
     } finally {
       if (recording) await mic.stop().catchError((Object _) => _emptyRecording);
       _auto = null;

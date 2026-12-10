@@ -972,6 +972,9 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
 
   /// 没量出来时的提示（需求 2.1、2.3）。不写入任何值。
   String _micFailText(MicResult r) {
+    if (r.failure == MicFailure.outOfRange) {
+      return '偏差太大，先用"听两声对齐"粗调再自动校准。';
+    }
     if (r.failure == MicFailure.tooFew && _output != AudioOutput.speaker) {
       return '没录到节拍器的声音。戴耳机时麦克风听不到耳机里的声音：把耳机贴近手机麦克风再试，'
           '或者用下面的"听两声对齐"。';

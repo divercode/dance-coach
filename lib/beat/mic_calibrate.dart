@@ -44,13 +44,17 @@ Duration get kMicRecordFor =>
 
 /// 录音里找到的一下声音。
 class MicHit {
-  const MicHit(this.ms, this.high);
+  const MicHit(this.ms, this.high, [this.highAround = 0]);
 
   /// 起音时刻（毫秒，从录音开头算）。
   final double ms;
 
   /// 高频（1kHz 以上）能量占的比例：节拍器的"嗒"高，参考声的"笃"低。
   final double high;
+
+  /// 起音前 [_aroundBeforeMs]、后 [_aroundAfterMs] 毫秒里高频能量占的比例。"嗒"和参考声挨得太近
+  /// （偏差超出量程）、被当成同一下时，"笃"的这个值会明显变高（量程保护）。
+  final double highAround;
 
   @override
   String toString() =>
@@ -64,6 +68,10 @@ enum MicFailure {
 
   /// 偏差忽大忽小（环境太吵）。
   unstable,
+
+  /// 偏差超出量程（[kMicMinOffsetMs]～[kMicMaxOffsetMs]）：现在的提前量差得太多，"嗒"可能
+  /// 配到了相邻那一下参考声，量出来的值不可信。先用"听两声对齐"粗调再自动校准。
+  outOfRange,
 }
 
 /// 一次自动校准的分析结果。
@@ -176,6 +184,14 @@ Float64List _envelope(Float64List x, int block) {
   return e;
 }
 
+/// [MicHit.highAround] 的窗口：起音前后各多少毫秒（比合并两下的 [_minGapMs] 宽）。
+const double _aroundBeforeMs = 80;
+const double _aroundAfterMs = 120;
+
+/// 参考声那一团的 [MicHit.highAround] 中位数超过它，就是"嗒"被盖在参考声里了。
+/// 纯参考声约 0.03，"嗒"挨着参考声时 0.1 以上。
+const double _mergedHigh = 0.08;
+
 /// 判断"涨起来"时往回比的毫秒数。
 const int _rise = 5;
 
@@ -260,7 +276,24 @@ List<MicHit> findMicHits(Float32List pcm, int rate) {
       eh += hi[i] * hi[i];
       el += lo[i] * lo[i];
     }
-    hits.add(MicHit(ms, eh + el > 0 ? eh / (eh + el) : 0));
+    // 前后宽一点的窗口里高频的比例（量程保护：被"笃"盖住的"嗒"）。
+    final w0 = ((ms - _aroundBeforeMs) * rate / 1000).floor().clamp(
+      0,
+      x.length,
+    );
+    final w1 = ((ms + _aroundAfterMs) * rate / 1000).floor().clamp(0, x.length);
+    var wh = 0.0, wl = 0.0;
+    for (var i = w0; i < w1; i++) {
+      wh += hi[i] * hi[i];
+      wl += lo[i] * lo[i];
+    }
+    hits.add(
+      MicHit(
+        ms,
+        eh + el > 0 ? eh / (eh + el) : 0,
+        wh + wl > 0 ? wh / (wh + wl) : 0,
+      ),
+    );
     lastPeak = p;
     // 这一下的余音里不再找：至少隔 gap 毫秒。
     b = math.max(p + 1, o + gap);
@@ -271,15 +304,21 @@ List<MicHit> findMicHits(Float32List pcm, int rate) {
 // ---------------------------------------------------------------- 分析
 
 /// 分析一次自动校准的录音：参考声每 [period] 一下，"嗒"排在每下之后 [clickOffset]。
+///
+/// [leadRange]（当前提前量, 下限, 上限）：给了时再做一层量程保护。参考声、"嗒"都按周期重复，
+/// 偏差差整整一个周期（600ms）在录音里看起来一样；量出的偏差 ± 一个周期算出来的提前量也在
+/// 范围里时，分不清是哪一个，判失败（[MicFailure.outOfRange]）。
 MicResult analyzeMicRecording(
   Float32List pcm,
   int rate, {
   Duration period = kReferencePeriod,
   Duration clickOffset = kMicClickOffset,
+  (int, int, int)? leadRange,
 }) => analyzeMicHits(
   findMicHits(pcm, rate),
   period: period,
   clickOffset: clickOffset,
+  leadRange: leadRange,
 );
 
 /// 按找到的声音算偏差（见 [analyzeMicRecording]）。
@@ -287,6 +326,7 @@ MicResult analyzeMicHits(
   List<MicHit> hits, {
   Duration period = kReferencePeriod,
   Duration clickOffset = kMicClickOffset,
+  (int, int, int)? leadRange,
 }) {
   final p = period.inMicroseconds / 1000;
   MicResult fail(MicFailure f, {int valid = 0, double iqr = 0}) =>
@@ -320,7 +360,14 @@ MicResult analyzeMicHits(
     for (final i in all)
       if (!a.contains(i)) i,
   ]);
-  if (a.length < 3 || b.length < 3) return fail(MicFailure.tooFew);
+  if (a.length < 3 || b.length < 3) {
+    // 只聚出参考声一团、但它周围高频很多："嗒"贴着参考声（偏差超出量程），被当成了同一下。
+    final around = [for (final i in a) hits[i].highAround]..sort();
+    if (a.length >= kMicMinValid && _quantile(around, 0.5) > _mergedHigh) {
+      return fail(MicFailure.outOfRange);
+    }
+    return fail(MicFailure.tooFew);
+  }
   double meanHigh(List<int> g) =>
       g.map((i) => hits[i].high).reduce((x, y) => x + y) / g.length;
   final refIdx = meanHigh(a) <= meanHigh(b) ? a : b;
@@ -358,8 +405,30 @@ MicResult analyzeMicHits(
   if (iqr > kMicMaxIqrMs) {
     return fail(MicFailure.unstable, valid: devs.length, iqr: iqr);
   }
+  // 量程保护：折叠窗口比量程宽（周期 600ms，窗口 −140～+460），落在 +340 以外的、或者
+  // 一半以上的"嗒"不在量程里（贴着边缘、配到了相邻那一下参考声），都判失败，不给值。
+  final median = _quantile(sorted, 0.5);
+  const tol = 5.0; // 抖动余量
+  final inRange = devs
+      .where((d) => d >= kMicMinOffsetMs - tol && d <= kMicMaxOffsetMs + tol)
+      .length;
+  if (median < kMicMinOffsetMs - tol ||
+      median > kMicMaxOffsetMs + tol ||
+      inRange * 2 < devs.length) {
+    return fail(MicFailure.outOfRange, valid: devs.length, iqr: iqr);
+  }
+  // 差一个周期也说得通：分不清，判失败。
+  if (leadRange != null) {
+    final (current, lo, hi) = leadRange;
+    for (final shift in [-p, p]) {
+      final other = current + median + shift;
+      if (other >= lo - tol && other <= hi + tol) {
+        return fail(MicFailure.outOfRange, valid: devs.length, iqr: iqr);
+      }
+    }
+  }
   return MicResult(
-    offsetMs: _quantile(sorted, 0.5),
+    offsetMs: median,
     valid: devs.length,
     iqrMs: iqr,
     hits: hits,
