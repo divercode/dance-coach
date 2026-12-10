@@ -91,7 +91,8 @@ class FakePlayer implements PlayerPort {
 }
 
 /// 120 BPM：一拍 0.5 秒，一个八拍 4 秒；"1"在 0、4、8、12……秒。
-const grid = BeatGrid(bpm: 120);
+const o3Grid = BeatGrid(bpm: 120);
+const grid = o3Grid;
 
 class Sim {
   Sim(
@@ -102,12 +103,15 @@ class Sim {
     this.leadMs = 0,
     bool preRoll = true,
     this.frame = const Duration(milliseconds: 10),
+    this.grid = o3Grid,
   }) {
     settings = MetronomeSettings(enabled: true, soundLeadMs: leadMs);
     driver = MetronomeDriver((level, _, n) {
       heard.add((now + onsetOf(n, level) + ms(leadMs), n));
     }, soundLead: onsetOf);
     engine = PracticeEngine(player, config: config, clock: () => now);
+    // 和界面一样：这一遍开头的"一"还没响时引擎不排下一次跳回（OPT-08 2.1）。
+    engine.firstBeatPending = driver.primePendingFor;
     engine.setGrid(grid);
     engine.addListener(() {
       final p = engine.phase;
@@ -142,6 +146,7 @@ class Sim {
   }
 
   final FakeAsync async;
+  final BeatGrid grid;
   final int leadMs;
   final Duration frame;
   late final MetronomeSettings settings;

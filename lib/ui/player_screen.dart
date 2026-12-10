@@ -423,6 +423,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       engine.onCountTick = (remaining) => _onCountTick(engine, remaining);
       engine.onNotice = _toast;
       engine.preRoll = _preRoll;
+      // 这一遍开头的"一"还没响时不排下一次跳回（OPT-08 2.1）。
+      engine.firstBeatPending = _metro.primePendingFor;
       // 起播延迟补偿（OPT-05）：按当前输出方式的估计值补偿，每次起播量一次记下来。
       engine.startLatency = _latency.estimate;
       engine.onStartLatency = _latency.record;
