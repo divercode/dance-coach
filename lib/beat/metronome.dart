@@ -490,7 +490,8 @@ class BeatController extends ChangeNotifier {
   String? _detected;
   String? get detected => _detected;
 
-  /// 当前网格是自动识别出来、用户还没改过的：可信度 `high` / `medium`。否则 null。
+  /// 当前网格是自动识别出来、用户还没改过的：可信度 `high` / `medium`，
+  /// 或 `oneUnsure`（可信度高但"1"没把握，OPT-09 K2）。否则 null。
   String? _autoConfidence;
   String? get autoConfidence => _autoConfidence;
 
@@ -502,9 +503,15 @@ class BeatController extends ChangeNotifier {
   bool _detecting = false;
   bool get detecting => _detecting;
 
-  /// 可信度中、还没提示过核对：第一次打开节拍器时要提示（需求 2.3）。
+  /// 可信度中（或"1"没把握）、还没提示过核对：第一次打开节拍器时要提示（需求 2.3、OPT-09 K2）。
   bool get needsReviewPrompt =>
-      _grid != null && _autoConfidence == 'medium' && !_reviewPrompted;
+      _grid != null &&
+      (_autoConfidence == 'medium' || _autoConfidence == 'oneUnsure') &&
+      !_reviewPrompted;
+
+  /// 连续解码出错的次数（OPT-09 K3）。
+  int _detectErrors = 0;
+  int get detectErrors => _detectErrors;
 
   /// 换视频时调用。新视频没有网格时自动关掉节拍器。
   void load(
@@ -513,12 +520,14 @@ class BeatController extends ChangeNotifier {
     String? detected,
     String? autoConfidence,
     bool reviewPrompted = false,
+    int detectErrors = 0,
   }) {
     _grid = grid;
     _legacy = grid != null && legacy;
     _detected = detected;
     _autoConfidence = grid == null ? null : autoConfidence;
     _reviewPrompted = reviewPrompted;
+    _detectErrors = detectErrors;
     _detecting = false;
     _detectPending = false;
     if (grid == null && _settings.enabled) {
@@ -575,17 +584,29 @@ class BeatController extends ChangeNotifier {
   }
 
   /// 记下识别结果 [outcome]；[grid] 不为 null 时（可信度高 / 中）换成自动识别的网格。
-  void setDetected(String outcome, {BeatGrid? grid}) {
+  /// [oneUnsure]："1"猜得没把握，可信度高也按"建议核对"提示（OPT-09 K2）。
+  void setDetected(String outcome, {BeatGrid? grid, bool oneUnsure = false}) {
     _detected = outcome;
     _detecting = false;
     _detectPending = false;
+    if (outcome != 'error') _detectErrors = 0;
     if (grid != null) {
       _grid = grid;
       _legacy = false;
-      _autoConfidence = outcome;
+      _autoConfidence = outcome == 'high' && oneUnsure ? 'oneUnsure' : outcome;
       _reviewPrompted = false;
     }
     notifyListeners();
+  }
+
+  /// 解码出错一次（OPT-09 K3）：不记成"识别过"，返回连续出错的次数。
+  /// 到 [kDetectMaxErrors] 次时调用方再用 [setDetected] 记下 `error`，以后不再自动识别。
+  int recordDetectError() {
+    _detectErrors++;
+    _detecting = false;
+    _detectPending = false;
+    notifyListeners();
+    return _detectErrors;
   }
 
   void markReviewPrompted() {

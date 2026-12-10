@@ -395,6 +395,12 @@ class BeatSettingsSection extends StatelessWidget {
             theme.colorScheme.tertiary,
             theme,
           )
+        else if (beat.autoConfidence == 'oneUnsure')
+          _hint(
+            '自动识别，"1"可能不对：播放时听一下报数，不对就用下面的"\'1\'不对？"改。',
+            theme.colorScheme.tertiary,
+            theme,
+          )
         else if (beat.autoConfidence == 'high')
           _hint('自动识别。"1"不对的话用下面的"\'1\'不对？"改。', muted, theme)
         else if (beat.legacy)

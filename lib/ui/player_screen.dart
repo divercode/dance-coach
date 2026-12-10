@@ -463,6 +463,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           detected: saved?.beatDetected,
           autoConfidence: saved?.beatAuto,
           reviewPrompted: saved?.beatReviewPrompted ?? false,
+          detectErrors: saved?.beatDetectErrors ?? 0,
         );
         _videoKey = key;
         _videoPath = path;
@@ -674,7 +675,8 @@ class _PlayerScreenState extends State<PlayerScreen>
   Timer? _detectSlowTimer;
 
   /// 识别完了但正在练，先存着（修订 V4）。
-  ({String outcome, BeatGrid grid, bool manual, int loop})? _pendingDetect;
+  ({String outcome, BeatGrid grid, bool oneUnsure, bool manual, int loop})?
+  _pendingDetect;
 
   /// 正在练：播放、倒计时、休息。
   bool get _practicing {
@@ -723,18 +725,32 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast('已取消识别节拍，可以在设置里点"自动识别"重新识别');
       return;
     }
+    if (outcome == 'error' && _beat.recordDetectError() < kDetectMaxErrors) {
+      // OPT-09 K3：偶发的解码错误不记成"识别过"，下次打开再试；连续出错 3 次才停。
+      await _flushSave();
+      if (!manual && _beat.grid != null) return;
+      _toast(
+        detectFailMessage(outcome),
+        actionLabel: '跟拍',
+        onAction: _startTapAlong,
+        long: true,
+      );
+      return;
+    }
+    final oneUnsure = r != null && !r.downbeatSure;
     if (grid != null && _practicing) {
       // 修订 V4：正在练时不打断，这一遍结束或停下后再用。
       _pendingDetect = (
         outcome: outcome,
         grid: grid,
+        oneUnsure: oneUnsure,
         manual: manual,
         loop: _engine?.loopIndex ?? 0,
       );
       _beat.setDetectPending(true);
       return;
     }
-    await _applyDetect(outcome, grid, manual: manual);
+    await _applyDetect(outcome, grid, oneUnsure: oneUnsure, manual: manual);
   }
 
   void _cancelDetect() {
@@ -749,12 +765,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (p == null || engine == null) return;
     if (_practicing && engine.loopIndex == p.loop) return;
     _pendingDetect = null;
-    _applyDetect(p.outcome, p.grid, manual: p.manual);
+    _applyDetect(p.outcome, p.grid, oneUnsure: p.oneUnsure, manual: p.manual);
   }
 
   Future<void> _applyDetect(
     String outcome,
     BeatGrid? grid, {
+    bool oneUnsure = false,
     required bool manual,
   }) async {
     final hadGrid = _beat.grid != null;
@@ -810,20 +827,29 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
     }
     final drilling = _engine?.drilling ?? false;
-    _beat.setDetected(outcome, grid: grid);
+    _beat.setDetected(outcome, grid: grid, oneUnsure: oneUnsure);
     await _flushSave();
+    // OPT-09 K2：可信度高但"1"没把握，按"建议核对"提示。
+    final review = outcome != 'high' || oneUnsure;
     if (drilling) {
       // OPT-06 G2：分解练习回到第一步（引擎的"节拍改了"那句被这句换掉）。
       _toast(
         '已自动识别节拍，从头开始',
-        actionLabel: outcome == 'high' ? '调整' : '核对',
+        actionLabel: review ? '核对' : '调整',
+        onAction: _showSettings,
+        long: true,
+      );
+    } else if (!review) {
+      _toast(
+        '已自动识别节拍：$bpm BPM。"1"不对的话点这里调整',
+        actionLabel: '调整',
         onAction: _showSettings,
         long: true,
       );
     } else if (outcome == 'high') {
       _toast(
-        '已自动识别节拍：$bpm BPM。"1"不对的话点这里调整',
-        actionLabel: '调整',
+        '节拍已识别（$bpm BPM），"1"可能不对，播放时听一下',
+        actionLabel: '核对',
         onAction: _showSettings,
         long: true,
       );
@@ -867,6 +893,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         beatDetected: _beat.detected,
         beatAuto: _beat.autoConfidence,
         beatReviewPrompted: _beat.reviewPrompted,
+        beatDetectErrors: _beat.detectErrors,
       ).toJson(),
     );
   }
