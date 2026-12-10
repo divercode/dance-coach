@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 体验优化 / 补做 |
 | 优先级 | 高（V3 不做，识别出的拍点整体偏一个固定值，报数会一直早或晚；V4 不做，正在练的时候突然从头开始） |
-| 状态 | 已完成（`1ef9060`；模拟器补测和修正 `4db7281`；分支 `opt/opt06-feat04-gaps`，PR #39），产品经理已验收（250 个测试全过）；AC-1 在模拟器上通过（误差 ≤ 5ms），低端机和真机没测。验收后又修了两处（播放时识别卡顿、旧版安卓合并负时间戳，`COMMIT`，分支 `fix/opt06-playback-mux`，见 5.1） |
+| 状态 | 已完成（`1ef9060`；模拟器补测和修正 `4db7281`；分支 `opt/opt06-feat04-gaps`，PR #39），产品经理已验收（250 个测试全过）；AC-1 在模拟器上通过（误差 ≤ 5ms），低端机和真机没测。验收后又修了两处（播放时识别卡顿、旧版安卓合并负时间戳，`379e99d`，分支 `fix/opt06-playback-mux`，见 5.1） |
 | 来源 | 产品经理对 FEAT-04（`97b80ea`、`22b34a3`，分支 `feat/feat04-auto-beat`）的只读验收，2026-12-10 |
 | 涉及代码 | `android/.../AudioDecoder.kt`、`lib/beat/beat_detect.dart`、`lib/beat/beat_detect_service.dart`、`lib/beat/metronome.dart`（`BeatController`）、`lib/ui/player_screen.dart`、`lib/store.dart` |
 | 测试文档 | [测试-OPT06-自动识别节拍补齐.md](测试-OPT06-自动识别节拍补齐.md) |
@@ -105,7 +105,7 @@
 | G7（V8） | 优先软件解码器（`isSoftwareOnly`，API 29 以下看名字）；只有软件解码器、视频 ≥ 30 秒时才分 2～4 段并行；没有软件解码器只开一个硬件解码器 | 模拟器日志 `decodeAudio codec=c2.android.aac.decoder parts=4`（软件解码器）。播放 1080p 时识别：播放进度跟得上，解码从 7 秒变成 16.5 秒；识别刚开始的 2 秒里界面有几帧 100～290ms |
 | G8 | `docs/testset-FEAT04.md`（23 个视频的清单、标准答案的做法、ffmpeg 转 wav 的命令）、`lib/beat/beat_eval.dart`（指标和汇总）、`tool/beat_testset.dart`（`dart run tool/beat_testset.dart`） | `test/opt06_beat_eval_test.dart`；清单里的视频和标准答案还没有，需要人工跟拍 |
 
-### 5.1 验收后的两处修复（2026-12-10，分支 `fix/opt06-playback-mux`，`COMMIT`）
+### 5.1 验收后的两处修复（2026-12-10，分支 `fix/opt06-playback-mux`，`379e99d`）
 
 **播放时识别卡顿（TC-09）**：模拟器补测时，播放 1080p 视频时识别，开头 2 秒有几帧 100～290ms。原因是 4 段解码线程用普通优先级，和界面、播放器抢 CPU；而且打开视频时自动识别就开始了，这时还没播放，用户随后点播放，4 段已经在跑。
 
