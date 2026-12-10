@@ -20,17 +20,22 @@ class PracticeState {
     this.beatDetected,
     this.beatAuto,
     this.beatReviewPrompted = false,
+    this.beatDetectErrors = 0,
   });
 
   /// FEAT-04：这个视频自动识别过的结果（`high` / `medium` / `silent` / `noBeat` /
   /// `tempoChange` / `error`），有值就不再自动识别。
   final String? beatDetected;
 
-  /// 当前网格是自动识别的、用户没改过：可信度 `high` / `medium`。
+  /// 当前网格是自动识别的、用户没改过：可信度 `high` / `medium`；
+  /// `oneUnsure`：可信度高但"1"没把握（OPT-09 K2）。
   final String? beatAuto;
 
   /// 可信度中的网格已经提示过核对。
   final bool beatReviewPrompted;
+
+  /// 自动识别连续解码出错的次数（OPT-09 K3）：出错不记成"识别过"，连续 3 次才停。
+  final int beatDetectErrors;
 
   final Duration? a;
   final Duration? b;
@@ -59,6 +64,7 @@ class PracticeState {
     if (beatDetected != null) 'beatDetected': beatDetected,
     if (beatAuto != null) 'beatAuto': beatAuto,
     if (beatReviewPrompted) 'beatReviewPrompted': true,
+    if (beatDetectErrors > 0) 'beatDetectErrors': beatDetectErrors,
   };
 
   factory PracticeState.fromJson(Map<String, Object?> j) {
@@ -79,6 +85,7 @@ class PracticeState {
       beatDetected: j['beatDetected'] as String?,
       beatAuto: grid == null ? null : j['beatAuto'] as String?,
       beatReviewPrompted: j['beatReviewPrompted'] as bool? ?? false,
+      beatDetectErrors: (j['beatDetectErrors'] as num?)?.toInt() ?? 0,
       a: ms('aMs'),
       b: ms('bMs'),
       config: cfg is Map

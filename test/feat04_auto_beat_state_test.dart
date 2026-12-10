@@ -62,7 +62,7 @@ void main() {
       expect(back.beatAuto, isNull);
     });
 
-    test('旧数据没有这些字段', () {
+    test('UT-09 旧数据没有这些字段：按手动处理', () {
       final back = PracticeState.fromJson({'beatGrid': grid.toJson()});
       expect(back.beatDetected, isNull);
       expect(back.beatAuto, isNull);
@@ -105,6 +105,32 @@ void main() {
       expect(c.grid, grid);
       expect(c.autoConfidence, isNull);
       expect(c.detected, 'noBeat');
+    });
+
+    test('修订 V4/V7：挂起、进度、超过 5 秒', () {
+      final c = BeatController()..load(null);
+      c.setDetectProgress(40);
+      expect(c.detectProgress, 0, reason: '没在识别时不记进度');
+      c.setDetecting(true);
+      c.setDetectProgress(40);
+      c.setDetectSlow();
+      expect(c.detectProgress, 40);
+      expect(c.detectSlow, isTrue);
+      c.setDetectPending(true);
+      expect(c.detecting, isFalse);
+      expect(c.detectPending, isTrue);
+      expect(c.grid, isNull, reason: '挂起时还没用上');
+      c.setDetected('high', grid: grid);
+      expect(c.detectPending, isFalse);
+      expect(c.grid, grid);
+    });
+
+    test('OPT-06 UT-07 取消：不记"识别过"，可以再识别', () {
+      final c = BeatController()..load(null);
+      c.setDetecting(true);
+      c.setDetecting(false);
+      expect(c.detected, isNull);
+      expect(c.detecting, isFalse);
     });
 
     test('换视频时载入缓存的状态', () {

@@ -53,6 +53,9 @@ class FakePlayer implements PlayerPort {
   /// 每次发播放命令的时刻（OPT-05：看视频是不是提前起播）。
   final List<Duration> playCalls = [];
 
+  /// 每次发跳转命令的时刻和目标（OPT-07：看是不是提前跳回）。
+  final List<(Duration, Duration)> seekCalls = [];
+
   /// 跳转后这么久里，查位置还报旧位置。
   Duration staleFor = Duration.zero;
 
@@ -76,6 +79,7 @@ class FakePlayer implements PlayerPort {
   Future<void> pause() async => playing = false;
   @override
   Future<void> seekTo(Duration p) async {
+    seekCalls.add((clock(), p));
     _old = pos;
     _staleUntil = clock() + staleFor;
     pos = p;
@@ -87,7 +91,8 @@ class FakePlayer implements PlayerPort {
 }
 
 /// 120 BPM：一拍 0.5 秒，一个八拍 4 秒；"1"在 0、4、8、12……秒。
-const grid = BeatGrid(bpm: 120);
+const o3Grid = BeatGrid(bpm: 120);
+const grid = o3Grid;
 
 class Sim {
   Sim(
@@ -98,12 +103,15 @@ class Sim {
     this.leadMs = 0,
     bool preRoll = true,
     this.frame = const Duration(milliseconds: 10),
+    this.grid = o3Grid,
   }) {
     settings = MetronomeSettings(enabled: true, soundLeadMs: leadMs);
     driver = MetronomeDriver((level, _, n) {
       heard.add((now + onsetOf(n, level) + ms(leadMs), n));
     }, soundLead: onsetOf);
     engine = PracticeEngine(player, config: config, clock: () => now);
+    // 和界面一样：这一遍开头的"一"还没响时引擎不排下一次跳回（OPT-08 2.1）。
+    engine.firstBeatPending = driver.primePendingFor;
     engine.setGrid(grid);
     engine.addListener(() {
       final p = engine.phase;
@@ -131,6 +139,7 @@ class Sim {
           speed: speed,
           serial: serial,
           now: now,
+          until: engine.loopB,
         );
         return d;
       };
@@ -138,6 +147,7 @@ class Sim {
   }
 
   final FakeAsync async;
+  final BeatGrid grid;
   final int leadMs;
   final Duration frame;
   late final MetronomeSettings settings;
@@ -165,6 +175,7 @@ class Sim {
         speed: p.speed,
         serial: p.serial,
         now: now,
+        until: engine.loopB,
       );
     } else {
       driver.dropUnstarted(engine.startSerial);
@@ -175,8 +186,10 @@ class Sim {
       position: engine.positionNow,
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing && engine.positionSettled,
+      holding: engine.phase == PracticePhase.playing && !engine.positionSettled,
       wall: now,
       cutAt: engine.cutAt,
+      cutLead: engine.jumpLead, // 和界面一样（OPT-07 3.1）
     );
   }
 

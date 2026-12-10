@@ -3,11 +3,13 @@
 // 参考声（600Hz 左右的木鱼声"笃"，OPT-05 3.2）由播放视频的同一种播放器放，代表"拍子真正在的地方"；
 // 节拍器按滑块上的提前量在同样的拍子上发声（用当前选的声音）。
 // 两声没对齐时听到"啪啦"双响，用户拖滑块调到只听到一声。
+import 'dart:async';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'beat_grid.dart';
 import 'metronome.dart';
+import 'mic_calibrate.dart';
 
 /// 参考声的速度。
 const double kCalibrateBpm = 100;
@@ -22,15 +24,24 @@ const Duration kReferenceFirstBeat = Duration(milliseconds: 300);
 /// 参考声的采样率。
 const int kReferenceRate = 22050;
 
-/// 滑块范围和步长（毫秒）。
+/// 滑块范围和步长（毫秒）。上限是外放 / 有线的；蓝牙放宽到 [kCalibrateMaxBluetoothMs]（OPT-07 3.2）。
 const int kCalibrateMinMs = -200;
 const int kCalibrateMaxMs = 200;
+const int kCalibrateMaxBluetoothMs = 500;
 const int kCalibrateStepMs = 5;
 
 /// 参考声的节拍网格。
 const BeatGrid referenceGrid = BeatGrid(
   bpm: kCalibrateBpm,
   downbeat: kReferenceFirstBeat,
+);
+
+/// 自动校准时节拍器的网格（FEAT-05）：每拍之后 [kMicClickOffset] 响一下，和参考声错开，
+/// 录音里两种声音分得开。
+const BeatGrid micClickGrid = BeatGrid(
+  bpm: kCalibrateBpm,
+  // kReferenceFirstBeat（300ms）+ kMicClickOffsetMs。
+  downbeat: Duration(milliseconds: 300 + kMicClickOffsetMs),
 );
 
 /// 一拍的长度。
@@ -44,10 +55,10 @@ const Duration kReferenceLength = Duration(
 );
 
 /// 把滑块值对齐到步长、限制在范围内。
-int snapCalibrateMs(num ms) =>
+int snapCalibrateMs(num ms, {int max = kCalibrateMaxMs}) =>
     ((ms / kCalibrateStepMs).round() * kCalibrateStepMs).clamp(
       kCalibrateMinMs,
-      kCalibrateMaxMs,
+      max,
     );
 
 /// 参考声的基音（OPT-05 3.2）：手机喇叭放得出来（500Hz～2kHz），
@@ -154,7 +165,11 @@ class CalibrationSession {
     required this.clock,
     required int leadMs,
     this.queryEvery = const Duration(milliseconds: 100),
-  }) : _leadMs = leadMs.clamp(kCalibrateMinMs, kCalibrateMaxMs);
+    this.maxMs = kCalibrateMaxMs,
+  }) : _leadMs = leadMs.clamp(kCalibrateMinMs, maxMs);
+
+  /// 滑块上限：外放 / 有线 200ms，蓝牙 500ms（OPT-07 3.2）。
+  final int maxMs;
 
   final ReferencePort reference;
   final MetronomeDriver driver;
@@ -188,9 +203,56 @@ class CalibrationSession {
 
   /// 滑块上的提前量（毫秒）。改了马上生效：下一拍按新值安排。
   int get leadMs => _leadMs;
-  set leadMs(int v) => _leadMs = snapCalibrateMs(v);
+  set leadMs(int v) => _leadMs = snapCalibrateMs(v, max: maxMs);
 
   bool get running => _running;
+
+  // ---------------------------------------------------------------- 自动校准（FEAT-05）
+
+  _Auto? _auto;
+
+  /// 正在自动校准：滑块、开关先不能动。
+  bool get autoRunning => _auto != null;
+
+  /// 自动校准：参考声照常放，节拍器按当前提前量在每拍之后 [kMicClickOffset] 放 16 下"嗒"，
+  /// 同时用 [mic] 录音，分析出"嗒"晚了多少。先把节拍器静音、开始录音，再开始放"嗒"。
+  ///
+  /// 返回分析结果；中途停了（关掉对话框）返回 null。新的提前量 = [micLeadMs]（当前 [leadMs] + 偏差），
+  /// 由调用方决定要不要放到滑块上。不改 [leadMs]。
+  Future<MicResult?> runAuto(MicPort mic, {Duration? recordFor}) async {
+    if (!_running || _auto != null) return null;
+    final auto = _Auto(_leadMs);
+    _auto = auto;
+    driver.reset();
+    driver.cancelPrime();
+    var recording = false;
+    try {
+      await reference.setVolume(1);
+      await mic.start();
+      recording = true;
+      if (!_running) return null;
+      auto.clicking = true;
+      driver.reset();
+      await Future<void>.delayed(recordFor ?? kMicRecordFor);
+      final rec = await mic.stop();
+      recording = false;
+      if (!_running) return null;
+      // 量程保护：偏差差一个周期也说得通（两种结果都在提前量范围里）时判失败。
+      return analyzeMicRecording(
+        rec.pcm,
+        rec.rate,
+        leadRange: (auto.leadMs, kCalibrateMinMs, maxMs),
+      );
+    } finally {
+      if (recording) await mic.stop().catchError((Object _) => _emptyRecording);
+      _auto = null;
+      driver.reset();
+      driver.cancelPrime();
+      if (_running && _listen == CalibrateListen.metronome) {
+        await reference.setVolume(0).catchError((Object _) {});
+      }
+    }
+  }
 
   Future<void> start() async {
     await reference.start();
@@ -243,6 +305,23 @@ class CalibrationSession {
     if (pos == null) return;
     // "只听参考声"时节拍器照常数拍子，只是不出声（音量 0），切回来马上接上。
     final s = settings().copyWith(enabled: true);
+    final auto = _auto;
+    if (auto != null) {
+      // 自动校准：用嗒嗒声（起音尖、没有字的听感起点），满音量，排在每拍之后；开始录音前静音。
+      driver.onFrame(
+        grid: micClickGrid,
+        settings: s.copyWith(
+          volume: auto.clicking ? 1.0 : 0.0,
+          sound: MetronomeSound.click,
+        ),
+        position: pos,
+        speed: 1.0,
+        playing: true,
+        wall: now,
+        soundLeadMs: auto.leadMs,
+      );
+      return;
+    }
     driver.onFrame(
       grid: referenceGrid,
       settings: _listen == CalibrateListen.reference
@@ -266,3 +345,16 @@ enum CalibrateListen {
   const CalibrateListen(this.label);
   final String label;
 }
+
+/// 一次自动校准的状态。
+class _Auto {
+  _Auto(this.leadMs);
+
+  /// 开始时的提前量，校准期间节拍器一直按它发声。
+  final int leadMs;
+
+  /// 开始录音后才放"嗒"（之前静音）。
+  bool clicking = false;
+}
+
+final MicRecording _emptyRecording = (pcm: Float32List(0), rate: 44100);

@@ -5,6 +5,7 @@ import android.content.pm.ApplicationInfo
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.media.SoundPool
 import android.os.Build
@@ -46,6 +47,16 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
     private var clips: Array<ShortArray> = emptyArray()
     private val queue = LinkedBlockingQueue<Triple<Int, Float, Boolean>>()
     private var count = 0
+
+    /**
+     * 兼容方式的 AudioTrack 量出来的输出延迟（毫秒，OPT-08 2.5）：用 getTimestamp 推算"已写入帧数 −
+     * 已播出帧数"。没用兼容方式、还没出过声或量不出来时为 null。换输出设备时清掉重新量。
+     */
+    @Volatile var trackLatencyMs: Int? = null
+
+    fun resetLatency() {
+        trackLatencyMs = null
+    }
 
     private val attributes: AudioAttributes = AudioAttributes.Builder()
         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -260,12 +271,17 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
         // 正在响的声音：（第几种，已经放到第几个采样，音量，剩余淡出采样数；−1 表示不淡出）
         val voices = ArrayList<FloatArray>()
         val fade = SAMPLE_RATE / 200 // 截断时 5 毫秒淡出，避免爆音
+        var written = 0L
+        var writes = 0
+        val stamp = AudioTimestamp()
         try {
             while (running) {
                 synchronized(lock) {
                     if (!active) {
                         while (running && !active) lock.wait()
                         voices.clear() // 暂停前没放完的声音不要接着放
+                        written = 0L // 暂停时清了缓冲，写入帧数从头算
+                        writes = 0
                     }
                 }
                 while (true) {
@@ -298,12 +314,37 @@ class ClickPlayer(private val context: Context, private val main: Handler) {
                 if (n < 0) {
                     Log.w(TAG, "click track write failed: $n")
                     running = false
+                } else {
+                    written += n
+                    // 每 0.5 秒量一次（OPT-08 2.5）；恢复出声后头一秒不量，时间戳还没稳定。
+                    if (++writes % 50 == 0 && writes >= 100) measureLatency(t, stamp, written)
                 }
             }
         } catch (_: InterruptedException) {
         } catch (e: Throwable) {
             Log.e(TAG, "click track writer crashed", e)
             running = false
+        }
+    }
+
+    /**
+     * 刚写进去的那一帧什么时候播出来（OPT-08 2.5）：时间戳说 nanoTime 时正在播第 framePosition 帧，
+     * 写到第 [written] 帧，所以它在 nanoTime + (written − framePosition) / 采样率 播出，减去现在。
+     * 暂停时 flush 后有的系统播出帧数不从 0 算，算出来不在 1～800ms 的丢掉。
+     */
+    private fun measureLatency(t: AudioTrack, stamp: AudioTimestamp, written: Long) {
+        try {
+            if (!t.getTimestamp(stamp)) return
+            val now = System.nanoTime()
+            val ms = (written - stamp.framePosition) * 1000.0 / SAMPLE_RATE -
+                (now - stamp.nanoTime) / 1e6
+            if (ms in 1.0..800.0) {
+                val v = Math.round(ms).toInt()
+                if (trackLatencyMs == null) Log.i(TAG, "track output latency ${v}ms")
+                trackLatencyMs = v
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "track getTimestamp failed", e)
         }
     }
 

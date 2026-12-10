@@ -5,6 +5,11 @@ class StackExportCancelled implements Exception {
   const StackExportCancelled();
 }
 
+/// 用户取消了节拍识别（FEAT-04 修订 V7）。
+class DecodeCancelled implements Exception {
+  const DecodeCancelled();
+}
+
 /// 和安卓端 MainActivity 通信：合并音视频、接收分享过来的链接、合成对比视频。
 class NativeBridge {
   static const _ch = MethodChannel('dance_coach/native');
@@ -20,16 +25,28 @@ class NativeBridge {
 
   static void Function(String text)? _shareHandler;
   static void Function(int percent)? _stackProgress;
+  static void Function(Object? output)? _outputChanged;
+  static void Function(int percent)? _decodeProgress;
 
   static void _listen() {
     _ch.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'sharedText' when call.arguments is String:
           _shareHandler?.call(call.arguments as String);
+        case 'audioOutputChanged':
+          _outputChanged?.call(call.arguments);
         case 'stackProgress' when call.arguments is int:
           _stackProgress?.call(call.arguments as int);
+        case 'decodeProgress' when call.arguments is int:
+          _decodeProgress?.call(call.arguments as int);
       }
     });
+  }
+
+  /// 插拔耳机、连上 / 断开蓝牙后，声音输出方式变了（OPT-07 3.2）。
+  static void onAudioOutputChanged(void Function(Object? output) handler) {
+    _outputChanged = handler;
+    _listen();
   }
 
   /// App 已经在运行时，又收到分享。
@@ -137,7 +154,10 @@ class NativeBridge {
     String path, {
     required int rate,
     required int maxSeconds,
+    void Function(int percent)? onProgress,
   }) async {
+    _decodeProgress = onProgress;
+    _listen();
     try {
       return await _ch.invokeMethod<Uint8List>('decodeAudio', {
         'path': path,
@@ -146,7 +166,21 @@ class NativeBridge {
       });
     } on PlatformException catch (e) {
       if (e.code == 'NO_AUDIO') return null;
+      if (e.code == 'CANCELLED') throw const DecodeCancelled();
       throw Exception('读取声音失败：${e.message}');
+    } finally {
+      _decodeProgress = null;
+    }
+  }
+
+  /// 取消正在进行的 [decodeAudio]。
+  static Future<void> cancelDecode() async {
+    try {
+      await _ch.invokeMethod<void>('decodeCancel');
+    } on PlatformException {
+      // 已经结束了
+    } on MissingPluginException {
+      // 测试环境
     }
   }
 

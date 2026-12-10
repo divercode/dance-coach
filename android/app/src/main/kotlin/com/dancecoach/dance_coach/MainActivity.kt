@@ -1,6 +1,10 @@
 package com.dancecoach.dance_coach
 
+import android.Manifest
 import android.content.Intent
+import android.media.AudioAttributes
+import android.content.pm.PackageManager
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaCodec
@@ -18,6 +22,7 @@ import java.io.File
 import java.nio.ByteBuffer
 
 private const val TAG = "DanceCoach"
+private const val REQ_MIC = 7305
 
 class MainActivity : FlutterActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -26,8 +31,46 @@ class MainActivity : FlutterActivity() {
     private val clicks by lazy { ClickPlayer(applicationContext, mainHandler) }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(deviceCallback)
+        }
         clicks.release()
+        mic.stop()
         super.onDestroy()
+    }
+
+    // ------------------------------------------------------------ 录音权限（FEAT-05）
+
+    private val mic by lazy { MicRecorder() }
+    private var pendingMic: MethodChannel.Result? = null
+
+    /** 有录音权限返回 "granted"；没有就申请，用户拒绝返回 "denied"，选了"不再询问"返回 "blocked"。 */
+    private fun requestMic(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M ||
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success("granted")
+            return
+        }
+        pendingMic?.success("denied")
+        pendingMic = result
+        requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_MIC) return
+        val r = pendingMic ?: return
+        pendingMic = null
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        r.success(
+            when {
+                granted -> "granted"
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                    !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO) -> "blocked"
+                else -> "denied"
+            },
+        )
     }
 
     // 冷启动时收到的分享文字，等 Dart 端准备好后来取。
@@ -38,6 +81,9 @@ class MainActivity : FlutterActivity() {
         pendingShare = sharedText(intent)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dance_coach/native")
         channel = ch
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            (getSystemService(AUDIO_SERVICE) as AudioManager).registerAudioDeviceCallback(deviceCallback, mainHandler)
+        }
         ch.setMethodCallHandler { call, result ->
             when (call.method) {
                 "takeSharedText" -> {
@@ -97,7 +143,20 @@ class MainActivity : FlutterActivity() {
                         onError = { result.error("EXPORT", it, null) },
                     )
                 }
+                "micPermission" -> requestMic(result)
+                "micStart" -> {
+                    try {
+                        mic.start()
+                        result.success(null)
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "mic start failed", e)
+                        mic.stop()
+                        result.error("MIC", e.message ?: e.toString(), null)
+                    }
+                }
+                "micStop" -> result.success(mic.stop())
                 "audioOutput" -> result.success(audioOutput())
+                "outputLatency" -> result.success(outputLatencies())
                 "canEncode" -> {
                     val w = call.argument<Number>("width")?.toInt() ?: 1080
                     val h = call.argument<Number>("height")?.toInt() ?: 1920
@@ -163,16 +222,24 @@ class MainActivity : FlutterActivity() {
                     Thread({
                         val started = System.currentTimeMillis()
                         try {
-                            val pcm = AudioDecoder.decode(path, rate, maxSeconds)
+                            val pcm = AudioDecoder.decode(path, rate, maxSeconds) { pct ->
+                                mainHandler.post { channel?.invokeMethod("decodeProgress", pct) }
+                            }
                             Log.i(TAG, "decodeAudio ${pcm.size / 2} samples in ${System.currentTimeMillis() - started} ms")
                             mainHandler.post { result.success(pcm) }
                         } catch (e: AudioDecoder.NoAudio) {
                             mainHandler.post { result.error("NO_AUDIO", e.message, null) }
+                        } catch (e: AudioDecoder.Cancelled) {
+                            mainHandler.post { result.error("CANCELLED", e.message, null) }
                         } catch (e: Throwable) {
                             Log.e(TAG, "decodeAudio failed", e)
                             mainHandler.post { result.error("DECODE", e.message ?: e.toString(), null) }
                         }
                     }, "dance-decode").start()
+                }
+                "decodeCancel" -> {
+                    AudioDecoder.cancelled.set(true)
+                    result.success(null)
                 }
                 "frameRate" -> {
                     val path = call.argument<String>("path")
@@ -198,27 +265,95 @@ class MainActivity : FlutterActivity() {
     /**
      * 声音现在从哪里出（OPT-05 E3）：bluetooth、wired 或 speaker。起播延迟按它分开记。
      */
-    private fun audioOutput(): String {
+    /**
+     * 系统报的输出延迟（毫秒，OPT-07 3.2）：AudioManager 的 getOutputLatency 是隐藏接口，用反射取；
+     * 取不到返回 null，Dart 端用 200ms。蓝牙没校准过时拿它作声音提前量的默认值。
+     */
+    /**
+     * OPT-08 2.5：两种取法都返回，Dart 端按 track → hidden → 200ms 的顺序用。
+     * track：兼容发声方式的 AudioTrack 用 getTimestamp 量出来的（没用兼容方式或还没出过声时为 null）。
+     * hidden：上面的反射接口。
+     */
+    private fun outputLatencies(): Map<String, Any?> =
+        mapOf("track" to clicks.trackLatencyMs, "hidden" to outputLatency())
+
+    private fun outputLatency(): Int? = try {
         val am = getSystemService(AUDIO_SERVICE) as AudioManager
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            val types = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }.toSet()
-            val bt = mutableSetOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                bt += AudioDeviceInfo.TYPE_BLE_HEADSET
-                bt += AudioDeviceInfo.TYPE_BLE_SPEAKER
+        val m = AudioManager::class.java.getMethod("getOutputLatency", Int::class.javaPrimitiveType)
+        (m.invoke(am, AudioManager.STREAM_MUSIC) as? Int)?.takeIf { it > 0 }
+    } catch (e: Throwable) {
+        Log.w(TAG, "outputLatency unavailable", e)
+        null
+    }
+
+    // 插拔耳机、连上 / 断开蓝牙时告诉 Dart 端（OPT-07 3.2：下一拍起换用新输出方式的提前量）。
+    private val deviceCallback by lazy {
+        object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) = pushOutput()
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = pushOutput()
+        }
+    }
+
+    private fun pushOutput() {
+        clicks.resetLatency() // 换了设备，输出延迟重新量（OPT-08 2.5）
+        channel?.invokeMethod("audioOutputChanged", audioOutput())
+    }
+
+    /**
+     * 声音设备（OPT-08 2.3）：routed 为 true 时 devices 是媒体声音实际走的设备（Android 13 及以上
+     * getAudioDevicesForAttributes），否则是所有已连接的输出设备。每个设备给出种类
+     * （bluetooth / sco / wired / speaker / other）和名字（getProductName，蓝牙按它分开记，OPT-08 2.4）。
+     * 判成外放 / 有线 / 蓝牙在 Dart 端 classifyOutput 里做，有单元测试。
+     */
+    private fun audioOutput(): Map<String, Any?> {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            try {
+                val attrs = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).build()
+                val routed = am.getAudioDevicesForAttributes(attrs)
+                if (routed.isNotEmpty()) {
+                    return mapOf("routed" to true, "devices" to routed.map(::deviceInfo))
+                }
+            } catch (e: Throwable) {
+                Log.w(TAG, "getAudioDevicesForAttributes failed", e)
             }
-            if (types.any { it in bt }) return "bluetooth"
-            val wired = mutableSetOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_DEVICE)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) wired += AudioDeviceInfo.TYPE_USB_HEADSET
-            if (types.any { it in wired }) return "wired"
-            return "speaker"
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val all = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            return mapOf("routed" to false, "devices" to all.map(::deviceInfo))
         }
         @Suppress("DEPRECATION")
-        return when {
-            am.isBluetoothA2dpOn -> "bluetooth"
+        val kind = when {
             am.isWiredHeadsetOn -> "wired"
+            am.isBluetoothA2dpOn -> "bluetooth"
             else -> "speaker"
         }
+        return mapOf("routed" to false, "devices" to listOf(mapOf("kind" to kind, "name" to "")))
+    }
+
+    private fun deviceInfo(d: AudioDeviceInfo): Map<String, Any?> {
+        val bt = mutableSetOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            bt += AudioDeviceInfo.TYPE_BLE_HEADSET
+            bt += AudioDeviceInfo.TYPE_BLE_SPEAKER
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) bt += AudioDeviceInfo.TYPE_BLE_BROADCAST
+        val wired = mutableSetOf(
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_USB_DEVICE,
+            AudioDeviceInfo.TYPE_LINE_ANALOG,
+            AudioDeviceInfo.TYPE_AUX_LINE,
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) wired += AudioDeviceInfo.TYPE_USB_HEADSET
+        val kind = when (d.type) {
+            in bt -> "bluetooth"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "sco"
+            in wired -> "wired"
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "speaker"
+            else -> "other"
+        }
+        return mapOf("kind" to kind, "name" to (d.productName?.toString() ?: ""))
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -305,8 +440,10 @@ class MainActivity : FlutterActivity() {
             while (!vDone || !aDone) {
                 val vt = if (vDone) Long.MAX_VALUE else v.sampleTime
                 val at = if (aDone) Long.MAX_VALUE else a.sampleTime
-                if (vt < 0) { vDone = true; continue }
-                if (at < 0) { aDone = true; continue }
+                // 读完用 sampleTrackIndex 判断：时间戳可以是负的（OPT-06：音频按 edit list
+                // 扣掉前置填充后开头几帧是负时间），不能当成"读完了"，否则整条音轨被丢掉。
+                if (!vDone && v.sampleTrackIndex < 0) { vDone = true; continue }
+                if (!aDone && a.sampleTrackIndex < 0) { aDone = true; continue }
                 val useVideo = vt <= at
                 val ex = if (useVideo) v else a
                 buf.clear()

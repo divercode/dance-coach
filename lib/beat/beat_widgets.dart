@@ -11,6 +11,7 @@ import 'beat_grid.dart';
 import 'calibrate.dart';
 import 'calibrate_video.dart';
 import 'metronome.dart';
+import 'mic_calibrate.dart';
 import 'start_latency.dart';
 
 /// 画面上的当前拍："第 3 个八拍 · 5"，"1"高亮。
@@ -288,6 +289,7 @@ class BeatSettingsSection extends StatelessWidget {
     required this.click,
     required this.onStartTapAlong,
     required this.onAutoDetect,
+    required this.onCancelDetect,
   });
 
   final BeatController beat;
@@ -298,10 +300,13 @@ class BeatSettingsSection extends StatelessWidget {
   /// FEAT-04：开始自动识别（已经确认过覆盖）。
   final VoidCallback onAutoDetect;
 
+  /// 取消正在进行的识别（修订 V7）。
+  final VoidCallback onCancelDetect;
+
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([beat, click]),
+      listenable: Listenable.merge([beat, click, StartLatencyTracker.instance]),
       builder: (context, _) => _build(context),
     );
   }
@@ -317,7 +322,11 @@ class BeatSettingsSection extends StatelessWidget {
 
     void setS(MetronomeSettings next) => beat.updateSettings(next);
     final soundEngine = click.engine;
-    final lead = s.leadMsFor(soundEngine);
+    // 当前输出方式（外放 / 有线 / 蓝牙）的提前量，分开存（OPT-07 3.2）。
+    final out = StartLatencyTracker.instance;
+    final output = out.output;
+    final lead = out.leadFor(s, soundEngine);
+    final maxLead = MetronomeSettings.maxLeadMs(output);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -327,7 +336,7 @@ class BeatSettingsSection extends StatelessWidget {
             Expanded(
               child: Text(
                 grid == null
-                    ? (beat.detecting ? '正在识别节拍…' : '未设置')
+                    ? (beat.detecting || beat.detectPending ? '正在识别节拍…' : '未设置')
                     : 'BPM ${grid.bpm.toStringAsFixed(1)} · '
                           '${grid.beatsPerBar} 拍一组',
                 style: theme.textTheme.titleMedium,
@@ -350,20 +359,45 @@ class BeatSettingsSection extends StatelessWidget {
               child: Text(grid == null ? '跟拍设置' : '重新跟拍'),
             ),
             OutlinedButton(
-              onPressed: beat.detecting ? null : () => _autoDetect(context),
+              onPressed: beat.detecting || beat.detectPending
+                  ? null
+                  : () => _autoDetect(context),
               child: Text(beat.detecting ? '正在识别…' : '自动识别'),
             ),
+            if (beat.detecting && beat.detectSlow)
+              TextButton(onPressed: onCancelDetect, child: const Text('取消')),
           ],
         ),
-        if (grid != null && beat.detecting)
-          _hint('正在重新识别节拍…', muted, theme),
-        if (grid == null && !beat.detecting && beat.detected != null)
+        if (beat.detecting && beat.detectSlow)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: LinearProgressIndicator(value: beat.detectProgress / 100),
+          ),
+        if (beat.detecting && (grid != null || beat.detectSlow))
+          _hint(
+            '${grid == null ? '正在识别节拍' : '正在重新识别节拍'}…'
+            '${beat.detectSlow ? '${beat.detectProgress}%' : ''}',
+            muted,
+            theme,
+          )
+        else if (beat.detectPending)
+          _hint('已识别，这一遍结束后生效（暂停也会马上生效）。', muted, theme),
+        if (grid == null &&
+            !beat.detecting &&
+            !beat.detectPending &&
+            beat.detected != null)
           _hint(detectFailMessage(beat.detected!), muted, theme)
         else if (grid == null)
           _hint('播放时跟着音乐敲出拍子，就能打开节拍器、显示当前拍，按拍倒计时也会用它。', muted, theme)
         else if (beat.autoConfidence == 'medium')
           _hint(
             '自动识别，建议核对：打开节拍器听报数，该念"一"的地方不是"一"，就用下面的"\'1\'不对？"改。',
+            theme.colorScheme.tertiary,
+            theme,
+          )
+        else if (beat.autoConfidence == 'oneUnsure')
+          _hint(
+            '自动识别，"1"可能不对：播放时听一下报数，不对就用下面的"\'1\'不对？"改。',
             theme.colorScheme.tertiary,
             theme,
           )
@@ -499,13 +533,15 @@ class BeatSettingsSection extends StatelessWidget {
             onSelected: (_) => setS(s.copyWith(accent: AccentMode.oneOnly)),
           ),
         ]),
-        _row(soundEngine == 'track' ? '提前·兼容' : '声音提前', [
+        _row(
+          '${soundEngine == 'track' ? '提前·兼容' : '声音提前'}·${AudioOutput.label(output)}',
+          [
           IconButton(
             icon: const Icon(Icons.remove),
             tooltip: '晚 10 毫秒',
-            onPressed: lead <= -200
+            onPressed: lead <= MetronomeSettings.minLeadMs
                 ? null
-                : () => setS(s.withLeadFor(soundEngine, lead - 10)),
+                : () => setS(s.withLeadFor(soundEngine, lead - 10, output: output)),
           ),
           SizedBox(
             width: 70,
@@ -517,9 +553,9 @@ class BeatSettingsSection extends StatelessWidget {
           IconButton(
             icon: const Icon(Icons.add),
             tooltip: '提前 10 毫秒',
-            onPressed: lead >= 200
+            onPressed: lead >= maxLead
                 ? null
-                : () => setS(s.withLeadFor(soundEngine, lead + 10)),
+                : () => setS(s.withLeadFor(soundEngine, lead + 10, output: output)),
           ),
           TextButton(
             onPressed: () {
@@ -540,7 +576,7 @@ class BeatSettingsSection extends StatelessWidget {
             child: const Text('校准'),
           ),
         ]),
-        _hint('节拍器听起来比画面晚，就往 + 调（蓝牙耳机通常要多调一些）。标准方式和兼容方式分别记住。', muted, theme),
+        _hint('节拍器听起来比画面晚，就往 + 调（蓝牙通常要多调一些，最多 +500ms）。标准方式和兼容方式、外放 / 有线耳机 / 蓝牙都分别记住。', muted, theme),
         if (click.switchedEngine)
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
@@ -784,6 +820,7 @@ class CalibrateDialog extends StatefulWidget {
     required this.click,
     this.reference,
     this.latency,
+    this.mic,
   });
 
   final BeatController beat;
@@ -795,6 +832,9 @@ class CalibrateDialog extends StatefulWidget {
   /// 本机起播延迟（OPT-05 3.3，底部小字显示），不传就用全 App 共用的那个。
   final StartLatencyTracker? latency;
 
+  /// 自动校准用的录音（FEAT-05），不传就用原生端的（测试时传假的）。
+  final MicPort? mic;
+
   @override
   State<CalibrateDialog> createState() => _CalibrateDialogState();
 }
@@ -805,12 +845,16 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
     widget.click.play,
     soundLead: widget.click.leadFor,
   );
+
+  /// 打开时的输出方式：校准结果只写进它（OPT-07 3.2）。
+  late final String _output = _latency.output;
   late final CalibrationSession _session = CalibrationSession(
     reference: widget.reference ?? VideoReferencePort(),
     driver: _driver,
     settings: () => widget.beat.settings,
     clock: () => _clock.elapsed,
-    leadMs: widget.beat.settings.leadMsFor(widget.click.engine),
+    leadMs: _latency.leadFor(widget.beat.settings, widget.click.engine),
+    maxMs: MetronomeSettings.maxLeadMs(_output),
   );
   Timer? _frames;
   bool _failed = false;
@@ -867,16 +911,110 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
   void dispose() {
     _latency.removeListener(_onLatency);
     _frames?.cancel();
+    if (_micRunning) {
+      // 自动校准到一半关掉：马上停止录音、换回原来的声音。
+      unawaited(_mic.stop().then((_) {}, onError: (Object _) {}));
+      _restoreSound();
+    }
     unawaited(_session.stop());
     _driver.dispose();
     widget.click.setActive(false);
     super.dispose();
   }
 
+  // ---------------------------------------------------------------- 自动校准（FEAT-05）
+
+  late final MicPort _mic = widget.mic ?? NativeMicPort();
+  bool _micRunning = false;
+  String? _micText;
+  bool _micOk = false;
+  MetronomeSound? _soundBeforeAuto;
+
+  /// 点"自动校准"：要录音权限，放 16 下"嗒"同时录音，算出提前量放到滑块上（不直接保存）。
+  Future<void> _auto() async {
+    if (_micRunning || !_session.running) return;
+    setState(() {
+      _micRunning = true;
+      _micText = null;
+      _micOk = false;
+    });
+    MicPermission p;
+    try {
+      p = await _mic.permission();
+    } catch (_) {
+      p = MicPermission.denied;
+    }
+    if (!mounted) return;
+    if (p != MicPermission.granted) {
+      setState(() {
+        _micRunning = false;
+        _micText = p == MicPermission.blocked
+            ? '没有录音权限，自动校准用不了。要用的话请在系统设置里允许本应用使用"麦克风"；'
+                  '下面的"听两声对齐"照常可用。'
+            : '没有录音权限，自动校准用不了。可以再点一次并允许，或者用下面的"听两声对齐"。';
+      });
+      return;
+    }
+    // 用嗒嗒声量（起音尖），量完换回原来的声音。
+    _soundBeforeAuto = widget.click.sound;
+    widget.click.setSound(MetronomeSound.click);
+    final lead = _session.leadMs;
+    MicResult? r;
+    var broken = false;
+    try {
+      r = await _session.runAuto(_mic);
+    } catch (e) {
+      debugPrint('mic calibrate failed: $e');
+      broken = true;
+    } finally {
+      _restoreSound();
+    }
+    if (!mounted) return;
+    debugPrint('mic calibrate output=$_output lead=${lead}ms $r');
+    setState(() {
+      _micRunning = false;
+      if (r == null) {
+        if (broken) _micText = '录音没能开始，请再试一次，或者用下面的"听两声对齐"。';
+        return;
+      }
+      if (!r.ok) {
+        _micText = _micFailText(r);
+        return;
+      }
+      final raw = micLeadMs(lead, r).round();
+      final v = snapCalibrateMs(raw, max: _session.maxMs);
+      _session.leadMs = v;
+      _micOk = true;
+      final over = raw > _session.maxMs || raw < kCalibrateMinMs;
+      _micText =
+          '测得提前 ${v > 0 ? '+' : ''}$v 毫秒'
+          '${over ? '（测到 $raw 毫秒，超出范围）' : ''}，已放到下面的滑块上，'
+          '可以听一下；点"用这个值"保存。';
+    });
+  }
+
+  void _restoreSound() {
+    final s = _soundBeforeAuto;
+    _soundBeforeAuto = null;
+    if (s != null) widget.click.setSound(s);
+  }
+
+  /// 没量出来时的提示（需求 2.1、2.3）。不写入任何值。
+  String _micFailText(MicResult r) {
+    if (r.failure == MicFailure.outOfRange) {
+      return '偏差太大，先用"听两声对齐"粗调再自动校准。';
+    }
+    if (r.failure == MicFailure.tooFew && _output != AudioOutput.speaker) {
+      return '没录到节拍器的声音。戴耳机时麦克风听不到耳机里的声音：把耳机贴近手机麦克风再试，'
+          '或者用下面的"听两声对齐"。';
+    }
+    return '环境太吵或声音太小，再试一次，或者用下面的"听两声对齐"。';
+  }
+
   void _apply() {
     final s = widget.beat.settings;
     widget.beat.updateSettings(
-      s.withLeadFor(widget.click.engine, _session.leadMs),
+      s.withLeadFor(widget.click.engine, _session.leadMs, output: _output),
     );
     Navigator.pop(context);
   }
@@ -885,7 +1023,12 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final engine = widget.click.engine;
-    final saved = widget.beat.settings.leadMsFor(engine);
+    final saved = widget.beat.settings.leadMsFor(
+      engine,
+      output: _output,
+      bluetoothDefaultMs: _latency.bluetoothDefaultMs,
+    );
+    final maxMs = _session.maxMs;
     final lead = _session.leadMs;
     final voice = widget.click.effectiveSound == MetronomeSound.voice;
     final failed = _failed || widget.click.status == ClickStatus.failed;
@@ -894,17 +1037,64 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
     );
 
     return AlertDialog(
+      // 加了自动校准以后内容变高，小屏手机上要能滚动（FEAT-05）。
+      scrollable: true,
       title: Text(engine == 'track' ? '校准声音提前量（兼容方式）' : '校准声音提前量'),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          // 结果只写进这种输出方式（OPT-07 3.2）。
+          Text(
+            '当前：${AudioOutput.label(_output)}'
+            '${AudioOutput.isBluetooth(_output) ? '（最多 +$maxMs 毫秒）' : ''}',
+            key: const ValueKey('calibrateOutput'),
+            style: muted,
+          ),
+          const SizedBox(height: 8),
           if (failed)
             Text(
               _failed ? '参考声放不出来，请关掉对话框再试一次。' : ClickSound.failedMessage,
               style: theme.textTheme.bodyMedium,
             )
           else ...[
+            // 自动校准放在前面，作为首选（FEAT-05 2.1）。
+            FilledButton.tonalIcon(
+              key: const ValueKey('micCalibrate'),
+              onPressed: _session.running && !_micRunning ? _auto : null,
+              icon: const Icon(Icons.mic),
+              label: Text(_micRunning ? '正在测…' : '自动校准（约 10 秒）'),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              _micRunning
+                  ? '请保持安静，${_output == AudioOutput.speaker
+                        ? '手机放着别动'
+                        : _output == AudioOutput.wired
+                        ? '把耳机贴近手机麦克风'
+                        : '手机放在音箱旁边（蓝牙耳机请贴近手机麦克风）'}。'
+                  : '手机自己放一串"嗒"并录音，算出提前量。录音只用来测声音的延迟，不保存、不上传。'
+                        '${_output == AudioOutput.wired ? '戴有线耳机时请把耳机贴近手机麦克风。' : ''}',
+              style: muted,
+            ),
+            if (_micRunning)
+              const Padding(
+                padding: EdgeInsets.only(top: 6),
+                child: LinearProgressIndicator(),
+              ),
+            if (_micText != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                _micText!,
+                key: const ValueKey('micResult'),
+                style: theme.textTheme.bodyMedium?.copyWith(
+                  color: _micOk ? null : theme.colorScheme.error,
+                ),
+              ),
+            ],
+            const Divider(height: 24),
+            Text('或者：听两声对齐', style: theme.textTheme.titleSmall),
+            const SizedBox(height: 4),
             Text(
               '两声没对齐时会听到"啪啦"的双响，调到只听到一声。',
               style: theme.textTheme.bodyMedium,
@@ -924,8 +1114,9 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
               ],
               selected: {_session.listen},
               showSelectedIcon: false,
-              onSelectionChanged: (v) =>
-                  setState(() => _session.listen = v.first),
+              onSelectionChanged: _micRunning
+                  ? null
+                  : (v) => setState(() => _session.listen = v.first),
             ),
             const SizedBox(height: 16),
             Text(
@@ -936,11 +1127,10 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
             Slider(
               value: lead.toDouble(),
               min: kCalibrateMinMs.toDouble(),
-              max: kCalibrateMaxMs.toDouble(),
-              divisions:
-                  (kCalibrateMaxMs - kCalibrateMinMs) ~/ kCalibrateStepMs,
+              max: maxMs.toDouble(),
+              divisions: (maxMs - kCalibrateMinMs) ~/ kCalibrateStepMs,
               label: '${lead > 0 ? '+' : ''}$lead',
-              onChanged: _session.running
+              onChanged: _session.running && !_micRunning
                   ? (v) => setState(() => _session.leadMs = v.round())
                   : null,
             ),
@@ -950,7 +1140,7 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
                 IconButton(
                   icon: const Icon(Icons.remove),
                   tooltip: '晚 5 毫秒',
-                  onPressed: _session.running
+                  onPressed: _session.running && !_micRunning
                       ? () => setState(
                           () => _session.leadMs = lead - kCalibrateStepMs,
                         )
@@ -960,7 +1150,7 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
                 IconButton(
                   icon: const Icon(Icons.add),
                   tooltip: '提前 5 毫秒',
-                  onPressed: _session.running
+                  onPressed: _session.running && !_micRunning
                       ? () => setState(
                           () => _session.leadMs = lead + kCalibrateStepMs,
                         )
@@ -989,7 +1179,9 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
           child: const Text('取消'),
         ),
         FilledButton(
-          onPressed: _session.running && !failed ? _apply : null,
+          onPressed: _session.running && !failed && !_micRunning
+              ? _apply
+              : null,
           child: const Text('用这个值'),
         ),
       ],
