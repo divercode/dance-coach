@@ -524,6 +524,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         serial: planned.serial,
         now: wall,
         soundLeadMs: _leadMs,
+        until: engine.loopB, // 跟着第一拍提前排的几拍不越过 B 点（OPT-08）
       );
     } else {
       _metro.dropUnstarted(engine.startSerial);
@@ -567,6 +568,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       serial: serial,
       now: now,
       soundLeadMs: leadMs,
+      until: _engine?.loopB,
     );
     return d;
   }

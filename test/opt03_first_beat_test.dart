@@ -139,6 +139,7 @@ class Sim {
           speed: speed,
           serial: serial,
           now: now,
+          until: engine.loopB,
         );
         return d;
       };
@@ -174,6 +175,7 @@ class Sim {
         speed: p.speed,
         serial: p.serial,
         now: now,
+        until: engine.loopB,
       );
     } else {
       driver.dropUnstarted(engine.startSerial);

@@ -98,7 +98,14 @@ void main() {
   group('UT-03 / J1 提前量超过一拍：截掉段里的拍子照常念', () {
     // 170 BPM、1.25× 一拍 282ms；跳回延迟 300 / 400ms 都超过一拍。提前量 −200ms 时
     // 字比拍子晚念，"七""八"都要在跳转命令发出前排好（OPT-08 2.2）。
-    for (final (seek, lead) in [(300, 0), (400, 0), (400, -200), (300, 300)]) {
+    for (final (seek, lead) in [
+      (300, 0),
+      (400, 0),
+      (400, -200),
+      (300, 300),
+      (300, 400),
+      (400, 450),
+    ]) {
       test('170 BPM、1.25×、跳回延迟 ${seek}ms、提前量 ${lead}ms，B 吸附在"1"', () {
         fakeAsync((async) {
           const bpm = 170.0;
@@ -144,12 +151,9 @@ void main() {
             final one = n == 1 ? i - 8 : i - (n - 1);
             final want = n == 1 ? 8 * beat : (n - 1) * beat;
             final got = (t - s.heard[one].$1).inMicroseconds / 1000;
-            // 已知限制：提前量超过一拍时，每遍开头"二"该出声的时刻视频还没走起来（还在确认），
-            // "二"会晚一点（约 = 提前量 − 一拍），放宽到 40ms。
-            final late2 = n == 2 && lead > beat;
             expect(
               (got - want).abs(),
-              lessThanOrEqualTo(late2 ? 40 : 15),
+              lessThanOrEqualTo(15), // 提前量超过一拍时"二"也 ≤ 15ms（OPT-08，原来晚约 33ms）
               reason: '第 $i 个（$n）离"一" $got，应为 $want：${s.heard}',
             );
           }
