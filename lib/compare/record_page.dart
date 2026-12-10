@@ -42,8 +42,17 @@ class RecordPage extends StatefulWidget {
 
 enum _Stage { preparing, ready, countdown, recording, finishing, failed }
 
-class _RecordPageState extends State<RecordPage> {
+class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   final TickSound _sound = TickSound();
+
+  /// 摄像头已经开始录（还没停）。
+  bool _recordingStarted = false;
+
+  /// 切到后台时释放了摄像头，回来要重新准备。
+  bool _suspended = false;
+
+  /// 上一次录制被切后台打断了，回来时提示一下。
+  bool _interrupted = false;
   CameraController? _camera;
   VideoPlayerController? _video;
 
@@ -64,14 +73,26 @@ class _RecordPageState extends State<RecordPage> {
     // 上下排列只适合竖屏。
     SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
     _sound.init();
+    WidgetsBinding.instance.addObserver(this);
     _prepare();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _countTimer?.cancel();
     _watch?.cancel();
-    _camera?.dispose();
+    final camera = _camera;
+    if (_recordingStarted && camera != null) {
+      // 没录完就离开：停掉并删掉临时录像。
+      camera
+          .stopVideoRecording()
+          .then((f) => File(f.path).delete())
+          .catchError((Object _) => File(''))
+          .whenComplete(camera.dispose);
+    } else {
+      camera?.dispose();
+    }
     _video?.dispose();
     _sound.dispose();
     SystemChrome.setPreferredOrientations(const []);
@@ -102,6 +123,12 @@ class _RecordPageState extends State<RecordPage> {
       await video.seekTo(widget.a);
       if (!mounted) return;
       setState(() => _stage = _Stage.ready);
+      if (_interrupted) {
+        _interrupted = false;
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('刚才的录制被打断了，没有保存。请重新开始。')),
+        );
+      }
     } on CameraException catch (e) {
       _fail(
         e.code == 'CameraAccessDenied' ||
@@ -163,18 +190,22 @@ class _RecordPageState extends State<RecordPage> {
   }
 
   Future<void> _beginRecording() async {
-    final camera = _camera!;
-    final video = _video!;
+    final camera = _camera;
+    final video = _video;
+    if (camera == null || video == null || _stage != _Stage.countdown) return;
     try {
+      final from = await video.position ?? widget.a;
       await camera.startVideoRecording();
-      final lead = Stopwatch()..start();
-      await video.play();
-      _recordLead = lead.elapsed;
+      final clock = Stopwatch()..start();
+      _recordingStarted = true;
       _elapsed
         ..reset()
         ..start();
-      if (!mounted) return;
+      if (!mounted || _stage != _Stage.countdown) return;
       setState(() => _stage = _Stage.recording);
+      await video.play();
+      _recordLead = await _measureLead(video, from, clock);
+      if (!mounted || _stage != _Stage.recording) return;
       _watch = Timer.periodic(const Duration(milliseconds: 30), (_) {
         if (!mounted) return;
         if (video.value.position >= widget.b || video.value.isCompleted) {
@@ -184,7 +215,83 @@ class _RecordPageState extends State<RecordPage> {
         }
       });
     } catch (e) {
+      await _abortRecording();
       _fail('开始录制失败：$e');
+    }
+  }
+
+  /// 录像开始后多久原视频才真正动起来。
+  ///
+  /// `play()` 返回不代表画面已经在走，所以反复查询播放位置，直到它第一次真正前进，
+  /// 再用前进了多少倒推出开始的时刻。查不到就退回用 `play()` 返回的时间。
+  Future<Duration> _measureLead(
+    VideoPlayerController video,
+    Duration from,
+    Stopwatch clock,
+  ) async {
+    final fallback = clock.elapsed;
+    final deadline = fallback + const Duration(seconds: 2);
+    while (clock.elapsed < deadline && mounted) {
+      final asked = clock.elapsed;
+      final pos = await video.position;
+      // 查询本身要花时间，取发出和收到的中点当作这个位置对应的时刻。
+      final now = asked + (clock.elapsed - asked) ~/ 2;
+      if (pos != null && pos - from > const Duration(milliseconds: 15)) {
+        final played = Duration(
+          microseconds: ((pos - from).inMicroseconds / widget.speed).round(),
+        );
+        final lead = now - played;
+        return lead < Duration.zero ? Duration.zero : lead;
+      }
+      await Future<void>.delayed(const Duration(milliseconds: 4));
+    }
+    return fallback;
+  }
+
+  /// 中途失败或切到后台：停掉录像并删掉临时文件。
+  Future<void> _abortRecording() async {
+    _watch?.cancel();
+    _elapsed.stop();
+    final camera = _camera;
+    if (!_recordingStarted || camera == null) return;
+    _recordingStarted = false;
+    try {
+      final file = await camera.stopVideoRecording();
+      await File(file.path).delete();
+    } catch (_) {}
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 来电、切到别的 App：摄像头必须释放。录到一半的作废，回来后重新准备。
+    // 准备阶段系统弹权限框也会触发 inactive，所以那时不处理。
+    final leaving =
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused ||
+        (state == AppLifecycleState.inactive &&
+            (_stage == _Stage.countdown || _stage == _Stage.recording));
+    if (leaving && !_suspended && _stage != _Stage.preparing) {
+      _suspend();
+    } else if (state == AppLifecycleState.resumed && _suspended) {
+      _suspended = false;
+      _prepare();
+    }
+  }
+
+  Future<void> _suspend() async {
+    _suspended = true;
+    _countTimer?.cancel();
+    final wasRecording = _stage == _Stage.recording;
+    if (mounted) setState(() => _stage = _Stage.preparing);
+    await _abortRecording();
+    final camera = _camera;
+    final video = _video;
+    _camera = null;
+    _video = null;
+    await camera?.dispose();
+    await video?.dispose();
+    if (wasRecording && mounted) {
+      _interrupted = true;
     }
   }
 
@@ -197,10 +304,14 @@ class _RecordPageState extends State<RecordPage> {
     final camera = _camera!;
     try {
       await video.pause();
-      var end = video.value.position;
+      var end = await video.position ?? video.value.position;
       if (end > widget.b) end = widget.b;
       final file = await camera.stopVideoRecording();
-      if (!mounted) return;
+      _recordingStarted = false;
+      if (!mounted) {
+        await File(file.path).delete().catchError((Object _) => File(''));
+        return;
+      }
       await Navigator.of(context).pushReplacement(
         MaterialPageRoute<void>(
           builder: (_) => ComparePage(
@@ -224,6 +335,7 @@ class _RecordPageState extends State<RecordPage> {
         ),
       );
     } catch (e) {
+      await _abortRecording();
       _fail('结束录制失败：$e');
     }
   }

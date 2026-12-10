@@ -120,6 +120,18 @@ const Map<int, String> kBiliQualityNames = {
 
 /// 下载可以中途取消。
 class BiliCancelToken {
+  BiliCancelToken();
+
+  /// 跟着 [parent] 一起取消，也可以单独取消（不影响 parent）。
+  BiliCancelToken.linked(BiliCancelToken? parent) {
+    if (parent == null) return;
+    if (parent.isCancelled) {
+      _cancelled = true;
+    } else {
+      parent._onCancel(cancel);
+    }
+  }
+
   bool _cancelled = false;
   final List<void Function()> _listeners = [];
   bool get isCancelled => _cancelled;
@@ -131,7 +143,11 @@ class BiliCancelToken {
     }
   }
 
-  void _onCancel(void Function() l) => _listeners.add(l);
+  /// 注册取消回调，返回用来移除它的函数。
+  void Function() _onCancel(void Function() l) {
+    _listeners.add(l);
+    return () => _listeners.remove(l);
+  }
 }
 
 class BiliClient {
@@ -519,7 +535,8 @@ class BiliClient {
     var received = 0;
     final done = Completer<void>();
     late StreamSubscription<List<int>> sub;
-    cancel?._onCancel(() {
+    // 每次尝试（包括换备用地址）各注册一个，结束时移除。
+    final removeCancel = cancel?._onCancel(() {
       sub.cancel();
       if (!done.isCompleted) done.completeError(BiliException('已取消'));
     });
@@ -552,6 +569,7 @@ class BiliClient {
     try {
       await done.future;
     } finally {
+      removeCancel?.call();
       stall?.cancel();
       await sink.close();
     }
