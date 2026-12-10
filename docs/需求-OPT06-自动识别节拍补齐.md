@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 体验优化 / 补做 |
 | 优先级 | 高（V3 不做，识别出的拍点整体偏一个固定值，报数会一直早或晚；V4 不做，正在练的时候突然从头开始） |
-| 状态 | 已完成（`1ef9060`；模拟器补测和修正 `COMMIT2`）；AC-1 在模拟器上通过（误差 ≤ 5ms），低端机和真机没测 |
+| 状态 | 已完成（`1ef9060`；模拟器补测和修正 `4db7281`）；AC-1 在模拟器上通过（误差 ≤ 5ms），低端机和真机没测 |
 | 来源 | 产品经理对 FEAT-04（`97b80ea`、`22b34a3`，分支 `feat/feat04-auto-beat`）的只读验收，2026-12-10 |
 | 涉及代码 | `android/.../AudioDecoder.kt`、`lib/beat/beat_detect.dart`、`lib/beat/beat_detect_service.dart`、`lib/beat/metronome.dart`（`BeatController`）、`lib/ui/player_screen.dart`、`lib/store.dart` |
 | 测试文档 | [测试-OPT06-自动识别节拍补齐.md](测试-OPT06-自动识别节拍补齐.md) |
