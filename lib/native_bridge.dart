@@ -20,16 +20,25 @@ class NativeBridge {
 
   static void Function(String text)? _shareHandler;
   static void Function(int percent)? _stackProgress;
+  static void Function(String output)? _outputChanged;
 
   static void _listen() {
     _ch.setMethodCallHandler((call) async {
       switch (call.method) {
         case 'sharedText' when call.arguments is String:
           _shareHandler?.call(call.arguments as String);
+        case 'audioOutputChanged' when call.arguments is String:
+          _outputChanged?.call(call.arguments as String);
         case 'stackProgress' when call.arguments is int:
           _stackProgress?.call(call.arguments as int);
       }
     });
+  }
+
+  /// 插拔耳机、连上 / 断开蓝牙后，声音输出方式变了（OPT-07 3.2）。
+  static void onAudioOutputChanged(void Function(String output) handler) {
+    _outputChanged = handler;
+    _listen();
   }
 
   /// App 已经在运行时，又收到分享。

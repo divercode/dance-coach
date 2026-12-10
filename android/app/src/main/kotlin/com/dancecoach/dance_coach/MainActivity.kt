@@ -1,6 +1,7 @@
 package com.dancecoach.dance_coach
 
 import android.content.Intent
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.media.MediaCodec
@@ -26,6 +27,9 @@ class MainActivity : FlutterActivity() {
     private val clicks by lazy { ClickPlayer(applicationContext, mainHandler) }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            (getSystemService(AUDIO_SERVICE) as AudioManager).unregisterAudioDeviceCallback(deviceCallback)
+        }
         clicks.release()
         super.onDestroy()
     }
@@ -38,6 +42,9 @@ class MainActivity : FlutterActivity() {
         pendingShare = sharedText(intent)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dance_coach/native")
         channel = ch
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            (getSystemService(AUDIO_SERVICE) as AudioManager).registerAudioDeviceCallback(deviceCallback, mainHandler)
+        }
         ch.setMethodCallHandler { call, result ->
             when (call.method) {
                 "takeSharedText" -> {
@@ -98,6 +105,7 @@ class MainActivity : FlutterActivity() {
                     )
                 }
                 "audioOutput" -> result.success(audioOutput())
+                "outputLatency" -> result.success(outputLatency())
                 "canEncode" -> {
                     val w = call.argument<Number>("width")?.toInt() ?: 1080
                     val h = call.argument<Number>("height")?.toInt() ?: 1920
@@ -198,6 +206,31 @@ class MainActivity : FlutterActivity() {
     /**
      * 声音现在从哪里出（OPT-05 E3）：bluetooth、wired 或 speaker。起播延迟按它分开记。
      */
+    /**
+     * 系统报的输出延迟（毫秒，OPT-07 3.2）：AudioManager 的 getOutputLatency 是隐藏接口，用反射取；
+     * 取不到返回 null，Dart 端用 200ms。蓝牙没校准过时拿它作声音提前量的默认值。
+     */
+    private fun outputLatency(): Int? = try {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        val m = AudioManager::class.java.getMethod("getOutputLatency", Int::class.javaPrimitiveType)
+        (m.invoke(am, AudioManager.STREAM_MUSIC) as? Int)?.takeIf { it > 0 }
+    } catch (e: Throwable) {
+        Log.w(TAG, "outputLatency unavailable", e)
+        null
+    }
+
+    // 插拔耳机、连上 / 断开蓝牙时告诉 Dart 端（OPT-07 3.2：下一拍起换用新输出方式的提前量）。
+    private val deviceCallback by lazy {
+        object : AudioDeviceCallback() {
+            override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>?) = pushOutput()
+            override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>?) = pushOutput()
+        }
+    }
+
+    private fun pushOutput() {
+        channel?.invokeMethod("audioOutputChanged", audioOutput())
+    }
+
     private fun audioOutput(): String {
         val am = getSystemService(AUDIO_SERVICE) as AudioManager
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'beat/beat_grid.dart';
@@ -318,14 +320,21 @@ class PracticeEngine extends ChangeNotifier {
           microseconds: ((loopB - positionNow).inMicroseconds / _currentSpeed)
               .round(),
         );
+        // 跳转命令提前"跳回延迟"发出，A 点正好在视频本该到 B 点的时刻走起来（OPT-07 3.1），
+        // 第一拍按原拍子时刻念，不再往后挪（OPT-05 的方案 2 去掉了）。
+        final arrive = _jumpArrive;
+        if (arrive != null) {
+          return PlannedStart(
+            from: n.from,
+            at: arrive,
+            speed: n.speed,
+            serial: _startSerial + 1,
+          );
+        }
         if (left > _planAhead) return null;
-        // 跳回时视频一直在播，没法提前发命令：第一拍往后挪"跳回延迟"（OPT-05 E2，方案 2）。
         return PlannedStart(
           from: n.from,
-          at:
-              _now +
-              (left.isNegative ? Duration.zero : left) +
-              _latency(StartKind.seek),
+          at: _now + (left.isNegative ? Duration.zero : left),
           speed: n.speed,
           serial: _startSerial + 1,
         );
@@ -336,8 +345,68 @@ class PracticeEngine extends ChangeNotifier {
     }
   }
 
-  /// 离 B 点还有这么久（真实时间）时开始告诉节拍器"要跳回了"。比报数最长的听感起点加提前量大。
-  static const Duration _planAhead = Duration(milliseconds: 400);
+  /// 离 B 点还有这么久（真实时间）时开始告诉节拍器"要跳回了"。比报数最长的听感起点加提前量大
+  /// （蓝牙提前量可到 500ms，OPT-07 3.2，所以从 0.4 秒放宽到 1 秒）。
+  static const Duration _planAhead = Duration(milliseconds: 1000);
+
+  // ---------------------------------------------------------------- 提前跳回（OPT-07 3.1）
+
+  Timer? _jumpTimer;
+
+  /// 已经安排了提前跳回：A 点预计在这个时刻走起来（= 视频本该播到 B 点的时刻）。
+  Duration? _jumpArrive;
+  Duration _jumpB = Duration.zero;
+
+  /// 跳回延迟（真实时间）：要直接跳回时，跳转命令比视频到 B 点早这么久发。
+  Duration get jumpLead => _latency(StartKind.seek);
+
+  void _cancelJump() {
+    _jumpTimer?.cancel();
+    _jumpTimer = null;
+    _jumpArrive = null;
+  }
+
+  /// [pos] 是刚查到的精确位置。离"该发跳转命令"的时刻不到 [_planAhead] 时，用计时器按时刻发，
+  /// 不等下一帧查位置（去掉最多一帧的发现延迟）。
+  void _maybeScheduleJump(Duration pos) {
+    if (_jumpArrive != null || _settling || _currentSpeed <= 0) return;
+    final n = _peekLoopEnd();
+    if (n == null || !n.restart || !n.direct) return;
+    final untilB = Duration(
+      microseconds: ((loopB - pos).inMicroseconds / _currentSpeed).round(),
+    );
+    final fireIn = untilB - jumpLead;
+    if (fireIn > _planAhead) return;
+    _jumpArrive = _now + untilB;
+    _jumpB = loopB;
+    _jumpTimer = Timer(fireIn.isNegative ? Duration.zero : fireIn, () {
+      _jumpTimer = null;
+      _serial(_earlyJump);
+    });
+  }
+
+  Future<void> _earlyJump() async {
+    final arrive = _jumpArrive;
+    _jumpArrive = null;
+    if (arrive == null ||
+        _phase != PracticePhase.playing ||
+        _freeRun ||
+        _settling ||
+        loopB != _jumpB) {
+      return;
+    }
+    final n = _peekLoopEnd();
+    if (n == null || !n.restart || !n.direct) return;
+    // 这期间用户拖动、改速度了：按现在的位置推算到 B 点的时刻对不上，就不提前跳了（到 B 点照常跳）。
+    final expectB =
+        positionNow +
+        Duration(
+          microseconds: ((arrive - _now).inMicroseconds * _currentSpeed)
+              .round(),
+        );
+    if ((expectB - loopB).abs() > const Duration(milliseconds: 150)) return;
+    await _onLoopEnd();
+  }
 
   Future<void> _serial(Future<void> Function() fn) {
     _pending++;
@@ -454,7 +523,9 @@ class PracticeEngine extends ChangeNotifier {
       }
       return;
     }
-    // 查询期间用户可能改了 B 点，用最新的。
+    // 快到 B 点、要直接跳回：按计时器提前"跳回延迟"发跳转命令（OPT-07 3.1）。
+    _maybeScheduleJump(pos);
+    // 查询期间用户可能改了 B 点，用最新的。计时器没赶上时（或跳回延迟为 0）还是到 B 点再跳。
     if (pos >= loopB) {
       // 刚跳回起点的一小段时间里，播放器可能还报着旧位置，不能算又到了一次 B 点。
       // 还没确认走起来时也一样（跳回延迟可能比 250ms 长，OPT-05）。
@@ -620,6 +691,7 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   Future<void> _onLoopEnd() async {
+    _cancelJump();
     if (drilling) {
       await _onDrillLoopEnd();
       return;
@@ -727,8 +799,16 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   Future<void> _cancelToIdle() async {
+    // 倒计时、休息最后已经提前发了播放命令（OPT-05），视频走了一点：暂停后回到起点（OPT-07 3.3）。
+    final launched = _launched;
     _launched = false;
+    _cancelJump();
     await player.pause();
+    if (launched) {
+      final start = startPoint;
+      await player.seekTo(start);
+      _markSeek(start);
+    }
     _phase = PracticePhase.idle;
     _countdownRemaining = 0;
     _restRemaining = 0;
@@ -740,6 +820,7 @@ class PracticeEngine extends ChangeNotifier {
   Future<void> togglePlay() => _serial(() async {
     switch (_phase) {
       case PracticePhase.playing:
+        _cancelJump();
         await player.pause();
         _phase = PracticePhase.paused;
       case PracticePhase.paused:
@@ -804,6 +885,7 @@ class PracticeEngine extends ChangeNotifier {
   });
 
   Future<void> seek(Duration target) => _serial(() async {
+    _cancelJump();
     final t = _clamp(target);
     if (_phase == PracticePhase.countdown || _phase == PracticePhase.resting) {
       await _cancelToIdle();
@@ -832,6 +914,7 @@ class PracticeEngine extends ChangeNotifier {
   });
 
   Future<void> setSpeed(double speed) => _serial(() async {
+    _cancelJump();
     _config = _config.copyWith(speed: snapSpeed(speed));
     await _applySpeed(_config.speed);
     _notify();
@@ -839,6 +922,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 更新练习设置。速度变化立即生效；渐进加速在下一遍开始时接管速度。
   Future<void> updateConfig(PracticeConfig next) => _serial(() async {
+    _cancelJump();
     final speedChanged = next.speed != _config.speed;
     if (next.drillMode != _config.drillMode) _resetDrill();
     _config = next;
@@ -852,6 +936,7 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   void setA(Duration value) {
+    _cancelJump();
     _resetDrill();
     _a = _clamp(value);
     _normalizeAB();
@@ -859,6 +944,7 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   void setB(Duration value) {
+    _cancelJump();
     _resetDrill();
     _b = _clamp(value);
     _normalizeAB();
@@ -1076,6 +1162,7 @@ class PracticeEngine extends ChangeNotifier {
   void dispose() {
     // 排队中的动作可能还会写一次 position，等队列跑完再销毁它。
     _disposed = true;
+    _cancelJump();
     _chain.whenComplete(position.dispose);
     super.dispose();
   }

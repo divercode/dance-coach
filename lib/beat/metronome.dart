@@ -604,8 +604,8 @@ class MetronomeDriver {
   /// 拍子本身已经过去这么久（卡顿）就不补了（OPT-03 3.2：按拍子的时刻算，不按提前后的发声时刻算）。
   static const Duration _missLimit = Duration(milliseconds: 60);
 
-  /// 声音提前量的上限（OPT-02 3.4，−200～200ms）。
-  static const Duration maxSoundLead = Duration(milliseconds: 200);
+  /// 声音提前量的上限（OPT-02 3.4 是 200ms，OPT-07 3.2 蓝牙放宽到 500ms）。
+  static const Duration maxSoundLead = Duration(milliseconds: 500);
 
   /// 点播放时"按下到视频真正走起来"最多等多久（OPT-05 E1、O1）：
   /// 声音提前量上限 + 最长的听感起点 + 起播延迟。原来固定 200ms，提前量大时第一拍会被截晚。
@@ -761,7 +761,12 @@ class MetronomeDriver {
     required Duration wall,
     int? soundLeadMs,
     Duration? cutAt,
+    bool holding = false,
+    Duration cutLead = Duration.zero,
   }) {
+    // 起播、跳转后还没确认走起来（OPT-04 3.5）：不按位置排新的拍子，但已经排好、马上要响的那一声
+    // 照常响。提前跳回时（OPT-07 3.1），B 点前最后那一拍可能就在发跳转命令之后才到时刻。
+    if (holding && grid != null && settings.enabled && speed > 0) return;
     if (!playing || grid == null || !settings.enabled || speed <= 0) {
       reset();
       return;
@@ -846,7 +851,9 @@ class MetronomeDriver {
       return;
     }
     final delay = untilBeat - (soundLead?.call(number, level) ?? Duration.zero);
-    if (delay > _window) return;
+    // 马上要跳回（[cutAt]）时，跳转命令比视频到 B 点早 [cutLead] 发出：B 点前这段里的拍子
+    // 要在发命令之前就排好（OPT-07 3.1）。
+    if (delay > _window + (cutAt != null ? cutLead : Duration.zero)) return;
     final volume = settings.volume;
     _pendingIndex = next;
     _pending?.cancel();

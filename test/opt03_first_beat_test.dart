@@ -53,6 +53,9 @@ class FakePlayer implements PlayerPort {
   /// 每次发播放命令的时刻（OPT-05：看视频是不是提前起播）。
   final List<Duration> playCalls = [];
 
+  /// 每次发跳转命令的时刻和目标（OPT-07：看是不是提前跳回）。
+  final List<(Duration, Duration)> seekCalls = [];
+
   /// 跳转后这么久里，查位置还报旧位置。
   Duration staleFor = Duration.zero;
 
@@ -76,6 +79,7 @@ class FakePlayer implements PlayerPort {
   Future<void> pause() async => playing = false;
   @override
   Future<void> seekTo(Duration p) async {
+    seekCalls.add((clock(), p));
     _old = pos;
     _staleUntil = clock() + staleFor;
     pos = p;
@@ -175,8 +179,10 @@ class Sim {
       position: engine.positionNow,
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing && engine.positionSettled,
+      holding: engine.phase == PracticePhase.playing && !engine.positionSettled,
       wall: now,
       cutAt: engine.cutAt,
+      cutLead: engine.jumpLead, // 和界面一样（OPT-07 3.1）
     );
   }
 

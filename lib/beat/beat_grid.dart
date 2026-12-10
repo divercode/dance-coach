@@ -340,7 +340,24 @@ class MetronomeSettings {
     this.compatSound = false,
     this.sound = MetronomeSound.voice,
     this.soundLeadCompatMs,
+    this.outputLeads = const {},
+    this.btPromptShown = false,
   });
+
+  /// 输出方式（OPT-07 3.2），和 `start_latency.dart` 的 `AudioOutput` 一致。
+  static const speaker = 'speaker';
+  static const wired = 'wired';
+  static const bluetooth = 'bluetooth';
+
+  /// 蓝牙没校准过、系统也报不出输出延迟时的默认提前量。
+  static const int bluetoothFallbackMs = 200;
+
+  /// 提前量下限；上限外放 / 有线 200ms，蓝牙放宽到 500ms（OPT-07 3.2）。
+  static const int minLeadMs = -200;
+  static int maxLeadMs(String output) => output == bluetooth ? 500 : 200;
+
+  static String _engineKey(String? engine) =>
+      engine == 'track' ? 'track' : 'pool';
 
   final bool enabled;
 
@@ -367,16 +384,61 @@ class MetronomeSettings {
   /// 没单独调过（null）时沿用 [soundLeadMs]。
   final int? soundLeadCompatMs;
 
-  /// [engine]（`pool` 或 `track`）的声音提前量。
-  int leadMsFor(String? engine) =>
-      engine == 'track' ? (soundLeadCompatMs ?? soundLeadMs) : soundLeadMs;
+  /// 有线耳机、蓝牙的声音提前量（OPT-07 3.2），键是"发声方式:输出方式"，
+  /// 例如 `pool:bluetooth`。外放的还在 [soundLeadMs]、[soundLeadCompatMs]（旧数据就是外放的）。
+  final Map<String, int> outputLeads;
 
-  /// 改 [engine] 的声音提前量，另一种方式的不动。
-  MetronomeSettings withLeadFor(String? engine, int ms) {
-    final v = ms.clamp(-200, 200);
+  /// 已经提示过"蓝牙有延迟，建议校准一次"（只提示一次）。
+  final bool btPromptShown;
+
+  /// [engine]（`pool` 或 `track`）在 [output] 下的声音提前量。
+  ///
+  /// - 外放：原来的值；
+  /// - 有线：单独校准过就用它，否则沿用外放；
+  /// - 蓝牙：单独校准过就用它，否则用系统报的输出延迟 [bluetoothDefaultMs]，再没有就 200ms。
+  int leadMsFor(
+    String? engine, {
+    String output = speaker,
+    int? bluetoothDefaultMs,
+  }) {
+    final speakerLead = engine == 'track'
+        ? (soundLeadCompatMs ?? soundLeadMs)
+        : soundLeadMs;
+    if (output == speaker) return speakerLead;
+    final own = outputLeads['${_engineKey(engine)}:$output'];
+    if (own != null) return own;
+    if (output == bluetooth) {
+      return (bluetoothDefaultMs ?? bluetoothFallbackMs).clamp(
+        minLeadMs,
+        maxLeadMs(bluetooth),
+      );
+    }
+    return speakerLead;
+  }
+
+  /// [engine] 在 [output] 下单独校准过。外放总是算有（旧数据、默认 0 都是外放的值）。
+  bool hasLeadFor(String? engine, String output) =>
+      output == speaker ||
+      outputLeads.containsKey('${_engineKey(engine)}:$output');
+
+  /// 改 [engine] 在 [output] 下的声音提前量，别的方式、别的输出的不动。
+  MetronomeSettings withLeadFor(
+    String? engine,
+    int ms, {
+    String output = speaker,
+  }) {
+    final v = ms.clamp(minLeadMs, maxLeadMs(output));
+    if (output != speaker) {
+      return copyWith(
+        outputLeads: {...outputLeads, '${_engineKey(engine)}:$output': v},
+      );
+    }
     return engine == 'track'
         ? copyWith(soundLeadCompatMs: v)
-        : copyWith(soundLeadMs: v, soundLeadCompatMs: soundLeadCompatMs ?? soundLeadMs);
+        : copyWith(
+            soundLeadMs: v,
+            soundLeadCompatMs: soundLeadCompatMs ?? soundLeadMs,
+          );
   }
 
   MetronomeSettings copyWith({
@@ -389,7 +451,11 @@ class MetronomeSettings {
     bool? compatSound,
     MetronomeSound? sound,
     int? soundLeadCompatMs,
+    Map<String, int>? outputLeads,
+    bool? btPromptShown,
   }) => MetronomeSettings(
+    outputLeads: outputLeads ?? this.outputLeads,
+    btPromptShown: btPromptShown ?? this.btPromptShown,
     enabled: enabled ?? this.enabled,
     volume: volume ?? this.volume,
     accent: accent ?? this.accent,
@@ -411,7 +477,21 @@ class MetronomeSettings {
     'compatSound': compatSound,
     'sound': sound.name,
     if (soundLeadCompatMs != null) 'soundLeadCompatMs': soundLeadCompatMs,
+    if (outputLeads.isNotEmpty) 'outputLeads': outputLeads,
+    if (btPromptShown) 'btPromptShown': true,
   };
+
+  static Map<String, int> _outputLeadsFromJson(Object? v) {
+    if (v is! Map) return const {};
+    return {
+      for (final e in v.entries)
+        if (e.key is String && e.value is num)
+          e.key as String: (e.value as num).toInt().clamp(
+            minLeadMs,
+            maxLeadMs((e.key as String).split(':').last),
+          ),
+    };
+  }
 
   factory MetronomeSettings.fromJson(Map<String, Object?> j) {
     const d = MetronomeSettings();
@@ -431,6 +511,8 @@ class MetronomeSettings {
           ? MetronomeSound.click
           : MetronomeSound.voice,
       soundLeadCompatMs: (j['soundLeadCompatMs'] as num?)?.toInt().clamp(-200, 200),
+      outputLeads: _outputLeadsFromJson(j['outputLeads']),
+      btPromptShown: j['btPromptShown'] as bool? ?? false,
     );
   }
 }

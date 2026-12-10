@@ -83,6 +83,51 @@ class _PlayerScreenState extends State<PlayerScreen>
   final StartLatencyTracker _latency = StartLatencyTracker.instance;
   PracticePhase? _lastPhase;
 
+  /// 当前发声方式、当前输出方式（外放 / 有线 / 蓝牙）的声音提前量（OPT-07 3.2）。
+  /// 每帧现取：插拔耳机、连上蓝牙后，下一拍起就用新方式的值。
+  int get _leadMs => _latency.leadFor(_beat.settings, _click.engine);
+
+  /// 第一次用蓝牙开节拍器、蓝牙还没校准过：提示一次"蓝牙有延迟，建议校准一次"（OPT-07 3.2）。
+  void _maybePromptBluetooth() {
+    final s = _beat.settings;
+    if (!mounted ||
+        s.btPromptShown ||
+        !_beat.active ||
+        _latency.output != AudioOutput.bluetooth ||
+        s.hasLeadFor(_click.engine, AudioOutput.bluetooth)) {
+      return;
+    }
+    _beat.updateSettings(s.copyWith(btPromptShown: true));
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: const Text('蓝牙有延迟，建议校准一次'),
+          duration: const Duration(seconds: 8),
+          action: SnackBarAction(label: '去校准', onPressed: _openCalibrate),
+        ),
+      );
+  }
+
+  /// 打开声音提前量校准（和设置里的"校准"一样：在播就暂停，倒计时、休息中就取消）。
+  void _openCalibrate() {
+    final engine = _engine;
+    if (!mounted) return;
+    if (engine != null) {
+      if (engine.phase == PracticePhase.playing) {
+        engine.togglePlay();
+      } else if (engine.phase == PracticePhase.countdown ||
+          engine.phase == PracticePhase.resting) {
+        engine.stop();
+      }
+    }
+    showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => CalibrateDialog(beat: _beat, click: _click),
+    );
+  }
+
   /// 正在跟拍：下方控件换成敲击面板。
   bool _tapAlong = false;
 
@@ -108,6 +153,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     _latency.refreshOutput();
     _restoreLastVideo();
     NativeBridge.onSharedText(_openBili);
+    // 插拔耳机、连上蓝牙：下一拍起用新输出方式的提前量（OPT-07 3.2）。
+    NativeBridge.onAudioOutputChanged(_latency.setOutput);
+    _latency.addListener(_maybePromptBluetooth);
     NativeBridge.takeSharedText().then((text) {
       if (text != null) _openBili(text);
     });
@@ -126,6 +174,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _metro.dispose();
     _click.dispose();
     _beat.removeListener(_onBeatChanged);
+    _latency.removeListener(_maybePromptBluetooth);
     _beat.dispose();
     _hideTimer?.cancel();
     _cancelCountdown();
@@ -190,7 +239,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   void _scheduleCountdown(PracticeEngine engine) {
     _cancelCountdown();
     final s = _beat.settings;
-    final lead = Duration(milliseconds: s.leadMsFor(_click.engine));
+    final lead = Duration(milliseconds: _leadMs);
     final numbers = engine.countdownNumberList;
     final times = engine.countdownTimes;
     final now = _clock.elapsed;
@@ -445,7 +494,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         speed: planned.speed,
         serial: planned.serial,
         now: wall,
-        soundLeadMs: _beat.settings.leadMsFor(_click.engine),
+        soundLeadMs: _leadMs,
       );
     } else {
       _metro.dropUnstarted(engine.startSerial);
@@ -456,9 +505,12 @@ class _PlayerScreenState extends State<PlayerScreen>
       position: engine.positionNow,
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing && engine.positionSettled,
+      // 跳转后还没确认走起来：已排好的那一声照常响（OPT-07 3.1）。
+      holding: engine.phase == PracticePhase.playing && !engine.positionSettled,
       wall: wall,
-      soundLeadMs: _beat.settings.leadMsFor(_click.engine),
+      soundLeadMs: _leadMs,
       cutAt: engine.cutAt, // 要跳回时 B 点那一拍不念（OPT-03 3.3）
+      cutLead: engine.jumpLead, // 跳转命令提前这么久发，B 点前的拍子先排好（OPT-07 3.1）
     );
   }
 
@@ -467,7 +519,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 第一拍按那个时刻排；起播延迟够长时就不用再等。
   Duration _preRoll(Duration from, double speed, int serial, Duration latency) {
     if (!_beat.active) return Duration.zero;
-    final leadMs = _beat.settings.leadMsFor(_click.engine);
+    final leadMs = _leadMs;
     final d = _metro.startDelay(
       grid: _beat.grid,
       settings: _beat.settings,
@@ -534,6 +586,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _click.setSound(s.sound);
     }
     _applyMusicVolume();
+    _maybePromptBluetooth(); // 刚打开节拍器、正连着蓝牙（OPT-07 3.2）
     _updateClickActive();
     _scheduleSave();
   }
