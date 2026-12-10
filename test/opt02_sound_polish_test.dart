@@ -114,7 +114,10 @@ void main() {
         async.elapse(const Duration(milliseconds: 1));
       }
       expect(fired.length, greaterThanOrEqualTo(9));
-      for (final (at, n, level) in fired) {
+      // OPT-03 3.2：视频正好从"七"（0 秒）开始、又没有提前安排时，这一拍也要念（立刻念，会晚），
+      // 不再跳过；不晚由界面的 preRoll 保证（见 opt03_first_beat_test.dart）。这里只看之后的拍子。
+      expect(fired.first.$2, 7);
+      for (final (at, n, level) in fired.skip(1)) {
         // 听感起点到达的时刻 = 发声时刻 + 这个字的起点 + 声音提前量，应该正好在拍上。
         final heard = at + lead(n, level) + const Duration(milliseconds: 30);
         final beatIdx = grid.beatIndexAt(heard).round();

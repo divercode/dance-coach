@@ -167,11 +167,117 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   /// 每遍实际开始播放的位置（A 点减去提前量）。
-  Duration get startPoint {
+  Duration get startPoint => _startPointFor(_stepIndex);
+
+  /// 分解练习第 [step] 步（不在分解练习时就是 A 点）每遍开始播放的位置。
+  Duration _startPointFor(int step) {
+    var a = effectiveA;
+    final plan = drillPlan;
+    if (plan.isNotEmpty) {
+      a = eights[plan[step.clamp(0, plan.length - 1)].first].start;
+    }
     final lead = Duration(milliseconds: (_config.leadInSeconds * 1000).round());
-    final s = loopA - lead;
+    final s = a - lead;
     return s < Duration.zero ? Duration.zero : s;
   }
+
+  // ---------------------------------------------------------------- 给节拍器的"开始计划"（OPT-03）
+
+  /// 每次开始播放（点播放、倒计时 / 休息结束、AB 直接跳回）加一。
+  int _startSerial = 0;
+  int get startSerial => _startSerial;
+
+  /// 点播放前先等一会儿再开始播视频，让第一拍的字来得及提前念（OPT-03 3.1）。
+  /// 参数：从哪里开始播、速度、这次开始的编号；返回要等多久。界面在里面顺便安排好第一拍。
+  Duration Function(Duration from, double speed, int serial)? preRoll;
+
+  /// 这一遍到 B 点以后会怎样：null 表示不在循环练习里（自由播放、播完继续播）。
+  ({bool restart, bool direct, Duration from, double speed})? _peekLoopEnd() {
+    if (!practiceMode || _freeRun) return null;
+    const stop = (
+      restart: false,
+      direct: false,
+      from: Duration.zero,
+      speed: 1.0,
+    );
+    var nextLoop = _loopIndex + 1;
+    var nextStep = _stepIndex;
+    if (drilling) {
+      if (_loopIndex >= drillRepeat) {
+        // 无限：停下等"下一步"；最后一步：练完。
+        if (_config.repeatCount == 0) return stop;
+        if (_stepIndex >= drillPlan.length - 1) return stop;
+        nextStep++;
+        nextLoop = 1;
+      }
+    } else {
+      final repeat = _config.repeatCount;
+      if (repeat != 0 && _loopIndex >= repeat) {
+        return _config.endAction == EndAction.continuePlaying ? null : stop;
+      }
+    }
+    return (
+      restart: true,
+      direct: _config.restSeconds == 0 && !_countdownActiveFor(nextLoop),
+      from: _startPointFor(nextStep),
+      speed: snapSpeed(
+        _config.trainerEnabled
+            ? _config.trainerSpeedFor(nextLoop)
+            : _config.speed,
+      ),
+    );
+  }
+
+  /// 马上要从 B 点跳回去时是 B 点：B 点那一拍不念，由跳回后的第一拍代替（OPT-03 3.3）。
+  /// 不跳回（自由播放、最后一遍、无限分解练习停下）时为 null，B 点那拍照常念。
+  Duration? get cutAt {
+    if (_phase != PracticePhase.playing) return null;
+    final n = _peekLoopEnd();
+    return n != null && n.restart ? loopB : null;
+  }
+
+  /// 已经确定的下一次开始：从哪里、在什么时刻（[clock] 的时间）、什么速度、第几次开始（OPT-03 3.1）。
+  /// 倒计时中、休息中（后面不倒计时）、快到 B 点要直接跳回时有值。
+  PlannedStart? get plannedStart {
+    switch (_phase) {
+      case PracticePhase.countdown:
+        return PlannedStart(
+          from: startPoint,
+          at: countdownPlayAt,
+          speed: _currentSpeed,
+          serial: _startSerial + 1,
+        );
+      case PracticePhase.resting:
+        if (_countdownActiveFor(_loopIndex)) return null;
+        return PlannedStart(
+          from: startPoint,
+          at: _deadline,
+          speed: _currentSpeed,
+          serial: _startSerial + 1,
+        );
+      case PracticePhase.playing:
+        final n = _peekLoopEnd();
+        if (n == null || !n.restart || !n.direct) return null;
+        final left = Duration(
+          microseconds: ((loopB - positionNow).inMicroseconds / _currentSpeed)
+              .round(),
+        );
+        if (left > _planAhead) return null;
+        return PlannedStart(
+          from: n.from,
+          at: _now + (left.isNegative ? Duration.zero : left),
+          speed: n.speed,
+          serial: _startSerial + 1,
+        );
+      case PracticePhase.idle:
+      case PracticePhase.paused:
+      case PracticePhase.finished:
+        return null;
+    }
+  }
+
+  /// 离 B 点还有这么久（真实时间）时开始告诉节拍器"要跳回了"。比报数最长的听感起点加提前量大。
+  static const Duration _planAhead = Duration(milliseconds: 400);
 
   Future<void> _serial(Future<void> Function() fn) {
     _pending++;
@@ -344,7 +450,17 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> _play() async {
+  /// [fresh]：用户点播放（不是倒计时、休息结束）。这时界面来不及提前安排第一拍，
+  /// 先问 [preRoll] 要等多久再开始播（OPT-03 3.1）。
+  Future<void> _play({bool fresh = false}) async {
+    final serial = ++_startSerial;
+    final pre = preRoll;
+    if (fresh && pre != null) {
+      final from = await player.position();
+      final d = pre(from, _currentSpeed, serial);
+      if (d > Duration.zero) await Future<void>.delayed(d);
+      if (_disposed) return;
+    }
     _phase = PracticePhase.playing;
     _needSync = true;
     await player.play();
@@ -378,7 +494,7 @@ class PracticeEngine extends ChangeNotifier {
     if (_countdownActiveFor(1)) {
       _beginCountdown();
     } else {
-      await _play();
+      await _play(fresh: true);
     }
   }
 
@@ -391,7 +507,7 @@ class PracticeEngine extends ChangeNotifier {
       await player.seekTo(Duration.zero);
       _markSeek(Duration.zero);
     }
-    await _play();
+    await _play(fresh: true);
   }
 
   Future<void> _onLoopEnd() async {
@@ -471,6 +587,7 @@ class PracticeEngine extends ChangeNotifier {
     }
 
     // 不休息也不倒计时：直接跳回起点，不暂停。
+    _startSerial++;
     await player.seekTo(start);
     _markSeek(start);
     _ignoreEndUntil = _now + const Duration(milliseconds: 250);
@@ -514,7 +631,7 @@ class PracticeEngine extends ChangeNotifier {
         await player.pause();
         _phase = PracticePhase.paused;
       case PracticePhase.paused:
-        await _play();
+        await _play(fresh: true);
       case PracticePhase.countdown:
       case PracticePhase.resting:
         await _cancelToIdle();
@@ -760,7 +877,7 @@ class PracticeEngine extends ChangeNotifier {
       if (_countdownActiveFor(1)) {
         _beginCountdown();
       } else {
-        await _play();
+        await _play(fresh: true);
       }
     } else {
       _phase = PracticePhase.idle;
@@ -840,4 +957,27 @@ class PracticeEngine extends ChangeNotifier {
     _chain.whenComplete(position.dispose);
     super.dispose();
   }
+}
+
+/// 节拍器要提前知道的"下一次开始播放"（OPT-03 3.1）。
+class PlannedStart {
+  const PlannedStart({
+    required this.from,
+    required this.at,
+    required this.speed,
+    required this.serial,
+  });
+
+  /// 从视频的哪里开始播。
+  final Duration from;
+
+  /// 什么时候开始（和引擎的时钟同一个时间）。
+  final Duration at;
+  final double speed;
+
+  /// 这是第几次开始，和 [PracticeEngine.startSerial] 对应。
+  final int serial;
+
+  @override
+  String toString() => 'PlannedStart($from @ $at ×$speed #$serial)';
 }

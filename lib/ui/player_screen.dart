@@ -361,6 +361,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       );
       engine.onCountTick = (remaining) => _onCountTick(engine, remaining);
       engine.onNotice = _toast;
+      engine.preRoll = _preRoll;
       if (saved != null) {
         await engine.restore(
           a: saved.a,
@@ -410,6 +411,22 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (engine == null) return;
     final wall = _clock.elapsed;
     engine.tick(wall);
+    // 已经知道什么时候从哪里开始播（倒计时、休息结束、快到 B 点要跳回）：提前安排第一拍（OPT-03 3.1）。
+    final planned = engine.plannedStart;
+    if (planned != null) {
+      _metro.prime(
+        grid: _beat.grid,
+        settings: _beat.settings,
+        from: planned.from,
+        at: planned.at,
+        speed: planned.speed,
+        serial: planned.serial,
+        now: wall,
+        soundLeadMs: _beat.settings.leadMsFor(_click.engine),
+      );
+    } else {
+      _metro.dropUnstarted(engine.startSerial);
+    }
     _metro.onFrame(
       grid: _beat.grid,
       settings: _beat.settings,
@@ -418,7 +435,34 @@ class _PlayerScreenState extends State<PlayerScreen>
       playing: engine.phase == PracticePhase.playing,
       wall: wall,
       soundLeadMs: _beat.settings.leadMsFor(_click.engine),
+      cutAt: engine.cutAt, // 要跳回时 B 点那一拍不念（OPT-03 3.3）
     );
+  }
+
+  /// 点播放时：节拍器在响的话，视频稍等一下再开始（最多 0.2 秒），让第一拍的字先念起来，
+  /// 听起来正好落在拍子上（OPT-03 3.1）。
+  Duration _preRoll(Duration from, double speed, int serial) {
+    if (!_beat.active) return Duration.zero;
+    final leadMs = _beat.settings.leadMsFor(_click.engine);
+    final d = _metro.startDelay(
+      grid: _beat.grid,
+      settings: _beat.settings,
+      from: from,
+      speed: speed,
+      soundLeadMs: leadMs,
+    );
+    final now = _clock.elapsed;
+    _metro.prime(
+      grid: _beat.grid,
+      settings: _beat.settings,
+      from: from,
+      at: now + d,
+      speed: speed,
+      serial: serial,
+      now: now,
+      soundLeadMs: leadMs,
+    );
+    return d;
   }
 
   /// 引擎状态变了：需要时开关逐帧驱动，并安排自动保存。
@@ -432,6 +476,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     // 暂停、倒计时、休息时不响，已经排好的那一声也取消。
     if (engine.phase != PracticePhase.playing) _metro.reset();
+    // 停下、暂停、练完：提前安排的第一拍也取消。
+    if (engine.phase == PracticePhase.idle ||
+        engine.phase == PracticePhase.paused ||
+        engine.phase == PracticePhase.finished) {
+      _metro.cancelPrime();
+    }
     if (engine.phase != PracticePhase.countdown) _cancelVoiceCount();
     _updateClickActive();
     _scheduleSave();

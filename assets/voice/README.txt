@@ -1,7 +1,7 @@
 节拍器报数声音（FEAT-02、OPT-02）
 
 n1.wav ～ n8.wav：普通话"一"～"八"
-a1.wav、a5.wav：  "一""五"的重音版（比普通版响 3.5dB，音调更高）
+a1.wav、a5.wav：  "一""五"的重音版（音调更高，比普通版响 3.2dB；普通版统一到 −11.8dB，峰值不超过 −0.2dB，OPT-03）
 onsets.json：     每个字的"听感起点"（毫秒）。App 发声时每个字提前这么多，让听到"这一下"的
                   时刻正好落在拍子上。由处理脚本自动生成，换素材时会一起更新
 
@@ -41,6 +41,6 @@ output people get from use of my program?"），这些音频可以随 App 分发
 放进 App：
   1. 把 10 个文件放到一个目录，例如 D:\voice-raw\
   2. 在仓库根目录运行：dart run tool/voice/process.dart D:\voice-raw
-     脚本会输出每个字的时长、响度、峰值、听感起点，并覆盖 assets/voice/ 下的文件和 onsets.json
+     脚本会输出每个字的时长、响度、峰值、不限幅时的峰值、听感起点，并覆盖 assets/voice/ 下的文件和 onsets.json
   3. 跑 flutter test（会检查响度、听感起点、时长、总大小），再打包
   4. 把本文件"来源""授权"两段改成录音人和授权说明（录音人要书面同意用于 App）

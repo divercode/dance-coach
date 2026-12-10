@@ -55,7 +55,9 @@ class ClickSound extends ChangeNotifier {
 
   /// 载入时自动换了发声方式（和 [preferredEngine] 不一样），界面要提示重新调提前量（OPT-02 3.4）。
   bool get switchedEngine =>
-      _status == ClickStatus.ready && _engine != null && _engine != preferredEngine;
+      _status == ClickStatus.ready &&
+      _engine != null &&
+      _engine != preferredEngine;
 
   /// 最近一次失败的原因（写日志、给开发者看）。
   String? _error;
@@ -145,7 +147,9 @@ class ClickSound extends ChangeNotifier {
   }
 
   void _sendActive() {
-    _ch.invokeMethod<void>('clickActive', {'active': _active}).catchError((Object _) {});
+    _ch
+        .invokeMethod<void>('clickActive', {'active': _active})
+        .catchError((Object _) {});
   }
 
   /// 第 [number] 拍、[level] 档这一声自己要提前多少：报数时是这个字的听感起点，嗒嗒声是 0。
@@ -160,12 +164,15 @@ class ClickSound extends ChangeNotifier {
       for (final name in voiceAssets)
         (await rootBundle.load('assets/voice/$name.wav')).buffer.asUint8List(),
     ];
-    final json =
-        jsonDecode(await rootBundle.loadString('assets/voice/onsets.json')) as Map;
+    final json = jsonDecode(
+      await rootBundle.loadString('assets/voice/onsets.json'),
+    ) as Map;
     final ms = (json['onsetMs'] as Map).cast<String, Object?>();
     return (
       wavs: wavs,
-      onsetMs: [for (final name in voiceAssets) (ms[name] as num?)?.toInt() ?? 0],
+      onsetMs: [
+        for (final name in voiceAssets) (ms[name] as num?)?.toInt() ?? 0,
+      ],
     );
   }
 
@@ -183,7 +190,10 @@ class ClickSound extends ChangeNotifier {
       if (raw.wavs.length == voiceAssets.length &&
           raw.onsetMs.length == voiceAssets.length) {
         voice = [for (final w in raw.wavs) resampleWav(w)];
-        _onsets = [for (final ms in raw.onsetMs) Duration(milliseconds: ms.clamp(0, 200))];
+        _onsets = [
+          for (final ms in raw.onsetMs)
+            Duration(milliseconds: ms.clamp(0, 200)),
+        ];
       } else {
         debugPrint(
           'ClickSound: voice assets: expected ${voiceAssets.length}, got ${raw.wavs.length}',
@@ -446,15 +456,21 @@ class ClickSound extends ChangeNotifier {
       final t = i / sampleRate;
       final env = (t < attack ? t / attack : 1.0) * math.exp(-t * 28);
       final w = 2 * math.pi * frequency * t;
-      final v = (0.65 * math.sin(w) + 0.25 * math.sin(2 * w) + 0.1 * math.sin(3 * w)) *
+      final v =
+          (0.65 * math.sin(w) +
+              0.25 * math.sin(2 * w) +
+              0.1 * math.sin(3 * w)) *
           env *
           0.98;
-      data.setInt16(44 + i * 2, (v.clamp(-1.0, 1.0) * 32767).round(), Endian.little);
+      data.setInt16(
+        44 + i * 2,
+        (v.clamp(-1.0, 1.0) * 32767).round(),
+        Endian.little,
+      );
     }
     return data.buffer.asUint8List();
   }
 }
-
 
 /// 节拍网格和节拍器设置。网格按视频保存（存在练习状态里），设置是全局的。
 class BeatController extends ChangeNotifier {
@@ -529,6 +545,24 @@ class MetronomeDriver {
   /// 跳转后，刚刚过去这么一点的拍子仍然要响（例如 A 点正好在拍子上）。
   static const Duration _catchUp = Duration(milliseconds: 25);
 
+  /// 拍子本身已经过去这么久（卡顿）就不补了（OPT-03 3.2：按拍子的时刻算，不按提前后的发声时刻算）。
+  static const Duration _missLimit = Duration(milliseconds: 60);
+
+  /// 点播放时最多为第一拍等这么久再开始播视频（OPT-03 3.1）。
+  static const Duration maxStartDelay = Duration(milliseconds: 200);
+
+  // 提前安排好的"开始播放后的第一拍"（OPT-03 3.1）。
+  Timer? _primeTimer;
+  int? _primeIndex;
+  int? _primeSerial;
+  Duration? _primeAt;
+  BeatGrid? _primeGrid;
+  bool _primeFired = false;
+  Duration _primeFiredWall = Duration.zero;
+
+  /// 正在等的那一拍已经安排了，还没响。
+  bool get primed => _primeTimer != null;
+
   void reset() {
     _pending?.cancel();
     _pending = null;
@@ -537,8 +571,108 @@ class MetronomeDriver {
     _lastPos = null;
   }
 
+  /// 不再开始了（暂停、取消、停下）：提前安排的第一拍也取消。
+  void cancelPrime() {
+    _primeTimer?.cancel();
+    _primeTimer = null;
+    _primeIndex = null;
+    _primeSerial = null;
+    _primeAt = null;
+    _primeGrid = null;
+    _primeFired = false;
+  }
+
+  /// 编号 [startedSerial] 之后的那次开始还没发生、计划又没了（例如快到 B 点时用户拖走了）：取消。
+  void dropUnstarted(int startedSerial) {
+    final s = _primeSerial;
+    if (s != null && s > startedSerial && !_primeFired) cancelPrime();
+  }
+
+  (BeatInfo, ClickLevel, Duration) _firstBeat(
+    BeatGrid grid,
+    MetronomeSettings settings,
+    Duration from,
+    double speed,
+    int? soundLeadMs,
+  ) {
+    final index = grid.beatIndexAt(from - _catchUp * speed).ceil();
+    final beat = grid.beat(index);
+    final level = clickLevelFor(beat.number, settings.accent, grid.beatsPerBar);
+    final untilBeat = Duration(
+      microseconds: ((beat.time - from).inMicroseconds / speed).round(),
+    );
+    // 第一拍的字要比"开始播放"早多少开始念（负数表示晚多少）。
+    final early =
+        Duration(milliseconds: soundLeadMs ?? settings.soundLeadMs) +
+        (soundLead?.call(beat.number, level) ?? Duration.zero) -
+        untilBeat;
+    return (beat, level, early);
+  }
+
+  /// 点播放时为了让第一拍的字来得及提前念，视频要晚多久开始（0～[maxStartDelay]）。
+  Duration startDelay({
+    required BeatGrid? grid,
+    required MetronomeSettings settings,
+    required Duration from,
+    required double speed,
+    int? soundLeadMs,
+  }) {
+    if (grid == null || !settings.enabled || speed <= 0) return Duration.zero;
+    final (_, _, early) = _firstBeat(grid, settings, from, speed, soundLeadMs);
+    if (early <= Duration.zero) return Duration.zero;
+    return early > maxStartDelay ? maxStartDelay : early;
+  }
+
+  /// 已经知道视频将在 [at]（和 [now] 同一个时钟）从 [from] 开始播（倒计时、休息结束、AB 跳回、
+  /// 点播放），提前把第一拍安排好：发声时刻 = 开始时刻 + 到这一拍的时间 − 声音提前量 − 字的听感起点。
+  /// 同一次开始（[serial] 相同）重复调用时只在计划时刻变了时重新安排。
+  void prime({
+    required BeatGrid? grid,
+    required MetronomeSettings settings,
+    required Duration from,
+    required Duration at,
+    required double speed,
+    required int serial,
+    required Duration now,
+    int? soundLeadMs,
+  }) {
+    if (grid == null || !settings.enabled || speed <= 0) {
+      cancelPrime();
+      return;
+    }
+    if (_primeSerial == serial && _primeGrid == grid) {
+      if (_primeFired) return;
+      final last = _primeAt;
+      if (last != null && (at - last).abs() < const Duration(milliseconds: 3)) {
+        return;
+      }
+    }
+    _primeTimer?.cancel();
+    final (beat, level, early) = _firstBeat(
+      grid,
+      settings,
+      from,
+      speed,
+      soundLeadMs,
+    );
+    final delay = at - early - now;
+    _primeIndex = beat.index;
+    _primeSerial = serial;
+    _primeAt = at;
+    _primeGrid = grid;
+    _primeFired = false;
+    final volume = settings.volume;
+    _primeTimer = Timer(delay.isNegative ? Duration.zero : delay, () {
+      _primeTimer = null;
+      _primeFired = true;
+      _primeFiredWall = _lastWall;
+      play(level, volume, beat.number);
+    });
+  }
+
   /// 每帧调用。[playing] 为 false（暂停、倒计时、休息）时不响。
   /// [soundLeadMs] 是当前发声方式的"声音提前量"（OPT-02 3.4），不传就用 [settings] 里的。
+  /// [cutAt]：马上要从这里跳回去（OPT-03 3.3），这个位置及以后的拍子不念，由跳回后的第一拍代替。
   void onFrame({
     required BeatGrid? grid,
     required MetronomeSettings settings,
@@ -547,11 +681,13 @@ class MetronomeDriver {
     required bool playing,
     required Duration wall,
     int? soundLeadMs,
+    Duration? cutAt,
   }) {
     if (!playing || grid == null || !settings.enabled || speed <= 0) {
       reset();
       return;
     }
+    if (_primeGrid != null && _primeGrid != grid) cancelPrime();
     final last = _lastPos;
     if (last != null) {
       final expected =
@@ -564,28 +700,64 @@ class MetronomeDriver {
     _lastPos = position;
     _lastWall = wall;
 
+    // 提前安排的那一拍响过一会儿了、视频也播过去了：不用再记着。
+    // 只看位置不够：AB 跳回时那一拍是 A 点的拍子，跳回之前视频还在 B 点附近。
+    final p = _primeIndex;
+    if (p != null &&
+        _primeFired &&
+        wall - _primeFiredWall > const Duration(milliseconds: 500) &&
+        position - grid.beatTime(p) > const Duration(milliseconds: 300)) {
+      cancelPrime();
+    }
+
     final lead = Duration(
-      microseconds: ((soundLeadMs ?? settings.soundLeadMs) * 1000 * speed).round(),
+      microseconds: ((soundLeadMs ?? settings.soundLeadMs) * 1000 * speed)
+          .round(),
     );
     final effective = position + lead;
-    _lastFired ??=
-        grid.beatIndexAt(effective - _catchUp * speed).ceil() - 1;
+    if (_lastFired == null) {
+      // 按视频真实位置算（不加声音提前量）：还没播到的拍子都要念，否则提前量大于 0 时
+      // 正好从拍子上开始会把这一拍当成过去了（测试评审 R1）。
+      var init = grid.beatIndexAt(position - _catchUp * speed).ceil() - 1;
+      // 开始播放后的第一拍已经提前安排了，不再安排一次。
+      final pi = _primeIndex;
+      if (pi != null && pi > init && pi - init <= 2) init = pi;
+      _lastFired = init;
+    }
+
+    // 跳回前已经安排好的 B 点那一拍取消。
+    final pending = _pendingIndex;
+    if (cutAt != null &&
+        pending != null &&
+        grid.beatTime(pending) >= cutAt - const Duration(milliseconds: 1)) {
+      _pending?.cancel();
+      _pending = null;
+      _pendingIndex = null;
+    }
 
     final next = _lastFired! + 1;
     if (_pendingIndex == next) return;
     final beat = grid.beat(next);
+    if (cutAt != null && beat.time >= cutAt - const Duration(milliseconds: 1)) {
+      return;
+    }
     final number = beat.number;
     final level = clickLevelFor(number, settings.accent, grid.beatsPerBar);
     final gapVideo = grid.beatTime(next) - effective;
-    final delay =
-        Duration(microseconds: (gapVideo.inMicroseconds / speed).round()) -
-        (soundLead?.call(number, level) ?? Duration.zero);
-    if (delay > _window) return;
-    if (delay < -const Duration(milliseconds: 60)) {
-      // 错过太久（卡顿），不补响，直接跳到下一拍。
+    final untilBeat = Duration(
+      microseconds: (gapVideo.inMicroseconds / speed).round(),
+    );
+    // 拍子本身（视频播到它）的时刻，不含声音提前量和字的起点。
+    final beatDue = Duration(
+      microseconds: ((beat.time - position).inMicroseconds / speed).round(),
+    );
+    if (beatDue < -_missLimit) {
+      // 拍子本身错过太久（卡顿），不补响，直接跳到下一拍。
       _lastFired = next;
       return;
     }
+    final delay = untilBeat - (soundLead?.call(number, level) ?? Duration.zero);
+    if (delay > _window) return;
     final volume = settings.volume;
     _pendingIndex = next;
     _pending?.cancel();
@@ -597,5 +769,8 @@ class MetronomeDriver {
     });
   }
 
-  void dispose() => reset();
+  void dispose() {
+    reset();
+    cancelPrime();
+  }
 }
