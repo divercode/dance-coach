@@ -375,8 +375,11 @@ class BeatSettingsSection extends StatelessWidget {
             theme,
           )
         else if (beat.detectPending)
-          _hint('已识别出节拍，这一遍练完（或暂停）后再用，不打断现在这一遍。', muted, theme),
-        if (grid == null && !beat.detecting && !beat.detectPending && beat.detected != null)
+          _hint('已识别，这一遍结束后生效（暂停也会马上生效）。', muted, theme),
+        if (grid == null &&
+            !beat.detecting &&
+            !beat.detectPending &&
+            beat.detected != null)
           _hint(detectFailMessage(beat.detected!), muted, theme)
         else if (grid == null)
           _hint('播放时跟着音乐敲出拍子，就能打开节拍器、显示当前拍，按拍倒计时也会用它。', muted, theme)

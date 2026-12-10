@@ -125,6 +125,14 @@ void main() {
       expect(c.grid, grid);
     });
 
+    test('OPT-06 UT-07 取消：不记"识别过"，可以再识别', () {
+      final c = BeatController()..load(null);
+      c.setDetecting(true);
+      c.setDetecting(false);
+      expect(c.detected, isNull);
+      expect(c.detecting, isFalse);
+    });
+
     test('换视频时载入缓存的状态', () {
       final c = BeatController()
         ..load(

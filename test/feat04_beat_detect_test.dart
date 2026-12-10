@@ -136,6 +136,16 @@ void main() {
     expect(r2.grid!.bpm, closeTo(120, 0.1), reason: '$r2');
   });
 
+  test('OPT-06 UT-02 150 BPM、半拍只有弱起音：识别成 150，不被改成 75', () {
+    final r = detectBeats(synth(segments: [(150, 60)], kickEvery: 1));
+    expect(r.grid!.bpm, closeTo(150, 0.1), reason: '$r');
+  });
+
+  test('OPT-06 UT-03 BPM 不取整：和拟合值一致', () {
+    final r = detectBeats(synth(segments: [(117.3, 60)], firstBeat: 0.1));
+    expect(r.grid!.bpm, closeTo(r.stats['bpm']!, 1e-6), reason: '$r');
+  });
+
   test('UT-07 4 分钟 123.45 BPM：BPM 不取整，最后 30 秒拍点误差 ≤ 20ms', () {
     const bpm = 123.45;
     const first = 0.37;

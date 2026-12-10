@@ -679,6 +679,5 @@ String detectFailMessage(String outcome) => switch (outcome) {
   'tempoChange' => '这首歌中途变速，建议分段跟拍设置',
   'silent' => '视频里几乎没有声音，没法识别节拍，可以跟着敲来设置',
   'error' => '读不出这个视频的声音，没法识别节拍，可以跟着敲来设置',
-  'cancelled' => '已取消识别，可以点"自动识别"重新识别，或者跟着敲来设置',
   _ => '没识别出稳定的节拍，可以跟着敲来设置',
 };

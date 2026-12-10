@@ -39,12 +39,14 @@ object AudioDecoder {
         val probe = MediaExtractor()
         val durationUs: Long
         val shiftUs: Long
+        val mime: String
         try {
             probe.setDataSource(path)
             val track = audioTrack(probe) ?: throw NoAudio()
             val f = probe.getTrackFormat(track)
             durationUs = if (f.containsKey(MediaFormat.KEY_DURATION)) f.getLong(MediaFormat.KEY_DURATION) else -1L
             shiftUs = priming(probe, f)
+            mime = f.getString(MediaFormat.KEY_MIME)!!
         } finally {
             probe.release()
         }
@@ -53,8 +55,10 @@ object AudioDecoder {
         val total = (totalUs * outRate / 1_000_000L).toInt()
         val out = ShortArray(total)
 
-        // 时长不明或很短时就一段。
-        val parts = if (durationUs <= 0 || totalUs < 30_000_000L) {
+        // OPT-06 G7：优先软件解码器；只有软件解码器时才并行（硬件解码器实例有限，不和播放器抢）。
+        // 时长不明或很短时也只开一段。
+        val swName = softwareDecoderName(mime)
+        val parts = if (swName == null || durationUs <= 0 || totalUs < 30_000_000L) {
             1
         } else {
             Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
@@ -71,9 +75,10 @@ object AudioDecoder {
                 }
             }
         }
+        Log.i("DanceCoach", "decodeAudio codec=${swName ?: "hardware"} parts=$parts")
         var written: Int
         if (parts == 1) {
-            written = decodeRange(path, 0, total, outRate, out, shiftUs) { report(0, it) }
+            written = decodeRange(path, 0, total, outRate, out, shiftUs, swName) { report(0, it) }
         } else {
             val pool = Executors.newFixedThreadPool(parts)
             try {
@@ -81,7 +86,7 @@ object AudioDecoder {
                 val jobs = (0 until parts).map { i ->
                     val from = i * step
                     val to = if (i == parts - 1) total else (i + 1) * step
-                    pool.submit(Callable { decodeRange(path, from, to, outRate, out, shiftUs) { report(i, it) } })
+                    pool.submit(Callable { decodeRange(path, from, to, outRate, out, shiftUs, swName) { report(i, it) } })
                 }
                 written = 0
                 try {
@@ -116,8 +121,8 @@ object AudioDecoder {
         return shift
     }
 
-    /** 修订 V8：优先用软件解码器，不和正在播放的视频抢硬件解码器。 */
-    private fun softwareDecoder(mime: String): MediaCodec {
+    /** 修订 V8 / OPT-06 G7：找一个能解 [mime] 的软件解码器，没有返回 null（用硬件的）。 */
+    private fun softwareDecoderName(mime: String): String? {
         for (info in MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos) {
             if (info.isEncoder || info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
             val sw = if (Build.VERSION.SDK_INT >= 29) {
@@ -125,13 +130,9 @@ object AudioDecoder {
             } else {
                 info.name.startsWith("OMX.google.") || info.name.startsWith("c2.android.")
             }
-            if (!sw) continue
-            try {
-                return MediaCodec.createByCodecName(info.name)
-            } catch (_: Exception) {
-            }
+            if (sw) return info.name
         }
-        return MediaCodec.createDecoderByType(mime)
+        return null
     }
 
     private fun audioTrack(ex: MediaExtractor): Int? {
@@ -152,6 +153,7 @@ object AudioDecoder {
         outRate: Int,
         out: ShortArray,
         shiftUs: Long,
+        codecName: String?,
         progress: (Double) -> Unit,
     ): Int {
         val extractor = MediaExtractor()
@@ -166,7 +168,8 @@ object AudioDecoder {
         val endUs = to * 1_000_000L / outRate
         if (from > 0) extractor.seekTo(maxOf(0L, startUs + shiftUs - PRE_ROLL_US), MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
 
-        val codec = softwareDecoder(format.getString(MediaFormat.KEY_MIME)!!)
+        val codec = codecName?.let { runCatching { MediaCodec.createByCodecName(it) }.getOrNull() }
+            ?: MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!)
         codec.configure(format, null, null, 0)
         codec.start()
 

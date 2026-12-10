@@ -504,9 +504,23 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   /// 节拍网格或节拍器设置变了：同步给按拍倒计时，保存。
+  BeatGrid? _loggedGrid;
+
   void _onBeatChanged() {
     final engine = _engine;
     final bpm = _beat.grid?.bpm;
+    final g = _beat.grid;
+    if (g != _loggedGrid) {
+      // OPT-06 G8：测试集的标准答案从这里抄（BPM 和起拍点的精确值，界面上只显示一位小数）。
+      _loggedGrid = g;
+      debugPrint(
+        g == null
+            ? 'DanceCoach grid: none'
+            : 'DanceCoach grid: bpm=${g.bpm} downbeatMs='
+                  '${(g.downbeat.inMicroseconds / 1000).toStringAsFixed(1)} '
+                  'perBar=${g.beatsPerBar} auto=${_beat.autoConfidence ?? 'manual'}',
+      );
+    }
     if (engine != null) {
       // 分解练习、按拍倒计时都按网格走；网格变了引擎自己会从头开始（FEAT-03）。
       engine.setGrid(_beat.grid);
@@ -617,9 +631,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (!mounted || serial != _detectSerial || key != _videoKey) return;
     final grid = r?.grid;
     if (outcome == 'cancelled') {
-      _beat.setDetected(outcome);
-      await _flushSave();
-      _toast('已取消识别节拍');
+      // OPT-06 G6：取消不记成"识别过"，下次打开或点"自动识别"可以再识别。
+      _beat.setDetecting(false);
+      _toast('已取消识别节拍，可以在设置里点"自动识别"重新识别');
       return;
     }
     if (grid != null && _practicing) {
@@ -711,17 +725,24 @@ class _PlayerScreenState extends State<PlayerScreen>
     final drilling = _engine?.drilling ?? false;
     _beat.setDetected(outcome, grid: grid);
     await _flushSave();
-    final restart = drilling ? '，从头开始' : '';
-    if (outcome == 'high') {
+    if (drilling) {
+      // OPT-06 G2：分解练习回到第一步（引擎的"节拍改了"那句被这句换掉）。
       _toast(
-        '已自动识别节拍：$bpm BPM$restart。"1"不对的话点这里调整',
+        '已自动识别节拍，从头开始',
+        actionLabel: outcome == 'high' ? '调整' : '核对',
+        onAction: _showSettings,
+        long: true,
+      );
+    } else if (outcome == 'high') {
+      _toast(
+        '已自动识别节拍：$bpm BPM。"1"不对的话点这里调整',
         actionLabel: '调整',
         onAction: _showSettings,
         long: true,
       );
     } else {
       _toast(
-        '已自动识别节拍：$bpm BPM，建议核对$restart',
+        '已自动识别节拍：$bpm BPM，建议核对',
         actionLabel: '核对',
         onAction: _showSettings,
         long: true,
