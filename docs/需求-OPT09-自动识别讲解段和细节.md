@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 体验优化 |
 | 优先级 | 高（K1：教学视频开头、结尾常有一两分钟讲解，现在这类视频音乐再清楚也识别失败） |
-| 状态 | 已完成（`COMMIT`，分支 `opt/opt09-beat-speech`）；单元测试通过，真机和真实教学视频没测 |
+| 状态 | 已完成（`d3bf84c`，分支 `opt/opt09-beat-speech`）；单元测试通过，真机和真实教学视频没测 |
 | 来源 | 测试报告 FEAT-04（PR #30，K1～K4）、OPT-06 文档评审（PR #32，H1、H2），产品经理汇总，2026-12-10 |
 | 依赖 | OPT-06（`opt/opt06-feat04-gaps`，PR #39，产品经理已验收） |
 | 涉及代码 | `lib/beat/beat_detect.dart`、`lib/beat/beat_detect_service.dart`、`lib/ui/player_screen.dart`、`lib/beat/beat_widgets.dart` |
