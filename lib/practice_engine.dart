@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 
 import 'beat/beat_grid.dart';
 import 'beat/eights.dart';
+import 'beat/start_latency.dart';
 import 'models.dart';
 
 /// 引擎对播放器的全部要求。界面里由 video_player 实现，测试里由假播放器实现。
@@ -144,10 +145,48 @@ class PracticeEngine extends ChangeNotifier {
   Duration _settleSince = Duration.zero;
   static const Duration _settleTimeout = Duration(seconds: 1);
 
-  void _beginSettle(Duration target) {
+  // OPT-05：这次确认是哪种起播（null：用户拖动等，不量起播延迟）。
+  StartKind? _settleKind;
+
+  /// [at]：发出播放 / 跳转命令的时刻，不传就是现在。
+  void _beginSettle(Duration target, {StartKind? kind, Duration? at}) {
     _settling = true;
     _settleTarget = target;
-    _settleSince = _now;
+    _settleSince = at ?? _now;
+    _settleKind = kind;
+  }
+
+  // ---------------------------------------------------------------- 起播延迟（OPT-05）
+
+  /// 本机起播延迟的估计：发出播放 / 跳转命令后，视频过多久才真正走起来。不设时当作 0（不补偿）。
+  /// 从停着开始播时提前这么久发播放命令；AB 直接跳回时第一拍往后挪这么久（E2）。
+  Duration Function(StartKind kind)? startLatency;
+
+  /// 每次起播、AB 直接跳回后量到的起播延迟：确认时刻 − 已走距离 ÷ 速度 − 发命令时刻（E5）。
+  void Function(StartKind kind, Duration measured)? onStartLatency;
+
+  Duration _latency(StartKind kind) {
+    final d = startLatency?.call(kind) ?? Duration.zero;
+    if (d < Duration.zero) return Duration.zero;
+    const max = Duration(milliseconds: StartLatencyModel.maxMs);
+    return d > max ? max : d;
+  }
+
+  /// 倒计时、休息还没结束，视频已经提前起播了（OPT-05 方案 1）。
+  bool _launched = false;
+
+  /// 视频提前起播：倒计时、休息结束前"本机起播延迟"那么久就发播放命令，
+  /// 让视频正好在预定时刻真正走起来。倒计时、休息照常走完，到时刻再进入播放。
+  Future<void> _maybeLaunch(Duration playAt) async {
+    if (_launched) return;
+    final lat = _latency(StartKind.resume);
+    if (lat <= Duration.zero || _now < playAt - lat) return;
+    _launched = true;
+    _beginSettle(
+      _settling ? _settleTarget : position.value,
+      kind: StartKind.resume,
+    );
+    await player.play();
   }
 
   static const Duration _nearEnd = Duration(seconds: 1);
@@ -203,8 +242,10 @@ class PracticeEngine extends ChangeNotifier {
   int get startSerial => _startSerial;
 
   /// 点播放前先等一会儿再开始播视频，让第一拍的字来得及提前念（OPT-03 3.1）。
-  /// 参数：从哪里开始播、速度、这次开始的编号；返回要等多久。界面在里面顺便安排好第一拍。
-  Duration Function(Duration from, double speed, int serial)? preRoll;
+  /// 参数：从哪里开始播、速度、这次开始的编号、起播延迟的估计（OPT-05）；返回要等多久。
+  /// 视频真正走起来的时刻 = 现在 + 返回值 + 起播延迟。界面在里面顺便安排好第一拍。
+  Duration Function(Duration from, double speed, int serial, Duration latency)?
+  preRoll;
 
   /// 这一遍到 B 点以后会怎样：null 表示不在循环练习里（自由播放、播完继续播）。
   ({bool restart, bool direct, Duration from, double speed})? _peekLoopEnd() {
@@ -278,9 +319,13 @@ class PracticeEngine extends ChangeNotifier {
               .round(),
         );
         if (left > _planAhead) return null;
+        // 跳回时视频一直在播，没法提前发命令：第一拍往后挪"跳回延迟"（OPT-05 E2，方案 2）。
         return PlannedStart(
           from: n.from,
-          at: _now + (left.isNegative ? Duration.zero : left),
+          at:
+              _now +
+              (left.isNegative ? Duration.zero : left) +
+              _latency(StartKind.seek),
           speed: n.speed,
           serial: _startSerial + 1,
         );
@@ -351,9 +396,19 @@ class PracticeEngine extends ChangeNotifier {
             microseconds: (since.inMicroseconds * _currentSpeed).round(),
           ) +
           const Duration(milliseconds: 150);
-      if ((moved > Duration.zero && moved <= plausible) ||
-          since > _settleTimeout) {
+      final ok = moved > Duration.zero && moved <= plausible;
+      if (ok || since > _settleTimeout) {
         _settling = false;
+        final kind = _settleKind;
+        _settleKind = null;
+        if (ok && kind != null && _currentSpeed > 0) {
+          final measured =
+              since -
+              Duration(
+                microseconds: (moved.inMicroseconds / _currentSpeed).round(),
+              );
+          onStartLatency?.call(kind, measured);
+        }
       } else {
         _needSync = true; // 还没走起来：下一帧接着查
       }
@@ -361,10 +416,10 @@ class PracticeEngine extends ChangeNotifier {
     return (pos, true);
   }
 
-  void _markSeek(Duration pos) {
+  void _markSeek(Duration pos, {StartKind? kind, Duration? at}) {
     position.value = pos;
     _needSync = true;
-    _beginSettle(pos);
+    _beginSettle(pos, kind: kind, at: at);
   }
 
   Future<void> _tickBody() async {
@@ -402,12 +457,14 @@ class PracticeEngine extends ChangeNotifier {
     // 查询期间用户可能改了 B 点，用最新的。
     if (pos >= loopB) {
       // 刚跳回起点的一小段时间里，播放器可能还报着旧位置，不能算又到了一次 B 点。
-      if (_now < _ignoreEndUntil) return;
+      // 还没确认走起来时也一样（跳回延迟可能比 250ms 长，OPT-05）。
+      if (_now < _ignoreEndUntil || _settling) return;
       await _onLoopEnd();
     }
   }
 
   Future<void> _tickCountdown() async {
+    await _maybeLaunch(countdownPlayAt);
     if (_now < _deadline) return;
     _countdownRemaining--;
     if (_countdownRemaining <= 0) {
@@ -422,6 +479,8 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   Future<void> _tickRest() async {
+    // 休息后直接播（不倒计时）时，视频提前起播（OPT-05）。
+    if (!_countdownActiveFor(_loopIndex)) await _maybeLaunch(_deadline);
     if (_now >= _deadline) {
       _restRemaining = 0;
       if (_countdownActiveFor(_loopIndex)) {
@@ -481,6 +540,7 @@ class PracticeEngine extends ChangeNotifier {
         ? countdownNumbersBefore(grid, startPoint, _countdownTotal)
         : countdownNumbers(_countdownTotal);
     _phase = PracticePhase.countdown;
+    _launched = false;
     _countStart = _now;
     _deadline = _now + _countInterval;
     if (_countdownRemaining == 1) _deadline -= _countLastGap;
@@ -489,21 +549,30 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   /// [fresh]：用户点播放（不是倒计时、休息结束）。这时界面来不及提前安排第一拍，
-  /// 先问 [preRoll] 要等多久再开始播（OPT-03 3.1）。
+  /// 先问 [preRoll] 要等多久再开始播（OPT-03 3.1）；视频要过"起播延迟"才真正走起来（OPT-05）。
   Future<void> _play({bool fresh = false}) async {
     final serial = ++_startSerial;
     final pre = preRoll;
     if (fresh && pre != null) {
       // 刚跳转过时播放器可能还报旧位置（OPT-04 3.5），用跳转的目标。
       final from = _settling ? _settleTarget : await player.position();
-      final d = pre(from, _currentSpeed, serial);
+      final d = pre(from, _currentSpeed, serial, _latency(StartKind.resume));
       if (d > Duration.zero) await Future<void>.delayed(d);
       if (_disposed) return;
     }
     _phase = PracticePhase.playing;
     _needSync = true;
-    if (!_settling) _beginSettle(position.value);
-    await player.play();
+    if (_launched) {
+      // 倒计时、休息结束前已经提前发了播放命令（OPT-05），确认从发命令那一刻算。
+      _launched = false;
+    } else {
+      // 每次起播都从发命令这一刻重新确认、量起播延迟（OPT-05）。
+      _beginSettle(
+        _settling ? _settleTarget : position.value,
+        kind: StartKind.resume,
+      );
+      await player.play();
+    }
     _notify();
   }
 
@@ -617,6 +686,7 @@ class PracticeEngine extends ChangeNotifier {
       _markSeek(start);
       if (_config.restSeconds > 0) {
         _phase = PracticePhase.resting;
+        _launched = false;
         _restRemaining = _config.restSeconds;
         _deadline = _now + Duration(seconds: _config.restSeconds);
         _notify();
@@ -626,10 +696,11 @@ class PracticeEngine extends ChangeNotifier {
       return;
     }
 
-    // 不休息也不倒计时：直接跳回起点，不暂停。
+    // 不休息也不倒计时：直接跳回起点，不暂停。跳回延迟从发跳转命令算（OPT-05）。
     _startSerial++;
+    final cmd = _now;
     await player.seekTo(start);
-    _markSeek(start);
+    _markSeek(start, kind: StartKind.seek, at: cmd);
     _ignoreEndUntil = _now + const Duration(milliseconds: 250);
     await _applyLoopSpeed();
     _notify();
@@ -656,6 +727,7 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   Future<void> _cancelToIdle() async {
+    _launched = false;
     await player.pause();
     _phase = PracticePhase.idle;
     _countdownRemaining = 0;

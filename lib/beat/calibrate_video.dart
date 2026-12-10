@@ -16,7 +16,7 @@ class VideoReferencePort implements ReferencePort {
   @override
   Future<void> start() async {
     final dir = await getTemporaryDirectory();
-    final file = File('${dir.path}/calibrate_reference_v1.wav');
+    final file = File('${dir.path}/calibrate_reference_v2.wav');
     if (!await file.exists()) await file.writeAsBytes(referenceWav());
     final c = VideoPlayerController.file(
       file,
@@ -32,6 +32,9 @@ class VideoReferencePort implements ReferencePort {
 
   @override
   Future<Duration> position() async => await _c?.position ?? Duration.zero;
+
+  @override
+  Future<void> setVolume(double volume) async => _c?.setVolume(volume);
 
   @override
   Future<void> stop() async {

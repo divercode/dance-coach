@@ -10,6 +10,7 @@ import 'beat_grid.dart';
 import 'calibrate.dart';
 import 'calibrate_video.dart';
 import 'metronome.dart';
+import 'start_latency.dart';
 
 /// 画面上的当前拍："第 3 个八拍 · 5"，"1"高亮。
 class BeatBadge extends StatelessWidget {
@@ -703,7 +704,7 @@ class _ClickPreviewButtonState extends State<ClickPreviewButton> {
 
 /// 声音提前量校准（OPT-04 3.1，代替 FEAT-03 2.6 的敲屏幕）：听两声对齐。
 ///
-/// 一打开就同时放参考声（低沉的"咚"，用和视频同一种播放器）和节拍器（当前选的声音），
+/// 一打开就同时放参考声（600Hz 左右的木鱼声"笃"，用和视频同一种播放器，OPT-05）和节拍器（当前选的声音），
 /// 用户拖滑块调提前量，调到两声合成一声，点"用这个值"写入当前发声方式的提前量。
 /// 打开前视频已经暂停，校准不动视频的位置和速度。
 class CalibrateDialog extends StatefulWidget {
@@ -712,6 +713,7 @@ class CalibrateDialog extends StatefulWidget {
     required this.beat,
     required this.click,
     this.reference,
+    this.latency,
   });
 
   final BeatController beat;
@@ -719,6 +721,9 @@ class CalibrateDialog extends StatefulWidget {
 
   /// 放参考声的播放器，不传就用 video_player（测试时传假的）。
   final ReferencePort? reference;
+
+  /// 本机起播延迟（OPT-05 3.3，底部小字显示），不传就用全 App 共用的那个。
+  final StartLatencyTracker? latency;
 
   @override
   State<CalibrateDialog> createState() => _CalibrateDialogState();
@@ -740,10 +745,33 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
   Timer? _frames;
   bool _failed = false;
 
+  StartLatencyTracker get _latency =>
+      widget.latency ?? StartLatencyTracker.instance;
+
   @override
   void initState() {
     super.initState();
+    _latency.addListener(_onLatency);
+    _latency.refreshOutput();
     _start();
+  }
+
+  void _onLatency() {
+    if (mounted) setState(() {});
+  }
+
+  /// "本机起播延迟约 X ms（最近 N 次）"，跳回的另外写（OPT-05 3.3）。
+  String _latencyText() {
+    final t = _latency;
+    String part(StartKind kind) {
+      final n = t.count(kind);
+      final ms = t.estimate(kind).inMilliseconds;
+      return n == 0 ? '约 $ms ms（还没量过，默认值）' : '约 $ms ms（最近 $n 次）';
+    }
+
+    return '本机起播延迟${part(StartKind.resume)}；'
+        'AB 跳回${part(StartKind.seek)}；'
+        '${AudioOutput.label(t.output)}';
   }
 
   Future<void> _start() async {
@@ -767,6 +795,7 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
 
   @override
   void dispose() {
+    _latency.removeListener(_onLatency);
     _frames?.cancel();
     unawaited(_session.stop());
     _driver.dispose();
@@ -812,10 +841,21 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
             ),
             const SizedBox(height: 4),
             Text(
-              '低沉的"咚"是参考声（和视频声音同步）；另一个是节拍器'
-              '（${voice ? '报数' : '嗒嗒声'}）。节拍器听起来比"咚"晚，就往 + 拖。'
-              '最好戴上平时练习用的耳机。',
+              '短促、音比较低的"笃"（像敲木鱼）是参考声，和视频声音同步；另一个是节拍器'
+              '（${voice ? '报数' : '音更高的"嗒"'}）。节拍器听起来比"笃"晚，就往 + 拖。'
+              '分不清时用下面的开关单独听一路。最好用平时练习时的耳机或外放。',
               style: muted,
+            ),
+            const SizedBox(height: 8),
+            SegmentedButton<CalibrateListen>(
+              segments: [
+                for (final l in CalibrateListen.values)
+                  ButtonSegment(value: l, label: Text(l.label)),
+              ],
+              selected: {_session.listen},
+              showSelectedIcon: false,
+              onSelectionChanged: (v) =>
+                  setState(() => _session.listen = v.first),
             ),
             const SizedBox(height: 16),
             Text(
@@ -864,6 +904,13 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
                 child: LinearProgressIndicator(),
               ),
           ],
+          // 诊断用（OPT-05 3.3）：真机验收、反馈问题时截图。
+          const SizedBox(height: 12),
+          Text(
+            _latencyText(),
+            key: const ValueKey('startLatencyInfo'),
+            style: muted?.copyWith(fontSize: 11),
+          ),
         ],
       ),
       actions: [

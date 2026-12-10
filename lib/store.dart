@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'beat/beat_grid.dart';
+import 'beat/start_latency.dart';
 import 'models.dart';
 
 /// 离开一个视频时的练习状态，下次打开同一个视频时恢复。
@@ -164,6 +165,25 @@ class Store {
   static Future<void> saveMetronome(MetronomeSettings s) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_metronomeKey, jsonEncode(s.toJson()));
+  }
+
+  static const _startLatencyKey = 'startLatency';
+
+  /// 起播延迟的实测样本（OPT-05），按设备全局保存，按输出方式和种类分开。
+  static Future<StartLatencyModel> loadStartLatency() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_startLatencyKey);
+    if (raw == null) return StartLatencyModel();
+    try {
+      return StartLatencyModel.fromJson(jsonDecode(raw));
+    } catch (_) {
+      return StartLatencyModel();
+    }
+  }
+
+  static Future<void> saveStartLatency(StartLatencyModel model) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_startLatencyKey, jsonEncode(model.toJson()));
   }
 
   static const _exportLabelsKey = 'exportLabels';
