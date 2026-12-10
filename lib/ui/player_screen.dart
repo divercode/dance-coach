@@ -834,6 +834,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 修订 V6：旧版本只存了 BPM 的网格，识别出来先问再替换。
       final ok = await showDialog<bool>(
         context: context,
+        // OPT-06：可能在播放时弹出，不要淡入淡出（模拟器上这段过渡有 100～180ms 的帧）。
+        animationStyle: AnimationStyle.noAnimation,
         builder: (context) => AlertDialog(
           title: const Text('已重新识别节拍'),
           content: Text(
@@ -992,6 +994,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
     final name = await showDialog<String>(
       context: context,
+      animationStyle: AnimationStyle.noAnimation, // OPT-06：同上，播放时也能存段落
       builder: (context) => AlertDialog(
         title: const Text('保存段落'),
         content: TextField(

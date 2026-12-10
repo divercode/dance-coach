@@ -371,14 +371,22 @@ class BeatSettingsSection extends StatelessWidget {
         if (beat.detecting && beat.detectSlow)
           Padding(
             padding: const EdgeInsets.only(top: 6),
-            child: LinearProgressIndicator(value: beat.detectProgress / 100),
+            // OPT-06：进度只刷新这一小块，不让整个设置面板跟着重建。
+            child: ValueListenableBuilder<int>(
+              valueListenable: beat.detectProgressListenable,
+              builder: (context, p, _) =>
+                  LinearProgressIndicator(value: p / 100),
+            ),
           ),
         if (beat.detecting && (grid != null || beat.detectSlow))
-          _hint(
-            '${grid == null ? '正在识别节拍' : '正在重新识别节拍'}…'
-            '${beat.detectSlow ? '${beat.detectProgress}%' : ''}',
-            muted,
-            theme,
+          ValueListenableBuilder<int>(
+            valueListenable: beat.detectProgressListenable,
+            builder: (context, p, _) => _hint(
+              '${grid == null ? '正在识别节拍' : '正在重新识别节拍'}…'
+              '${beat.detectSlow ? '$p%' : ''}',
+              muted,
+              theme,
+            ),
           )
         else if (beat.detectPending)
           _hint('已识别，这一遍结束后生效（暂停也会马上生效）。', muted, theme),
@@ -636,6 +644,8 @@ class BeatSettingsSection extends StatelessWidget {
     if (beat.grid != null) {
       final ok = await showDialog<bool>(
         context: context,
+        // OPT-06：播放时弹出，不要淡入淡出——模拟器上这段过渡每次都有 100～180ms 的帧。
+        animationStyle: AnimationStyle.noAnimation,
         builder: (context) => AlertDialog(
           title: const Text('重新自动识别？'),
           content: const Text('识别出结果后会覆盖现在的节拍设置（BPM、"1"的位置）。没识别出来时保留现在的设置。'),
@@ -660,6 +670,7 @@ class BeatSettingsSection extends StatelessWidget {
     final controller = TextEditingController(text: grid.bpm.toStringAsFixed(1));
     final value = await showDialog<double>(
       context: context,
+      animationStyle: AnimationStyle.noAnimation, // OPT-06：同"重新自动识别？"
       builder: (context) => AlertDialog(
         title: const Text('输入 BPM'),
         content: TextField(

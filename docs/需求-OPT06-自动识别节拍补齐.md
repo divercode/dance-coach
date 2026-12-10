@@ -4,9 +4,9 @@
 |---|---|
 | 类型 | 体验优化 / 补做 |
 | 优先级 | 高（V3 不做，识别出的拍点整体偏一个固定值，报数会一直早或晚；V4 不做，正在练的时候突然从头开始） |
-| 状态 | 已完成（`1ef9060`；模拟器补测和修正 `4db7281`；分支 `opt/opt06-feat04-gaps`，PR #39），产品经理已验收（250 个测试全过）；AC-1 在模拟器上通过（误差 ≤ 5ms），低端机和真机没测。验收后又修了两处（播放时识别卡顿、旧版安卓合并负时间戳，`379e99d`，分支 `fix/opt06-playback-mux`，见 5.1） |
+| 状态 | 已完成（`1ef9060`；模拟器补测和修正 `4db7281`；分支 `opt/opt06-feat04-gaps`，PR #39），产品经理已验收（250 个测试全过）；AC-1 在模拟器上通过（误差 ≤ 5ms），低端机和真机没测。验收后又修了两处（播放时识别卡顿、旧版安卓合并负时间戳，`379e99d`，分支 `fix/opt06-playback-mux`，见 5.1）；之后又去掉了播放时弹对话框的卡顿、设置面板随识别进度整个重建（见 5.1 最后一节） |
 | 来源 | 产品经理对 FEAT-04（`97b80ea`、`22b34a3`，分支 `feat/feat04-auto-beat`）的只读验收，2026-12-10 |
-| 涉及代码 | `android/.../AudioDecoder.kt`、`lib/beat/beat_detect.dart`、`lib/beat/beat_detect_service.dart`、`lib/beat/metronome.dart`（`BeatController`）、`lib/ui/player_screen.dart`、`lib/store.dart` |
+| 涉及代码 | `android/.../AudioDecoder.kt`、`lib/beat/beat_widgets.dart`（播放时的对话框、识别进度）、`lib/beat/beat_detect.dart`、`lib/beat/beat_detect_service.dart`、`lib/beat/metronome.dart`（`BeatController`）、`lib/ui/player_screen.dart`、`lib/store.dart` |
 | 测试文档 | [测试-OPT06-自动识别节拍补齐.md](测试-OPT06-自动识别节拍补齐.md) |
 | 相关需求 | [FEAT-04](需求-FEAT04-自动识别节拍.md)（以 `docs/feat04-auto-beat` 分支 `ffb8c06` 修订版为准） |
 
@@ -124,3 +124,11 @@
 - 视频帧不丢（丢了整个 GOP 会花）。合并前先看视频开头 300 帧的最小时间戳，是负的（带 B 帧、按 edit list 挪过的 H.264 可能这样）就把音视频一起往后挪到 ≥ 0，音频挪完还是负的照旧丢掉。日志 `mux dropped negative-pts samples` 记下丢了几帧、挪了多少；
 - 另外发现旧版（Android 10）的 MediaExtractor **不按 edit list 挪时间**：音频从 0 开始，文件里只标了 `encoder-delay`。这样合并出来的视频，声音比画面晚一个前置填充（约 43ms），识别的第一拍也晚 39ms。现在合并时，读到 `encoder-delay`、第一帧又不是负时间，就把音频时间戳往前挪这么多，再丢掉负的部分。新旧安卓合并出来的结果一样：真正的声音从 0 开始；
 - 丢掉的是前置填充所在的整帧（AAC 一帧约 21ms），最后一帧里有几个真实采样也一起丢掉，对识别和播放没有影响。
+
+**播放时打开设置面板、弹对话框的卡顿**（补测 TC-09 时发现，和识别无关）：
+
+- **对话框那一帧慢在哪**：用 profile 包加 `FrameTiming` 日志、systrace 看，慢的是 raster 线程：弹出和关掉"重新自动识别？"时，有一次 `SurfaceFrame::Encode` → `RenderPassGLES::EncodeCommandsInReactor` 约 100ms；UI 线程的 build / layout 只有 1～9ms，不是哪个 widget 太重。这两下正好是对话框的淡入淡出过渡：过渡期间整屏（底下还在播的视频 + 面板 + 遮罩）要先画到一张临时的图上再叠上去，Impeller 在模拟器的 OpenGLES 上建这张图很慢。做过对照：只去掉皮肤预览卡（渐变、裁剪）不管用；只去掉对话框的过渡动画，就没有超过 53ms 的帧了。
+- **做法**：播放时可能弹出的对话框都不要过渡动画（`animationStyle: AnimationStyle.noAnimation`），直接出现、直接消失："重新自动识别？"、改 BPM、"已重新识别节拍"、保存段落。校准对话框打开前会先暂停，不改。设置面板本身是从底下滑上来的，不用临时图，打开那一下最慢 45～52ms，和只播放时一样，不用改。
+- **面板开着时每帧在干什么**：抓 Dart 时间线看，面板开着、关着都是每秒 60 帧，每帧做的事一样：播放页的时间文字和进度条跟着播放位置刷新（`ValueListenableBuilder<Duration>` 每帧 2～3 个）。设置面板本身不会每帧重建；但它整个包在 `ListenableBuilder(engine, beat)` 里，识别进度每涨 5% 就把整个面板（皮肤卡、各个分段按钮、滑块，约 400 个 widget）重建一次。
+- **做法**：识别进度单独放在 `BeatController.detectProgressListenable`（`ValueNotifier<int>`），进度变了不再通知 `BeatController` 的监听者，只有进度条和"…%"两个 `ValueListenableBuilder` 刷新。改后抓 3 秒时间线：节拍区域只建了 1 次（"超过 5 秒"那一下），进度那一小块建了 8 次。
+- **解码变慢不是面板造成的**：之前记的"面板开着解码 13～14 秒、自动识别时 10～11.5 秒"是两次在模拟器不同状态下测的。同一段时间里交替测，面板开着和点完"识别"马上关掉面板，解码用时一样（这台模拟器越跑越慢，同一轮里差不多，见测试 3.2），所以面板开着的解码没有变快，也不用再改。
