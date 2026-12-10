@@ -25,7 +25,7 @@ class NativeBridge {
 
   static void Function(String text)? _shareHandler;
   static void Function(int percent)? _stackProgress;
-  static void Function(String output)? _outputChanged;
+  static void Function(Object? output)? _outputChanged;
   static void Function(int percent)? _decodeProgress;
 
   static void _listen() {
@@ -33,8 +33,8 @@ class NativeBridge {
       switch (call.method) {
         case 'sharedText' when call.arguments is String:
           _shareHandler?.call(call.arguments as String);
-        case 'audioOutputChanged' when call.arguments is String:
-          _outputChanged?.call(call.arguments as String);
+        case 'audioOutputChanged':
+          _outputChanged?.call(call.arguments);
         case 'stackProgress' when call.arguments is int:
           _stackProgress?.call(call.arguments as int);
         case 'decodeProgress' when call.arguments is int:
@@ -44,7 +44,7 @@ class NativeBridge {
   }
 
   /// 插拔耳机、连上 / 断开蓝牙后，声音输出方式变了（OPT-07 3.2）。
-  static void onAudioOutputChanged(void Function(String output) handler) {
+  static void onAudioOutputChanged(void Function(Object? output) handler) {
     _outputChanged = handler;
     _listen();
   }

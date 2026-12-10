@@ -657,8 +657,10 @@ class MetronomeDriver {
 
   Duration? _lastPos;
   Duration _lastWall = Duration.zero;
-  Timer? _pending;
-  int? _pendingIndex;
+
+  /// 已经安排好、还没响的拍子（下标 → 定时器）。平时最多一个；马上要跳回时，B 点前
+  /// 截掉段里的几拍可能一起排好（OPT-08 J1）。
+  final Map<int, Timer> _pending = {};
 
   /// 发声提前安排的窗口：比一帧稍长，保证每一拍都能在前一帧安排好。
   static const Duration _window = Duration(milliseconds: 40);
@@ -694,6 +696,14 @@ class MetronomeDriver {
   // 提前安排好的"开始播放后的第一拍"（OPT-03 3.1）。
   Timer? _primeTimer;
   int? _primeIndex;
+
+  /// 第一拍后面跟着提前排好的几拍（提前量超过一拍时，OPT-08）和其中最后一拍的下标。
+  final List<Timer> _followTimers = [];
+  int? _followLast;
+
+  /// 出声时刻在视频开始后这么久以内的后续拍子，和第一拍一起提前排：这段时间里视频可能还没确认
+  /// 走起来（OPT-04 的 holding），[onFrame] 不排新拍子。
+  static const Duration _followFor = Duration(milliseconds: 100);
   int? _primeSerial;
   Duration? _primeAt;
   BeatGrid? _primeGrid;
@@ -704,9 +714,7 @@ class MetronomeDriver {
   bool get primed => _primeTimer != null;
 
   void reset() {
-    _pending?.cancel();
-    _pending = null;
-    _pendingIndex = null;
+    _cancelPending();
     _lastFired = null;
     _lastPos = null;
   }
@@ -715,12 +723,26 @@ class MetronomeDriver {
   void cancelPrime() {
     _primeTimer?.cancel();
     _primeTimer = null;
+    _cancelFollow();
     _primeIndex = null;
     _primeSerial = null;
     _primeAt = null;
     _primeGrid = null;
     _primeFired = false;
   }
+
+  void _cancelFollow() {
+    for (final t in _followTimers) {
+      t.cancel();
+    }
+    _followTimers.clear();
+    _followLast = null;
+  }
+
+  /// 第 [serial] 次开始的第一拍已经提前安排了、还没响（OPT-08 2.1）。
+  /// 这时引擎不排下一次跳回，免得下一遍的计划把这一遍开头的"一"顶掉。
+  bool primePendingFor(int serial) =>
+      _primeSerial == serial && _primeTimer != null && !_primeFired;
 
   /// 编号 [startedSerial] 之后的那次开始还没发生、计划又没了（例如快到 B 点时用户拖走了）：取消。
   void dropUnstarted(int startedSerial) {
@@ -782,6 +804,7 @@ class MetronomeDriver {
     required int serial,
     required Duration now,
     int? soundLeadMs,
+    Duration? until,
   }) {
     if (grid == null || !settings.enabled || speed <= 0) {
       cancelPrime();
@@ -815,6 +838,37 @@ class MetronomeDriver {
       _primeFiredWall = _lastWall;
       play(level, volume, beat.number);
     });
+
+    // 提前量超过一拍时，"二"甚至"三"的出声时刻也在视频确认走起来之前（那时 onFrame 不排新拍子），
+    // 和第一拍一起排好，不然会晚约"提前量 − 一拍"（OPT-08）。不越过 [until]（B 点，下一遍的"一"
+    // 由跳回后的第一拍代替）。
+    _cancelFollow();
+    for (var k = beat.index + 1; k <= beat.index + 4; k++) {
+      final b = grid.beat(k);
+      if (until != null && b.time >= until - const Duration(milliseconds: 1)) {
+        break;
+      }
+      final lv = clickLevelFor(b.number, settings.accent, grid.beatsPerBar);
+      final untilB = Duration(
+        microseconds: ((b.time - from).inMicroseconds / speed).round(),
+      );
+      final e =
+          Duration(milliseconds: soundLeadMs ?? settings.soundLeadMs) +
+          (soundLead?.call(b.number, lv) ?? Duration.zero) -
+          untilB;
+      final soundAt = at - e;
+      if (soundAt > at + _followFor) break;
+      final d = soundAt - now;
+      _followLast = k;
+      _followTimers.add(
+        Timer(d.isNegative ? Duration.zero : d, () {
+          final last = _lastFired;
+          if (last == null || k > last) _lastFired = k;
+          _remember(grid, k);
+          play(lv, volume, b.number);
+        }),
+      );
+    }
   }
 
   /// 每帧调用。[playing] 为 false（暂停、倒计时、休息）时不响。
@@ -872,8 +926,9 @@ class MetronomeDriver {
       // 正好从拍子上开始会把这一拍当成过去了（测试评审 R1）。
       var init = grid.beatIndexAt(position - _catchUp * speed).ceil() - 1;
       // 开始播放后的第一拍已经提前安排了，不再安排一次。
-      final pi = _primeIndex;
-      if (pi != null && pi > init && pi - init <= 2) init = pi;
+      // 跟着第一拍提前排好的几拍也算（OPT-08）。
+      final pi = _followLast ?? _primeIndex;
+      if (pi != null && pi > init && pi - init <= 4) init = pi;
       // 刚念过的拍子不再念（OPT-04 3.5）：推算位置被真实位置校正、差得多被当成跳转时，
       // 位置会往回退一点，不记着就会把刚念过的那一拍再念一次。
       final ri = _recentIndex;
@@ -887,51 +942,73 @@ class MetronomeDriver {
       _lastFired = init;
     }
 
-    // 跳回前已经安排好的 B 点那一拍取消。
-    final pending = _pendingIndex;
-    if (cutAt != null &&
-        pending != null &&
-        grid.beatTime(pending) >= cutAt - const Duration(milliseconds: 1)) {
-      _pending?.cancel();
-      _pending = null;
-      _pendingIndex = null;
+    // 跳回前已经安排好的 B 点及以后的拍子取消。
+    if (cutAt != null) {
+      _pending.removeWhere((i, t) {
+        final drop =
+            grid.beatTime(i) >= cutAt - const Duration(milliseconds: 1);
+        if (drop) t.cancel();
+        return drop;
+      });
     }
 
-    final next = _lastFired! + 1;
-    if (_pendingIndex == next) return;
-    final beat = grid.beat(next);
-    if (cutAt != null && beat.time >= cutAt - const Duration(milliseconds: 1)) {
-      return;
+    // 平时一次只排下一拍；马上要跳回时把 B 点前截掉段里的拍子都排好，提前量超过一拍、
+    // 跳转命令发出后不再安排时也不丢拍（OPT-08 J1）。
+    var next = _lastFired! + 1;
+    while (true) {
+      if (_pending.containsKey(next)) {
+        if (cutAt == null) return;
+        next++;
+        continue;
+      }
+      final beat = grid.beat(next);
+      if (cutAt != null &&
+          beat.time >= cutAt - const Duration(milliseconds: 1)) {
+        return;
+      }
+      final number = beat.number;
+      final level = clickLevelFor(number, settings.accent, grid.beatsPerBar);
+      final gapVideo = grid.beatTime(next) - effective;
+      final untilBeat = Duration(
+        microseconds: (gapVideo.inMicroseconds / speed).round(),
+      );
+      // 拍子本身（视频播到它）的时刻，不含声音提前量和字的起点。
+      final beatDue = Duration(
+        microseconds: ((beat.time - position).inMicroseconds / speed).round(),
+      );
+      final delay =
+          untilBeat - (soundLead?.call(number, level) ?? Duration.zero);
+      // 拍子本身和该出声的时刻都错过太久（卡顿），不补响，直接跳到下一拍。提前量为负（字比
+      // 拍子晚念）时出声时刻在拍子之后，只看拍子本身会把还没到时刻的字当成错过（OPT-08 J1）。
+      if (beatDue < -_missLimit && delay < -_missLimit) {
+        if (_pending.isEmpty) _lastFired = next;
+        if (cutAt == null) return;
+        next++;
+        continue;
+      }
+      // 马上要跳回（[cutAt]）时，跳转命令比视频到 B 点早 [cutLead] 发出：B 点前这段里的拍子
+      // 要在发命令之前就排好（OPT-07 3.1）。
+      if (delay > _window + (cutAt != null ? cutLead : Duration.zero)) return;
+      final volume = settings.volume;
+      final idx = next;
+      if (cutAt == null) _cancelPending();
+      _pending[idx] = Timer(delay.isNegative ? Duration.zero : delay, () {
+        _pending.remove(idx);
+        final last = _lastFired;
+        if (last == null || idx > last) _lastFired = idx;
+        _remember(grid, idx);
+        play(level, volume, number);
+      });
+      if (cutAt == null) return;
+      next++;
     }
-    final number = beat.number;
-    final level = clickLevelFor(number, settings.accent, grid.beatsPerBar);
-    final gapVideo = grid.beatTime(next) - effective;
-    final untilBeat = Duration(
-      microseconds: (gapVideo.inMicroseconds / speed).round(),
-    );
-    // 拍子本身（视频播到它）的时刻，不含声音提前量和字的起点。
-    final beatDue = Duration(
-      microseconds: ((beat.time - position).inMicroseconds / speed).round(),
-    );
-    if (beatDue < -_missLimit) {
-      // 拍子本身错过太久（卡顿），不补响，直接跳到下一拍。
-      _lastFired = next;
-      return;
+  }
+
+  void _cancelPending() {
+    for (final t in _pending.values) {
+      t.cancel();
     }
-    final delay = untilBeat - (soundLead?.call(number, level) ?? Duration.zero);
-    // 马上要跳回（[cutAt]）时，跳转命令比视频到 B 点早 [cutLead] 发出：B 点前这段里的拍子
-    // 要在发命令之前就排好（OPT-07 3.1）。
-    if (delay > _window + (cutAt != null ? cutLead : Duration.zero)) return;
-    final volume = settings.volume;
-    _pendingIndex = next;
-    _pending?.cancel();
-    _pending = Timer(delay.isNegative ? Duration.zero : delay, () {
-      _pending = null;
-      _pendingIndex = null;
-      _lastFired = next;
-      _remember(grid, next);
-      play(level, volume, number);
-    });
+    _pending.clear();
   }
 
   void dispose() {

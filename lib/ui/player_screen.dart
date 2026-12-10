@@ -88,7 +88,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   int get _leadMs => _latency.leadFor(_beat.settings, _click.engine);
 
   /// 第一次用某种输出方式开节拍器、这种方式还没校准过：提示一次"自动校准一次"（FEAT-05 2.4；
-  /// OPT-07 3.2 时只提示蓝牙）。每种输出方式只提示一次，关掉就不再提示。
+  /// OPT-07 3.2 时只提示蓝牙）。每种输出方式、每个蓝牙设备（OPT-08 2.4）只提示一次，关掉就不再提示。
   void _maybePromptCalibrate() {
     final s = _beat.settings;
     final output = _latency.output;
@@ -106,13 +106,20 @@ class _PlayerScreenState extends State<PlayerScreen>
       ..showSnackBar(
         SnackBar(
           content: Text(
-            '${output == AudioOutput.bluetooth ? '蓝牙有延迟，' : ''}'
+            '${_promptPrefix(output)}'
             '自动校准一次，报数会更准（约 10 秒）',
           ),
           duration: const Duration(seconds: 8),
           action: SnackBarAction(label: '校准', onPressed: _openCalibrate),
         ),
       );
+  }
+
+  /// 提示开头：蓝牙说明有延迟，知道设备名时点名哪个设备没校准过（OPT-08 2.4）。
+  static String _promptPrefix(String output) {
+    if (!AudioOutput.isBluetooth(output)) return '';
+    final device = AudioOutput.deviceOf(output);
+    return device == null ? '蓝牙有延迟，' : '蓝牙设备“$device”还没校准，';
   }
 
   /// 打开声音提前量校准（和设置里的"校准"一样：在播就暂停，倒计时、休息中就取消）。
@@ -438,6 +445,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       engine.onNotice = _toast;
       engine.preRoll = _preRoll;
       engine.countdownLead = () => _countdownLead(engine);
+      // 这一遍开头的"一"还没响时不排下一次跳回（OPT-08 2.1）。
+      engine.firstBeatPending = _metro.primePendingFor;
       // 起播延迟补偿（OPT-05）：按当前输出方式的估计值补偿，每次起播量一次记下来。
       engine.startLatency = _latency.estimate;
       engine.onStartLatency = _latency.record;
@@ -515,6 +524,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         serial: planned.serial,
         now: wall,
         soundLeadMs: _leadMs,
+        until: engine.loopB, // 跟着第一拍提前排的几拍不越过 B 点（OPT-08）
       );
     } else {
       _metro.dropUnstarted(engine.startSerial);
@@ -558,6 +568,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       serial: serial,
       now: now,
       soundLeadMs: leadMs,
+      until: _engine?.loopB,
     );
     return d;
   }

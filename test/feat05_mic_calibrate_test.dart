@@ -130,6 +130,48 @@ void main() {
       final r = analyzeMicRecording(synth(clickGain: 0, refGain: 0), rate);
       expect(r.failure, MicFailure.tooFew);
     });
+
+    test('真实提前量和当前值差 450ms：超出量程，判失败，不给值', () {
+      final r = analyzeMicRecording(synth(lateMs: 450), rate);
+      expect(r.ok, isFalse, reason: '$r');
+      expect(r.failure, MicFailure.outOfRange);
+      expect(r.offsetMs, isNull);
+    });
+
+    // 差一个周期（600ms）分不清：按提前量范围判断两种结果是否都说得通。
+    for (final (current, max, late, ok) in [
+      (0, 200, 100, true), // 外放：100 或 −500，只有 100 在范围里
+      (200, 500, 150, true), // 蓝牙默认 200、实际 350
+      (400, 500, -500, false), // 实际 −100，看起来像 +100（500 也在范围里）→ 失败
+      (0, 500, 480, false), // 实际 480，看起来像 −120（−120 也在范围里）→ 失败
+      (200, 200, -400, false), // 外放：实际 −200，看起来像 +200（400 超上限、−200 在范围里）→ 失败
+    ]) {
+      test('当前 $current、上限 $max、偏差 $late：${ok ? '能量' : '分不清，判失败'}', () {
+        final r = analyzeMicRecording(
+          synth(lateMs: late.toDouble(), seed: 5),
+          rate,
+          leadRange: (current, kCalibrateMinMs, max),
+        );
+        expect(r.ok, ok, reason: '$r');
+        if (ok) {
+          expect(r.offsetMs!, closeTo(late, 5));
+        } else {
+          expect(r.failure, MicFailure.outOfRange, reason: '$r');
+        }
+      });
+    }
+
+    for (final late in [360.0, 400.0, 455.0]) {
+      test('差 ${late.round()}ms（量程外、贴着折叠边缘）：判失败', () {
+        final r = analyzeMicRecording(synth(lateMs: late, seed: 3), rate);
+        expect(r.ok, isFalse, reason: '$r');
+        expect(
+          r.failure,
+          anyOf(MicFailure.outOfRange, MicFailure.unstable),
+          reason: '$r',
+        );
+      });
+    }
   });
 
   group('UT-03 输入延迟', () {

@@ -260,6 +260,25 @@ class PracticeEngine extends ChangeNotifier {
   Duration Function(Duration from, double speed, int serial, Duration latency)?
   preRoll;
 
+  /// 第 [serial] 次开始的第一拍（节拍器提前安排的）还没响（OPT-08 2.1）。这时不排下一次跳回、
+  /// 不给下一次的 [plannedStart]：段长不到 1 秒时，刚跳回就会为下一次排，节拍器会把这一遍开头的
+  /// "一"当成下一遍的（OPT-07 的回归 Q1）。不设时当作已经响了。
+  bool Function(int serial)? firstBeatPending;
+
+  bool get _firstBeatPending =>
+      firstBeatPending?.call(_startSerial) ?? false;
+
+  /// 这一遍到 B 点能不能提前发跳转命令：这一段（真实时间）要比跳回延迟长一点（OPT-08 2.1、J3），
+  /// 否则提前的时刻落在 A 点之前。不能时到 B 点再跳，A 点第一拍往后挪跳回延迟（OPT-05 的做法）。
+  bool get _canJumpEarly {
+    if (_currentSpeed <= 0) return false;
+    final seg = Duration(
+      microseconds: ((loopB - startPoint).inMicroseconds / _currentSpeed)
+          .round(),
+    );
+    return seg >= jumpLead + jumpSlack;
+  }
+
   /// 这一遍到 B 点以后会怎样：null 表示不在循环练习里（自由播放、播完继续播）。
   ({bool restart, bool direct, Duration from, double speed})? _peekLoopEnd() {
     if (!practiceMode || _freeRun) return null;
@@ -343,9 +362,13 @@ class PracticeEngine extends ChangeNotifier {
           );
         }
         if (left > _planAhead) return null;
+        // 这一遍开头的"一"还没响：先不给下一次的计划（OPT-08 2.1）。
+        if (_firstBeatPending) return null;
+        // 段太短、不提前跳（J3）：到 B 点再跳，视频过"跳回延迟"才从 A 点走起来。
+        final wait = _canJumpEarly ? left : left + jumpLead;
         return PlannedStart(
           from: n.from,
-          at: _now + (left.isNegative ? Duration.zero : left),
+          at: _now + (wait.isNegative ? Duration.zero : wait),
           speed: n.speed,
           serial: _startSerial + 1,
         );
@@ -359,6 +382,9 @@ class PracticeEngine extends ChangeNotifier {
   /// 离 B 点还有这么久（真实时间）时开始告诉节拍器"要跳回了"。比报数最长的听感起点加提前量大
   /// （蓝牙提前量可到 500ms，OPT-07 3.2，所以从 0.4 秒放宽到 1 秒）。
   static const Duration _planAhead = Duration(milliseconds: 1000);
+
+  /// 段长（真实时间）不到"跳回延迟 + 这么一点"时不提前跳（OPT-08 2.1、J3）：到 B 点再跳。
+  static const Duration jumpSlack = Duration(milliseconds: 20);
 
   // ---------------------------------------------------------------- 提前跳回（OPT-07 3.1）
 
@@ -381,6 +407,8 @@ class PracticeEngine extends ChangeNotifier {
   /// 不等下一帧查位置（去掉最多一帧的发现延迟）。
   void _maybeScheduleJump(Duration pos) {
     if (_jumpArrive != null || _settling || _currentSpeed <= 0) return;
+    // 这一遍开头的"一"还没响时不排（OPT-08 2.1）；段太短时不提前跳（J3）。
+    if (_firstBeatPending || !_canJumpEarly) return;
     final n = _peekLoopEnd();
     if (n == null || !n.restart || !n.direct) return;
     final untilB = Duration(
@@ -793,12 +821,14 @@ class PracticeEngine extends ChangeNotifier {
     }
 
     // 不休息也不倒计时：直接跳回起点，不暂停。跳回延迟从发跳转命令算（OPT-05）。
+    // 渐快练习：先设好这一遍的速度再跳（OPT-08 2.2、J2），A 点一走起来就是新速度，
+    // 和节拍器按新速度排的第一拍对得上。
+    await _applyLoopSpeed();
     _startSerial++;
     final cmd = _now;
     await player.seekTo(start);
     _markSeek(start, kind: StartKind.seek, at: cmd);
     _ignoreEndUntil = _now + const Duration(milliseconds: 250);
-    await _applyLoopSpeed();
     _notify();
   }
 
