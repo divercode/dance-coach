@@ -15,6 +15,7 @@ class SettingsSheet extends StatefulWidget {
     required this.beat,
     required this.click,
     required this.onStartTapAlong,
+    required this.onAutoDetect,
   });
 
   final PracticeEngine engine;
@@ -25,6 +26,9 @@ class SettingsSheet extends StatefulWidget {
 
   /// 关掉设置面板，开始跟拍。
   final VoidCallback onStartTapAlong;
+
+  /// FEAT-04：点"自动识别"（覆盖前的确认在节拍区域里做）。
+  final VoidCallback onAutoDetect;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -57,6 +61,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   click: widget.click,
                   engine: engine,
                   onStartTapAlong: widget.onStartTapAlong,
+                  onAutoDetect: widget.onAutoDetect,
                 ),
                 const _SectionTitle('循环'),
                 _repeatRow(c),

@@ -147,6 +147,29 @@ class MainActivity : FlutterActivity() {
                         }
                     }, "dance-save").start()
                 }
+                "decodeAudio" -> {
+                    // FEAT-04：视频声音 → 单声道低采样率 16 位 PCM，给 Dart 识别节拍。
+                    val path = call.argument<String>("path")
+                    val rate = call.argument<Number>("rate")?.toInt() ?: 11025
+                    val maxSeconds = call.argument<Number>("maxSeconds")?.toInt() ?: 300
+                    if (path == null) {
+                        result.error("ARGS", "缺少参数", null)
+                        return@setMethodCallHandler
+                    }
+                    Thread({
+                        val started = System.currentTimeMillis()
+                        try {
+                            val pcm = AudioDecoder.decode(path, rate, maxSeconds)
+                            Log.i(TAG, "decodeAudio ${pcm.size / 2} samples in ${System.currentTimeMillis() - started} ms")
+                            mainHandler.post { result.success(pcm) }
+                        } catch (e: AudioDecoder.NoAudio) {
+                            mainHandler.post { result.error("NO_AUDIO", e.message, null) }
+                        } catch (e: Throwable) {
+                            Log.e(TAG, "decodeAudio failed", e)
+                            mainHandler.post { result.error("DECODE", e.message ?: e.toString(), null) }
+                        }
+                    }, "dance-decode").start()
+                }
                 "frameRate" -> {
                     val path = call.argument<String>("path")
                     if (path == null) {
