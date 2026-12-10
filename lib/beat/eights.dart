@@ -1,8 +1,6 @@
 // 按八拍练习（FEAT-03）的纯计算：吸附、按拍移动、按八拍切分、分解练习步骤、
 // 倒计时起拍、时间轴刻度省略、声音提前量校准。不依赖播放器和界面，方便测试（AC-9）。
 
-import 'dart:math' as math;
-
 import '../models.dart';
 import 'beat_grid.dart';
 
@@ -164,11 +162,21 @@ Duration gapToFirstBeat(BeatGrid grid, Duration start) {
   return gap.isNegative ? Duration.zero : gap;
 }
 
-/// 倒计时每一下念的数：4 拍念"五六七八"，8 拍念"一……八"，最后一下总是"八"，
-/// 紧接着 A 点那一拍"一"。
+/// 没有节拍网格（只有 BPM）时倒计时每一下念的数：4 拍念"五六七八"，8 拍念"一……八"。
+/// 有网格时用 [countdownNumbersBefore]。
 List<int> countdownNumbers(int beats) => [
   for (var i = 0; i < beats; i++) ((8 - beats + i) % 8 + 8) % 8 + 1,
 ];
+
+/// 倒计时每一下念的数（OPT-04 3.3）：从 [start] 开始播放后听到的第一拍之前那 [beats] 拍的真实拍号，
+/// 和节拍器一路数下来一致。例如第一拍是"三"、4 拍倒计时 →"七、八、一、二"。
+/// [start] 是起播点（A 点减去提前进入）；A 点不在拍子上时第一拍是它之后的那一拍。
+List<int> countdownNumbersBefore(BeatGrid grid, Duration start, int beats) {
+  final first = grid
+      .beatIndexAt(start - const Duration(milliseconds: 1))
+      .ceil();
+  return [for (var k = beats; k >= 1; k--) grid.beat(first - k).number];
+}
 
 /// 倒计时第 k 下（从 0 开始）相对开始播放那一刻的时间（真实时间，负数表示在播放之前）。
 ///
@@ -206,83 +214,4 @@ TickPlan tickPlan(double beatPx, int beatsPerBar) {
     stride *= 2;
   }
   return (allBeats: false, barStride: stride);
-}
-
-// ---------------------------------------------------------------- 声音提前量校准（2.6）
-
-const double kCalibrateBpm = 100;
-const int kCalibrateBeats = 16;
-const int kCalibrateSkip = 4;
-
-/// 四分位距超过这么多就算敲得不稳。
-const int kCalibrateMaxIqrMs = 60;
-
-sealed class Calibration {
-  const Calibration();
-}
-
-/// 有效敲击太少。
-class CalibrationTooFew extends Calibration {
-  const CalibrationTooFew(this.count);
-  final int count;
-}
-
-/// 敲得不太稳。
-class CalibrationUnstable extends Calibration {
-  const CalibrationUnstable(this.iqrMs);
-  final int iqrMs;
-}
-
-class CalibrationOk extends Calibration {
-  const CalibrationOk({
-    required this.leadMs,
-    required this.iqrMs,
-    required this.used,
-  });
-
-  /// 建议的声音提前量（毫秒，已限制在 −200～200）。
-  final int leadMs;
-  final int iqrMs;
-  final int used;
-}
-
-/// 线性插值的分位数，[sorted] 已排序。
-double _quantile(List<double> sorted, double q) {
-  final pos = (sorted.length - 1) * q;
-  final lo = pos.floor();
-  final hi = pos.ceil();
-  return sorted[lo] + (sorted[hi] - sorted[lo]) * (pos - lo);
-}
-
-/// 校准：每下敲击配到最近的一拍（离得超过半拍的不算），去掉前 [skip] 拍，
-/// 取敲击比拍子晚多少的中位数作为建议提前量；四分位距超过 60ms 时算不稳。
-Calibration calibrate(
-  List<Duration> beats,
-  List<Duration> taps, {
-  int skip = kCalibrateSkip,
-}) {
-  if (beats.length < 2) return const CalibrationTooFew(0);
-  final period = (beats.last - beats.first).inMicroseconds / (beats.length - 1);
-  final byBeat = <int, double>{};
-  for (final tap in taps) {
-    var best = -1;
-    var bestErr = double.infinity;
-    for (var i = 0; i < beats.length; i++) {
-      final err = (tap - beats[i]).inMicroseconds.toDouble();
-      if (err.abs() < bestErr.abs()) {
-        bestErr = err;
-        best = i;
-      }
-    }
-    if (best < skip || bestErr.abs() > period / 2) continue;
-    // 同一拍敲了两下，只留第一下。
-    byBeat.putIfAbsent(best, () => bestErr / 1000);
-  }
-  final offsets = byBeat.values.toList()..sort();
-  final need = math.max(4, (beats.length - skip) ~/ 2);
-  if (offsets.length < need) return CalibrationTooFew(offsets.length);
-  final iqr = (_quantile(offsets, 0.75) - _quantile(offsets, 0.25)).round();
-  if (iqr > kCalibrateMaxIqrMs) return CalibrationUnstable(iqr);
-  final median = _quantile(offsets, 0.5).round().clamp(-200, 200);
-  return CalibrationOk(leadMs: median, iqrMs: iqr, used: offsets.length);
 }

@@ -60,7 +60,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   _NudgeUnit _nudgeUnit = _NudgeUnit.ms;
 
   /// 按拍倒计时念的数（FEAT-03 2.4），每一下提前排好。
-  final List<Timer> _countVoice = [];
+  final List<Timer> _countTimers = [];
 
   /// 全屏：横屏（竖屏视频保持竖屏）、隐藏系统栏，控件点一下画面显示/隐藏。
   bool _fullscreen = false;
@@ -117,7 +117,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _beat.removeListener(_onBeatChanged);
     _beat.dispose();
     _hideTimer?.cancel();
-    _cancelVoiceCount();
+    _cancelCountdown();
     if (_fullscreen) _restoreSystemUi();
     WakelockPlus.disable().catchError((Object _) {});
     super.dispose();
@@ -159,34 +159,34 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   // ------------------------------------------------------------ 倒计时起拍（FEAT-03 2.4）
 
-  /// 报数的按拍倒计时：节拍器在响、声音是报数、素材载入好了。
-  bool get _voiceCountdown =>
-      _beat.active &&
-      _click.status == ClickStatus.ready &&
-      _click.effectiveSound == MetronomeSound.voice;
+  /// 按拍倒计时交给节拍器的声音发：节拍器在响、声音载入好了。报数念拍号（FEAT-03 2.4），
+  /// 嗒嗒声按拍号的轻重响（OPT-04 评审 R11）。两种都按声音提前量提前，最后一下之后正好一拍接第一拍。
+  /// 节拍器关着时还是用原来的滴答声。
+  bool get _metroCountdown =>
+      _beat.active && _click.status == ClickStatus.ready;
 
   void _onCountTick(PracticeEngine engine, int remaining) {
     if (!engine.config.countdownSound) return;
-    if (engine.countdownByBeats && _voiceCountdown) {
+    if (engine.countdownByBeats && _metroCountdown) {
       // 倒计时一开始就把每一下排好，按听感起点和声音提前量提前发声，和节拍器一样准。
-      if (remaining == engine.countdownTotal) _scheduleVoiceCount(engine);
+      if (remaining == engine.countdownTotal) _scheduleCountdown(engine);
       return;
     }
     _sound.tick(last: remaining == 1);
   }
 
-  void _scheduleVoiceCount(PracticeEngine engine) {
-    _cancelVoiceCount();
+  void _scheduleCountdown(PracticeEngine engine) {
+    _cancelCountdown();
     final s = _beat.settings;
     final lead = Duration(milliseconds: s.leadMsFor(_click.engine));
-    final numbers = countdownNumbers(engine.countdownTotal);
+    final numbers = engine.countdownNumberList;
     final times = engine.countdownTimes;
     final now = _clock.elapsed;
     for (var i = 0; i < times.length && i < numbers.length; i++) {
       final n = numbers[i];
       final level = clickLevelFor(n, s.accent, 8);
       final delay = times[i] - lead - _click.leadFor(n, level) - now;
-      _countVoice.add(
+      _countTimers.add(
         Timer(delay.isNegative ? Duration.zero : delay, () {
           if (_engine?.phase == PracticePhase.countdown) {
             _click.play(level, s.volume, n);
@@ -196,11 +196,11 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
-  void _cancelVoiceCount() {
-    for (final t in _countVoice) {
+  void _cancelCountdown() {
+    for (final t in _countTimers) {
       t.cancel();
     }
-    _countVoice.clear();
+    _countTimers.clear();
   }
 
   // ------------------------------------------------------------ 按八拍（FEAT-03）
@@ -432,7 +432,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       settings: _beat.settings,
       position: engine.positionNow,
       speed: engine.currentSpeed,
-      playing: engine.phase == PracticePhase.playing,
+      playing: engine.phase == PracticePhase.playing && engine.positionSettled,
       wall: wall,
       soundLeadMs: _beat.settings.leadMsFor(_click.engine),
       cutAt: engine.cutAt, // 要跳回时 B 点那一拍不念（OPT-03 3.3）
@@ -482,7 +482,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         engine.phase == PracticePhase.finished) {
       _metro.cancelPrime();
     }
-    if (engine.phase != PracticePhase.countdown) _cancelVoiceCount();
+    if (engine.phase != PracticePhase.countdown) _cancelCountdown();
     _updateClickActive();
     _scheduleSave();
   }

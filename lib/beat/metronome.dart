@@ -270,21 +270,6 @@ class ClickSound extends ChangeNotifier {
     unawaited(_playBeat(number, level, volume));
   }
 
-  /// 不管选的是报数还是嗒嗒声，都响一声嗒嗒声（声音提前量校准用，FEAT-03 2.6）。
-  void playClick(ClickLevel level, double volume) {
-    if (volume <= 0) return;
-    if (_status != ClickStatus.ready) {
-      _onPlayFailed('声音没有载入（$_status）');
-      return;
-    }
-    unawaited(
-      _playNow(
-        ClickLevel.values.indexOf(level),
-        (volume * _gain[level]!).clamp(0.0, 1.0),
-      ),
-    );
-  }
-
   Future<bool> _playBeat(int number, ClickLevel level, double volume) {
     final sound = effectiveSound;
     final voice = sound == MetronomeSound.voice;
@@ -531,6 +516,19 @@ class MetronomeDriver {
   final Duration Function(int number, ClickLevel level)? soundLead;
 
   int? _lastFired;
+
+  // 最近念过的一拍和念的时刻（OPT-04 3.5）。reset 不清掉。
+  int? _recentIndex;
+  BeatGrid? _recentGrid;
+  Duration _recentWall = Duration.zero;
+  static const Duration _recentFor = Duration(milliseconds: 400);
+
+  void _remember(BeatGrid grid, int index) {
+    _recentIndex = index;
+    _recentGrid = grid;
+    _recentWall = _lastWall;
+  }
+
   Duration? _lastPos;
   Duration _lastWall = Duration.zero;
   Timer? _pending;
@@ -722,6 +720,16 @@ class MetronomeDriver {
       // 开始播放后的第一拍已经提前安排了，不再安排一次。
       final pi = _primeIndex;
       if (pi != null && pi > init && pi - init <= 2) init = pi;
+      // 刚念过的拍子不再念（OPT-04 3.5）：推算位置被真实位置校正、差得多被当成跳转时，
+      // 位置会往回退一点，不记着就会把刚念过的那一拍再念一次。
+      final ri = _recentIndex;
+      if (ri != null &&
+          _recentGrid == grid &&
+          wall - _recentWall < _recentFor &&
+          ri > init &&
+          ri - init <= 2) {
+        init = ri;
+      }
       _lastFired = init;
     }
 
@@ -765,6 +773,7 @@ class MetronomeDriver {
       _pending = null;
       _pendingIndex = null;
       _lastFired = next;
+      _remember(grid, next);
       play(level, volume, number);
     });
   }

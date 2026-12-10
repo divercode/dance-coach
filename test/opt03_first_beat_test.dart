@@ -35,20 +35,46 @@ Duration onsetOf(int n, ClickLevel level) => Duration(
 );
 
 class FakePlayer implements PlayerPort {
+  FakePlayer(this.clock);
+
+  final Duration Function() clock;
   @override
   final Duration duration = const Duration(seconds: 120);
   Duration pos = Duration.zero;
   bool playing = false;
   double speed = 1.0;
 
+  /// 起播、跳转后过这么久视频才真正走起来（OPT-04 3.5）。
+  Duration latency = Duration.zero;
+
+  /// 跳转后这么久里，查位置还报旧位置。
+  Duration staleFor = Duration.zero;
+
+  Duration _moveAt = Duration.zero;
+  Duration _staleUntil = Duration.zero;
+  Duration _old = Duration.zero;
+
+  /// 这一刻视频在不在走。
+  bool get moving => playing && clock() >= _moveAt;
+
   @override
-  Future<Duration> position() async => pos;
+  Future<Duration> position() async => clock() < _staleUntil ? _old : pos;
   @override
-  Future<void> play() async => playing = true;
+  Future<void> play() async {
+    playing = true;
+    _moveAt = clock() + latency;
+  }
+
   @override
   Future<void> pause() async => playing = false;
   @override
-  Future<void> seekTo(Duration p) async => pos = p;
+  Future<void> seekTo(Duration p) async {
+    _old = pos;
+    _staleUntil = clock() + staleFor;
+    pos = p;
+    _moveAt = clock() + latency;
+  }
+
   @override
   Future<void> setSpeed(double s) async => speed = s;
 }
@@ -107,7 +133,7 @@ class Sim {
   final int leadMs;
   final Duration frame;
   late final MetronomeSettings settings;
-  final player = FakePlayer();
+  late final player = FakePlayer(() => async.elapsed);
   late final PracticeEngine engine;
   late final MetronomeDriver driver;
 
@@ -140,7 +166,7 @@ class Sim {
       settings: settings,
       position: engine.positionNow,
       speed: engine.currentSpeed,
-      playing: engine.phase == PracticePhase.playing,
+      playing: engine.phase == PracticePhase.playing && engine.positionSettled,
       wall: now,
       cutAt: engine.cutAt,
     );
@@ -153,7 +179,7 @@ class Sim {
     final end = now + d;
     while (now < end) {
       async.elapse(ms(1));
-      if (player.playing) {
+      if (player.moving) {
         final from = player.pos;
         final to = from + Duration(microseconds: (1000 * player.speed).round());
         // (from, to] 之间的拍子：视频播到了它；刚开始播或刚跳过来时 from 本身也算。

@@ -136,6 +136,20 @@ class PracticeEngine extends ChangeNotifier {
   Duration _syncAt = Duration.zero;
   bool _needSync = true;
   static const Duration _syncEvery = Duration(milliseconds: 250);
+
+  // OPT-04 3.5：起播、跳转后，播放器头几次报的位置可能还是旧的，或者还没真正走起来。
+  // 在它报出"从目标位置往前走了、走得合理"的位置之前，不按推算位置打拍子。
+  bool _settling = false;
+  Duration _settleTarget = Duration.zero;
+  Duration _settleSince = Duration.zero;
+  static const Duration _settleTimeout = Duration(seconds: 1);
+
+  void _beginSettle(Duration target) {
+    _settling = true;
+    _settleTarget = target;
+    _settleSince = _now;
+  }
+
   static const Duration _nearEnd = Duration(seconds: 1);
 
   Duration _deadline = Duration.zero;
@@ -146,6 +160,7 @@ class PracticeEngine extends ChangeNotifier {
   Duration _countStart = Duration.zero;
   int _countdownTotal = 0;
   bool _countByBeats = false;
+  List<int> _countNumbers = const [];
   Duration _ignoreEndUntil = Duration.zero;
   bool _freeRun = false;
   bool _disposed = false;
@@ -328,12 +343,28 @@ class PracticeEngine extends ChangeNotifier {
     _syncPos = pos;
     _syncAt = _now;
     _needSync = false;
+    if (_settling) {
+      final since = _now - _settleSince;
+      final moved = pos - _settleTarget;
+      final plausible =
+          Duration(
+            microseconds: (since.inMicroseconds * _currentSpeed).round(),
+          ) +
+          const Duration(milliseconds: 150);
+      if ((moved > Duration.zero && moved <= plausible) ||
+          since > _settleTimeout) {
+        _settling = false;
+      } else {
+        _needSync = true; // 还没走起来：下一帧接着查
+      }
+    }
     return (pos, true);
   }
 
   void _markSeek(Duration pos) {
     position.value = pos;
     _needSync = true;
+    _beginSettle(pos);
   }
 
   Future<void> _tickBody() async {
@@ -442,6 +473,13 @@ class PracticeEngine extends ChangeNotifier {
     if (_countdownRemaining <= 0) _countdownRemaining = 1;
     _countByBeats = byBeats;
     _countdownTotal = _countdownRemaining;
+    // 念的数接上起播后听到的第一拍（OPT-04 3.3）；没有网格时按老规则。
+    final grid = _grid;
+    _countNumbers = !byBeats
+        ? const []
+        : grid != null
+        ? countdownNumbersBefore(grid, startPoint, _countdownTotal)
+        : countdownNumbers(_countdownTotal);
     _phase = PracticePhase.countdown;
     _countStart = _now;
     _deadline = _now + _countInterval;
@@ -456,13 +494,15 @@ class PracticeEngine extends ChangeNotifier {
     final serial = ++_startSerial;
     final pre = preRoll;
     if (fresh && pre != null) {
-      final from = await player.position();
+      // 刚跳转过时播放器可能还报旧位置（OPT-04 3.5），用跳转的目标。
+      final from = _settling ? _settleTarget : await player.position();
       final d = pre(from, _currentSpeed, serial);
       if (d > Duration.zero) await Future<void>.delayed(d);
       if (_disposed) return;
     }
     _phase = PracticePhase.playing;
     _needSync = true;
+    if (!_settling) _beginSettle(position.value);
     await player.play();
     _notify();
   }
@@ -672,9 +712,15 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   });
 
+  /// 起播、跳转后播放器已经报出真正在走的位置（OPT-04 3.5）。之前节拍器不按位置打拍子，
+  /// 只响 OPT-03 提前安排好的第一拍。
+  bool get positionSettled => !_settling;
+
   /// 此刻的视频位置：播放中按上次精确位置和速度推算（比逐帧更新的 [position] 更及时）。
   Duration get positionNow {
-    if (_phase != PracticePhase.playing || _needSync) return position.value;
+    if (_phase != PracticePhase.playing) return position.value;
+    if (_settling) return _settleTarget;
+    if (_needSync) return position.value;
     final p = _estimate;
     if (p < Duration.zero) return Duration.zero;
     return p > player.duration ? player.duration : p;
@@ -910,10 +956,14 @@ class PracticeEngine extends ChangeNotifier {
   Duration get countdownPlayAt =>
       _countStart + _countInterval * _countdownTotal - _countLastGap;
 
-  /// 按拍倒计时时，现在显示 / 念的数（4 拍是 5～8，8 拍是 1～8）；不是按拍倒计时为 null。
+  /// 按拍倒计时每一下念的数：起播后第一拍之前那几拍的真实拍号（OPT-04 3.3）；不是按拍倒计时为空。
+  List<int> get countdownNumberList => _countNumbers;
+
+  /// 按拍倒计时时，现在显示 / 念的数；不是按拍倒计时为 null。
   int? get countdownNumber {
     if (_phase != PracticePhase.countdown || !_countByBeats) return null;
-    final nums = countdownNumbers(_countdownTotal);
+    final nums = _countNumbers;
+    if (nums.isEmpty) return null;
     final i = (_countdownTotal - _countdownRemaining).clamp(0, nums.length - 1);
     return nums[i];
   }

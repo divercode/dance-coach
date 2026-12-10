@@ -257,50 +257,7 @@ void main() {
     });
   });
 
-  // ------------------------------------------------------------ UT-06 校准
-
-  group('UT-06 校准', () {
-    final beats = [
-      for (var i = 0; i < kCalibrateBeats; i++) ms(1000 + i * 600),
-    ];
-
-    test('取中位数偏差，前 4 下不算', () {
-      final taps = [
-        for (var i = 0; i < kCalibrateBeats; i++)
-          beats[i] + ms(i < 4 ? 250 : (i.isEven ? 75 : 85)),
-      ];
-      final r = calibrate(beats, taps) as CalibrationOk;
-      expect(r.leadMs, 80);
-      expect(r.used, 12);
-    });
-
-    test('敲早了给负数', () {
-      final taps = [for (final b in beats) b - ms(30)];
-      expect((calibrate(beats, taps) as CalibrationOk).leadMs, -30);
-    });
-
-    test('四分位距超过 60ms：不稳', () {
-      final taps = [
-        for (var i = 0; i < kCalibrateBeats; i++)
-          beats[i] + ms(i.isEven ? 0 : 150),
-      ];
-      expect(calibrate(beats, taps), isA<CalibrationUnstable>());
-    });
-
-    test('敲得太少', () {
-      expect(calibrate(beats, [beats[5], beats[6]]), isA<CalibrationTooFew>());
-    });
-
-    test('同一拍敲两下只算第一下；离得太远的不算', () {
-      final taps = [
-        for (var i = 4; i < kCalibrateBeats; i++) ...[
-          beats[i] + ms(40),
-          beats[i] + ms(200),
-        ],
-      ];
-      expect((calibrate(beats, taps) as CalibrationOk).leadMs, 40);
-    });
-  });
+  // UT-06 敲屏幕校准已由 OPT-04 的"听两声对齐"代替，见 test/opt04_calibrate_countdown_test.dart。
 
   // ------------------------------------------------------------ UT-07 刻度
 
@@ -510,7 +467,7 @@ void main() {
   });
 
   group('倒计时起拍（AC-4）', () {
-    test('起点不在拍子上：最后一下之后正好一拍是起点后的第一拍；显示 5～8', () async {
+    test('起点不在拍子上：最后一下之后正好一拍是起点后的第一拍；念的是那一拍之前的真实拍号（OPT-04）', () async {
       final h = Harness(
         config: const PracticeConfig(
           countdownType: CountdownType.beats,
@@ -532,7 +489,8 @@ void main() {
       expect(times, [ms(0), ms(500), ms(1000), ms(1500)]);
       expect(h.engine.countdownPlayAt, ms(1700));
       await h.run(const Duration(seconds: 3));
-      expect(numbers, [5, 6, 7, 8]);
+      // 第一拍 10.5 秒是"六"，倒计时念它前面的"二三四五"（OPT-04 3.3，原来念"五六七八"）。
+      expect(numbers, [2, 3, 4, 5]);
       // 帧是 10ms，开始播放的时刻落在 1700ms 之后的第一帧
       expect(h.playedAt!.inMilliseconds, inInclusiveRange(1700, 1710));
       // 第一拍（10.5 秒）在最后一下之后一拍
@@ -558,6 +516,40 @@ void main() {
       expect(h.engine.countdownPlayAt, ms(4000));
       expect(h.engine.countdownNumber, 1);
     });
+
+    test('OPT-04 UT-01：A 在"三"上念"七八一二"；有提前进入时接起播点后的第一拍', () async {
+      Future<List<int>> numbersFor(Duration a, double leadIn) async {
+        final h = Harness(
+          config: PracticeConfig(
+            countdownType: CountdownType.beats,
+            countdownBeats: 4,
+            leadInSeconds: leadIn,
+          ),
+        );
+        h.engine
+          ..setGrid(grid120)
+          ..setA(a)
+          ..setB(sec(20));
+        final seen = <int>[];
+        h.engine.addListener(() {
+          final n = h.engine.countdownNumber;
+          if (n != null && (seen.isEmpty || seen.last != n)) seen.add(n);
+        });
+        await h.engine.togglePlay();
+        expect(h.engine.countdownNumberList.length, 4);
+        final list = h.engine.countdownNumberList;
+        await h.run(const Duration(seconds: 3));
+        // 大数字（countdownNumber）依次显示的就是念的数（AC-6）。
+        expect(seen, list);
+        return list;
+      }
+
+      // 8 秒是"一"，9 秒是"三"。
+      expect(await numbersFor(sec(9), 0), [7, 8, 1, 2]);
+      expect(await numbersFor(sec(8), 0), [5, 6, 7, 8]);
+      // 提前进入 1 秒（两拍）：从 8 秒的"一"开始播，倒计时接"一"。
+      expect(await numbersFor(sec(9), 1), [5, 6, 7, 8]);
+    });
   });
 
   group('AC-7 保存', () {
@@ -578,7 +570,9 @@ void main() {
 
     test('校准结果写进当前发声方式的声音提前量（全局设置）', () {
       const s = MetronomeSettings(soundLeadMs: 20);
-      final back = MetronomeSettings.fromJson(s.withLeadFor('pool', 80).toJson());
+      final back = MetronomeSettings.fromJson(
+        s.withLeadFor('pool', 80).toJson(),
+      );
       expect(back.leadMsFor('pool'), 80);
       expect(back.leadMsFor('track'), 20);
     });
@@ -587,7 +581,12 @@ void main() {
   test('吸附到的"1"上，当前拍就是"1"（舍入误差不会算成上一组的 8）', () {
     const g = BeatGrid(bpm: 128.3, downbeat: Duration(milliseconds: 1234));
     for (var bar = 1; bar < 60; bar++) {
-      final r = snapPoint(g, g.beatTime(bar * 8) + ms(30), SnapMode.one, sec(600))!;
+      final r = snapPoint(
+        g,
+        g.beatTime(bar * 8) + ms(30),
+        SnapMode.one,
+        sec(600),
+      )!;
       expect(g.at(r.time).number, 1, reason: '第 $bar 组');
     }
   });

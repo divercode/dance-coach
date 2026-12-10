@@ -7,7 +7,8 @@ import 'package:material_ui/material_ui.dart';
 import '../practice_engine.dart';
 import '../skin/skin.dart';
 import 'beat_grid.dart';
-import 'eights.dart';
+import 'calibrate.dart';
+import 'calibrate_video.dart';
 import 'metronome.dart';
 
 /// 画面上的当前拍："第 3 个八拍 · 5"，"1"高亮。
@@ -489,7 +490,14 @@ class BeatSettingsSection extends StatelessWidget {
           ),
           TextButton(
             onPressed: () {
-              engine.stop(); // 校准时不播视频
+              // 校准时视频暂停（OPT-04 R10）：在播就暂停，位置、速度、练到第几遍都留着，
+              // 关掉校准后点播放接着练；倒计时、休息中就取消。
+              if (engine.phase == PracticePhase.playing) {
+                engine.togglePlay();
+              } else if (engine.phase == PracticePhase.countdown ||
+                  engine.phase == PracticePhase.resting) {
+                engine.stop();
+              }
               showDialog<void>(
                 context: context,
                 barrierDismissible: false,
@@ -693,88 +701,84 @@ class _ClickPreviewButtonState extends State<ClickPreviewButton> {
   }
 }
 
-/// 声音提前量校准（FEAT-03 2.6）：不播视频，按 100 BPM 响 16 下嗒嗒声，用户跟着敲屏幕。
-/// 去掉前 4 下，取其余敲击比拍子晚多少的中位数作为建议值，确认后写入当前发声方式的提前量。
+/// 声音提前量校准（OPT-04 3.1，代替 FEAT-03 2.6 的敲屏幕）：听两声对齐。
+///
+/// 一打开就同时放参考声（低沉的"咚"，用和视频同一种播放器）和节拍器（当前选的声音），
+/// 用户拖滑块调提前量，调到两声合成一声，点"用这个值"写入当前发声方式的提前量。
+/// 打开前视频已经暂停，校准不动视频的位置和速度。
 class CalibrateDialog extends StatefulWidget {
-  const CalibrateDialog({super.key, required this.beat, required this.click});
+  const CalibrateDialog({
+    super.key,
+    required this.beat,
+    required this.click,
+    this.reference,
+  });
 
   final BeatController beat;
   final ClickSound click;
+
+  /// 放参考声的播放器，不传就用 video_player（测试时传假的）。
+  final ReferencePort? reference;
 
   @override
   State<CalibrateDialog> createState() => _CalibrateDialogState();
 }
 
-enum _CalStage { ready, running, done }
-
 class _CalibrateDialogState extends State<CalibrateDialog> {
   final Stopwatch _clock = Stopwatch()..start();
-  final List<Timer> _timers = [];
-  final List<Duration> _beats = [];
-  final List<Duration> _taps = [];
-  _CalStage _stage = _CalStage.ready;
-  int _heard = 0;
-  Calibration? _result;
-
-  static const Duration _period = Duration(
-    microseconds: 60000000 ~/ kCalibrateBpm,
+  late final MetronomeDriver _driver = MetronomeDriver(
+    widget.click.play,
+    soundLead: widget.click.leadFor,
   );
+  late final CalibrationSession _session = CalibrationSession(
+    reference: widget.reference ?? VideoReferencePort(),
+    driver: _driver,
+    settings: () => widget.beat.settings,
+    clock: () => _clock.elapsed,
+    leadMs: widget.beat.settings.leadMsFor(widget.click.engine),
+  );
+  Timer? _frames;
+  bool _failed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _start();
+  }
+
+  Future<void> _start() async {
+    widget.click.setActive(true);
+    try {
+      await _session.start();
+    } catch (_) {
+      if (mounted) setState(() => _failed = true);
+      return;
+    }
+    if (!mounted) {
+      await _session.stop();
+      return;
+    }
+    _frames = Timer.periodic(
+      const Duration(milliseconds: 10),
+      (_) => _session.frame(),
+    );
+    setState(() {});
+  }
 
   @override
   void dispose() {
-    _cancel();
+    _frames?.cancel();
+    unawaited(_session.stop());
+    _driver.dispose();
     widget.click.setActive(false);
     super.dispose();
   }
 
-  void _cancel() {
-    for (final t in _timers) {
-      t.cancel();
-    }
-    _timers.clear();
-  }
-
-  void _start() {
-    _cancel();
-    _beats.clear();
-    _taps.clear();
-    widget.click.setActive(true);
-    // 兼容方式恢复要一点时间，第一下留 0.8 秒。
-    final t0 = _clock.elapsed + const Duration(milliseconds: 800);
-    final volume = widget.beat.settings.volume;
-    for (var i = 0; i < kCalibrateBeats; i++) {
-      final at = t0 + _period * i;
-      _beats.add(at);
-      _timers.add(
-        Timer(at - _clock.elapsed, () {
-          widget.click.playClick(
-            i % 4 == 0 ? ClickLevel.strong : ClickLevel.weak,
-            volume,
-          );
-          if (mounted) setState(() => _heard = i + 1);
-        }),
-      );
-    }
-    _timers.add(
-      Timer(_beats.last + _period - _clock.elapsed, () {
-        widget.click.setActive(false);
-        if (!mounted) return;
-        setState(() {
-          _stage = _CalStage.done;
-          _result = calibrate(_beats, _taps);
-        });
-      }),
-    );
-    setState(() {
-      _stage = _CalStage.running;
-      _heard = 0;
-      _result = null;
-    });
-  }
-
-  void _apply(int ms) {
+  void _apply() {
     final s = widget.beat.settings;
-    widget.beat.updateSettings(s.withLeadFor(widget.click.engine, ms));
+    widget.beat.updateSettings(
+      s.withLeadFor(widget.click.engine, _session.leadMs),
+    );
     Navigator.pop(context);
   }
 
@@ -782,23 +786,13 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final engine = widget.click.engine;
-    final current = widget.beat.settings.leadMsFor(engine);
-    final failed = widget.click.status == ClickStatus.failed;
-    final result = _result;
-
-    final String message = switch (_stage) {
-      _CalStage.ready when failed => ClickSound.failedMessage,
-      _CalStage.ready =>
-        '点"开始"后会响 16 下嗒嗒声。听到声音就在下面的方框里敲一下，跟着节奏一直敲到结束。'
-            '前 4 下用来找节奏，不算。最好戴上平时练习用的耳机。',
-      _CalStage.running => '跟着声音敲：$_heard / $kCalibrateBeats',
-      _CalStage.done => switch (result) {
-        CalibrationOk(:final leadMs) => '建议提前 $leadMs 毫秒（现在是 $current 毫秒）',
-        CalibrationUnstable() => '敲得不太稳，再试一次',
-        CalibrationTooFew() => '敲得太少了，每听到一下就敲一下，再试一次',
-        null => '',
-      },
-    };
+    final saved = widget.beat.settings.leadMsFor(engine);
+    final lead = _session.leadMs;
+    final voice = widget.click.effectiveSound == MetronomeSound.voice;
+    final failed = _failed || widget.click.status == ClickStatus.failed;
+    final muted = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
 
     return AlertDialog(
       title: Text(engine == 'track' ? '校准声音提前量（兼容方式）' : '校准声音提前量'),
@@ -806,27 +800,70 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(message, style: theme.textTheme.bodyMedium),
-          const SizedBox(height: 16),
-          Listener(
-            onPointerDown: _stage == _CalStage.running
-                ? (_) => _taps.add(_clock.elapsed)
-                : null,
-            child: Container(
-              height: 160,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: _stage == _CalStage.running
-                    ? theme.colorScheme.primaryContainer
-                    : theme.colorScheme.surfaceContainerHighest,
-                borderRadius: BorderRadius.circular(16),
-              ),
-              child: Text(
-                _stage == _CalStage.running ? '敲这里' : '',
-                style: theme.textTheme.headlineSmall,
-              ),
+          if (failed)
+            Text(
+              _failed ? '参考声放不出来，请关掉对话框再试一次。' : ClickSound.failedMessage,
+              style: theme.textTheme.bodyMedium,
+            )
+          else ...[
+            Text(
+              '两声没对齐时会听到"啪啦"的双响，调到只听到一声。',
+              style: theme.textTheme.bodyMedium,
             ),
-          ),
+            const SizedBox(height: 4),
+            Text(
+              '低沉的"咚"是参考声（和视频声音同步）；另一个是节拍器'
+              '（${voice ? '报数' : '嗒嗒声'}）。节拍器听起来比"咚"晚，就往 + 拖。'
+              '最好戴上平时练习用的耳机。',
+              style: muted,
+            ),
+            const SizedBox(height: 16),
+            Text(
+              '${lead > 0 ? '+' : ''}$lead 毫秒',
+              textAlign: TextAlign.center,
+              style: theme.textTheme.headlineSmall,
+            ),
+            Slider(
+              value: lead.toDouble(),
+              min: kCalibrateMinMs.toDouble(),
+              max: kCalibrateMaxMs.toDouble(),
+              divisions:
+                  (kCalibrateMaxMs - kCalibrateMinMs) ~/ kCalibrateStepMs,
+              label: '${lead > 0 ? '+' : ''}$lead',
+              onChanged: _session.running
+                  ? (v) => setState(() => _session.leadMs = v.round())
+                  : null,
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                IconButton(
+                  icon: const Icon(Icons.remove),
+                  tooltip: '晚 5 毫秒',
+                  onPressed: _session.running
+                      ? () => setState(
+                          () => _session.leadMs = lead - kCalibrateStepMs,
+                        )
+                      : null,
+                ),
+                Text('原来是 ${saved > 0 ? '+' : ''}$saved 毫秒', style: muted),
+                IconButton(
+                  icon: const Icon(Icons.add),
+                  tooltip: '提前 5 毫秒',
+                  onPressed: _session.running
+                      ? () => setState(
+                          () => _session.leadMs = lead + kCalibrateStepMs,
+                        )
+                      : null,
+                ),
+              ],
+            ),
+            if (!_session.running)
+              const Padding(
+                padding: EdgeInsets.only(top: 8),
+                child: LinearProgressIndicator(),
+              ),
+          ],
         ],
       ),
       actions: [
@@ -834,19 +871,10 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('取消'),
         ),
-        if (_stage == _CalStage.ready)
-          FilledButton(
-            onPressed: failed ? null : _start,
-            child: const Text('开始'),
-          ),
-        if (_stage == _CalStage.done) ...[
-          TextButton(onPressed: _start, child: const Text('再试一次')),
-          if (result case CalibrationOk(:final leadMs))
-            FilledButton(
-              onPressed: () => _apply(leadMs),
-              child: const Text('用这个值'),
-            ),
-        ],
+        FilledButton(
+          onPressed: _session.running && !failed ? _apply : null,
+          child: const Text('用这个值'),
+        ),
       ],
     );
   }
