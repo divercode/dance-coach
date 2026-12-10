@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 缺陷修复（Q1 是 OPT-07 带来的回归）+ 体验优化 |
 | 优先级 | **高**（Q1：反复练一两拍的难点动作时循环乱掉，先修） |
-| 状态 | 待开发 |
+| 状态 | 已完成（待验收），代码 `f49bf59`（Q1、J1～J3）+ `b71a46a`（J4～J6），分支 `opt/opt08-short-loop-output` |
 | 来源 | 测试报告 OPT-07（PR #40，Q1）、OPT-07 文档评审（PR #36，J1～J6）、测试报告 OPT-05（PR #35，P1、P2），产品经理汇总，2026-12-10 |
 | 涉及代码 | `lib/practice_engine.dart`（`_maybeScheduleJump`、`_planAhead`、`_applyLoopSpeed`）、`lib/beat/metronome.dart`、`MainActivity.kt`（`audioOutput`、`outputLatency`）、`lib/beat/start_latency.dart`、`lib/beat/beat_grid.dart`（`outputLeads`） |
 | 测试文档 | [测试-OPT08-短段循环和输出设备.md](测试-OPT08-短段循环和输出设备.md) |
@@ -89,3 +89,38 @@ OPT-07 用反射调隐藏接口 `AudioManager.getOutputLatency`，很多系统�
 | AC-4 | 两个蓝牙设备各自记提前量；连上没校准过的设备时提示（J5） |
 | AC-5 | 系统延迟按 2.5 的顺序取，取不到用 200ms（J6） |
 | AC-6 | OPT-03～OPT-07 原有用例回归通过 |
+
+## 4. 实现说明（开发者，2026-12-10）
+
+### 4.1 短段循环（Q1、J3）
+
+- 原因和推测一致：段长不到 `_planAhead`（1 秒）时，刚跳回、还没念这一遍的"一"，`plannedStart` 就给出了下一遍（serial + 1）的计划，节拍器用它替掉了这一遍提前排好的"一"。
+- 做法：引擎加了一个钩子 `firstBeatPending`（界面接到节拍器的 `primePendingFor`）：这一遍提前排好的第一拍还没响时，`plannedStart` 返回 null，`_maybeScheduleJump` 不排计时器；
+- 段长（真实时间）< 跳回提前量 + `jumpSlack`（20ms，约一帧）时不提前跳：到 B 点再跳，第一拍后挪跳回延迟，这时相邻"一"的间隔 = 段长 + 跳回延迟；
+- **0.2 秒的段做不出来**：段最短 0.5 秒（`kMinSegment`），速度最快 1.5×，真实时间最短 0.33 秒。单元测试改用 0.33 秒（0.5 秒 × 1.5×）× 跳回延迟 50 / 300 / 350ms，350ms 那组走"不提前跳"的退路。
+
+### 4.2 截掉段里的拍子、渐快（J1、J2）
+
+- 节拍器原来一次只排"下一拍"，跳转命令发出后（位置还没确认）就不再排，提前量超过一拍时 B 前的"七""八"会丢。现在马上要跳回（有 `cutAt`）时，B 点前截掉段里的拍子一次都排好（每拍一个定时器，按时钟响），B 点及以后的取消；平时还是一次一拍；
+- 顺带修了一个原来就有的问题：声音提前量为负（字比拍子晚念）超过 60ms 时，"拍子本身已经过去"会被当成卡顿错过、不念。现在拍子本身和该出声的时刻都过去 60ms 才算错过；
+- 渐快：直接跳回时先设下一遍的速度、再发跳转命令（`_beginLoop` 里 `_applyLoopSpeed` 提到 `seekTo` 前面）；提前跳的计划本来就按下一遍的速度排；
+- **已知限制**：提前量超过一拍（例如 300ms 提前量、一拍 282ms）时，每遍开头"二"该出声的时刻视频还没确认走起来，"二"会晚约"提前量 − 一拍"（测试里约 33ms）。只有蓝牙 + 快歌加速才会碰到，先记下，不在这次修。
+
+### 4.3 输出方式判断（J4、P1、P2）
+
+- 原生端 `audioOutput` / `audioOutputChanged` 不再直接给"外放 / 有线 / 蓝牙"，而是给设备列表：Android 13 及以上是 `getAudioDevicesForAttributes(USAGE_MEDIA)`（媒体声音实际走的设备，`routed: true`），低版本是所有已连接的输出设备；每个设备给种类（bluetooth = A2DP / BLE，sco，wired = 有线 / USB / 线路输出，speaker，other）和名字（`getProductName`）；
+- 判断在 Dart 端纯函数 `classifyOutput`（`start_latency.dart`，有单元测试）：有线优先，其次蓝牙媒体设备，都没有算外放，SCO 不算蓝牙。两种来源用同一个规则；
+- `AudioDeviceCallback` 保留，插拔时推新的设备列表。
+
+### 4.4 蓝牙按设备记（J5）
+
+- 输出方式在各处用"输出键"表示：`speaker`、`wired`、`bluetooth:设备名`（不知道设备名时是 `bluetooth`）。提前量存为 `pool:bluetooth:AirPods`、起播延迟存为 `bluetooth:AirPods:seek`；
+- 旧版不分设备存的 `pool:bluetooth` 只在不知道设备名时用；升级后连上的蓝牙设备按"没校准过"算（用系统延迟或 200ms），并提示一次；
+- 提示每个设备一次（`btPromptedDevices`）："蓝牙设备"AirPods"还没校准，建议校准一次"。和 FEAT-05 的自动校准提示合并留到 FEAT-05 合入时做（FEAT-05 在 PR #48，暂停中）；
+- 设置里显示"声音提前·AirPods"，校准对话框"当前：AirPods"，结果只写进这个设备。
+
+### 4.5 系统延迟（J6）
+
+- 兼容发声方式（AudioTrack）写入线程每 0.5 秒用 `getTimestamp` 推算一次"刚写进去的帧多久后播出"，恢复出声后头 1 秒不量，不在 1～800ms 的丢掉，换输出设备时清掉重量；
+- 原生端 `outputLatency` 返回 `{track, hidden}` 两个值，Dart 端 `pickSystemLatency` 按 track → hidden（OPT-07 的反射接口）→ null（用 200ms）取；
+- 只有用兼容发声方式、并且已经出过声时才有 track 值；默认发声方式（SoundPool）没有，退到反射接口。哪些手机取到了值：真机上看日志 `track output latency` 和 `system output latency`，测试时请记录（开发时没有真机）。
