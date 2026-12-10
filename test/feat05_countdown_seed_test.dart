@@ -339,9 +339,11 @@ void main() {
         return true;
       });
       final click = ClickSound(channel: channel);
+      addTearDown(click.dispose);
       await tester.runAsync(click.init);
       final beat = BeatController()
         ..updateSettings(const MetronomeSettings(soundLeadMs: 20));
+      addTearDown(beat.dispose);
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
@@ -350,7 +352,7 @@ void main() {
                 beat: beat,
                 click: click,
                 reference: o4.FakeReference(() => Duration.zero),
-                latency: StartLatencyTracker(),
+                latency: StartLatencyTracker(channel: channel),
                 mic: mic,
               ),
             ),

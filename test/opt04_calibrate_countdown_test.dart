@@ -5,6 +5,7 @@ import 'package:dance_coach/beat/beat_widgets.dart';
 import 'package:dance_coach/beat/calibrate.dart';
 import 'package:dance_coach/beat/eights.dart';
 import 'package:dance_coach/beat/metronome.dart';
+import 'package:dance_coach/beat/start_latency.dart';
 import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
 import 'package:fake_async/fake_async.dart';
@@ -350,17 +351,26 @@ void main() {
         return true;
       });
       final click = ClickSound(channel: channel);
+      addTearDown(click.dispose);
       await tester.runAsync(click.init);
       expect(click.engine, 'track');
       final beat = BeatController()
         ..updateSettings(
           const MetronomeSettings(soundLeadMs: 50, soundLeadCompatMs: 80),
         );
+      addTearDown(beat.dispose);
       final ref = _InstantReference();
       await tester.pumpWidget(
         MaterialApp(
           home: Scaffold(
-            body: CalibrateDialog(beat: beat, click: click, reference: ref),
+            // 不用全 App 共用的 StartLatencyTracker.instance（它走真的原生通道、带着别的测试留下的
+            // 监听），每个测试自己一个。
+            body: CalibrateDialog(
+              beat: beat,
+              click: click,
+              reference: ref,
+              latency: StartLatencyTracker(channel: channel),
+            ),
           ),
         ),
       );
