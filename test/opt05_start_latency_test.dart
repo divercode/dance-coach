@@ -377,10 +377,10 @@ void main() {
       });
     }
 
-    test('预备等待上限 = 200ms 提前量 + 最长听感起点 + 起播延迟', () {
+    test('预备等待上限 = 提前量上限 + 最长听感起点 + 起播延迟（提前量上限 OPT-07 起是蓝牙的 500ms）', () {
       final d = MetronomeDriver((_, _, _) {}, soundLead: o3.onsetOf);
       final onsetMax = o3.onsets.values.reduce(math.max);
-      expect(d.maxStartWait(ms(150)), ms(200 + onsetMax + 150));
+      expect(d.maxStartWait(ms(150)), ms(500 + onsetMax + 150));
       // 从"一"开始、提前量 200ms：要等 200 + "一"的起点，原来会被 200ms 截掉。
       final wait = d.startDelay(
         grid: o3.grid,

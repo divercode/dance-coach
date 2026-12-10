@@ -296,7 +296,7 @@ class BeatSettingsSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ListenableBuilder(
-      listenable: Listenable.merge([beat, click]),
+      listenable: Listenable.merge([beat, click, StartLatencyTracker.instance]),
       builder: (context, _) => _build(context),
     );
   }
@@ -312,7 +312,11 @@ class BeatSettingsSection extends StatelessWidget {
 
     void setS(MetronomeSettings next) => beat.updateSettings(next);
     final soundEngine = click.engine;
-    final lead = s.leadMsFor(soundEngine);
+    // 当前输出方式（外放 / 有线 / 蓝牙）的提前量，分开存（OPT-07 3.2）。
+    final out = StartLatencyTracker.instance;
+    final output = out.output;
+    final lead = out.leadFor(s, soundEngine);
+    final maxLead = MetronomeSettings.maxLeadMs(output);
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -467,13 +471,15 @@ class BeatSettingsSection extends StatelessWidget {
             onSelected: (_) => setS(s.copyWith(accent: AccentMode.oneOnly)),
           ),
         ]),
-        _row(soundEngine == 'track' ? '提前·兼容' : '声音提前', [
+        _row(
+          '${soundEngine == 'track' ? '提前·兼容' : '声音提前'}·${AudioOutput.label(output)}',
+          [
           IconButton(
             icon: const Icon(Icons.remove),
             tooltip: '晚 10 毫秒',
-            onPressed: lead <= -200
+            onPressed: lead <= MetronomeSettings.minLeadMs
                 ? null
-                : () => setS(s.withLeadFor(soundEngine, lead - 10)),
+                : () => setS(s.withLeadFor(soundEngine, lead - 10, output: output)),
           ),
           SizedBox(
             width: 70,
@@ -485,9 +491,9 @@ class BeatSettingsSection extends StatelessWidget {
           IconButton(
             icon: const Icon(Icons.add),
             tooltip: '提前 10 毫秒',
-            onPressed: lead >= 200
+            onPressed: lead >= maxLead
                 ? null
-                : () => setS(s.withLeadFor(soundEngine, lead + 10)),
+                : () => setS(s.withLeadFor(soundEngine, lead + 10, output: output)),
           ),
           TextButton(
             onPressed: () {
@@ -508,7 +514,7 @@ class BeatSettingsSection extends StatelessWidget {
             child: const Text('校准'),
           ),
         ]),
-        _hint('节拍器听起来比画面晚，就往 + 调（蓝牙耳机通常要多调一些）。标准方式和兼容方式分别记住。', muted, theme),
+        _hint('节拍器听起来比画面晚，就往 + 调（蓝牙通常要多调一些，最多 +500ms）。标准方式和兼容方式、外放 / 有线耳机 / 蓝牙都分别记住。', muted, theme),
         if (click.switchedEngine)
           Padding(
             padding: const EdgeInsets.only(bottom: 4),
@@ -735,12 +741,15 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
     widget.click.play,
     soundLead: widget.click.leadFor,
   );
+  /// 打开时的输出方式：校准结果只写进它（OPT-07 3.2）。
+  late final String _output = _latency.output;
   late final CalibrationSession _session = CalibrationSession(
     reference: widget.reference ?? VideoReferencePort(),
     driver: _driver,
     settings: () => widget.beat.settings,
     clock: () => _clock.elapsed,
-    leadMs: widget.beat.settings.leadMsFor(widget.click.engine),
+    leadMs: _latency.leadFor(widget.beat.settings, widget.click.engine),
+    maxMs: MetronomeSettings.maxLeadMs(_output),
   );
   Timer? _frames;
   bool _failed = false;
@@ -806,7 +815,7 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
   void _apply() {
     final s = widget.beat.settings;
     widget.beat.updateSettings(
-      s.withLeadFor(widget.click.engine, _session.leadMs),
+      s.withLeadFor(widget.click.engine, _session.leadMs, output: _output),
     );
     Navigator.pop(context);
   }
@@ -815,7 +824,12 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final engine = widget.click.engine;
-    final saved = widget.beat.settings.leadMsFor(engine);
+    final saved = widget.beat.settings.leadMsFor(
+      engine,
+      output: _output,
+      bluetoothDefaultMs: _latency.bluetoothDefaultMs,
+    );
+    final maxMs = _session.maxMs;
     final lead = _session.leadMs;
     final voice = widget.click.effectiveSound == MetronomeSound.voice;
     final failed = _failed || widget.click.status == ClickStatus.failed;
@@ -829,6 +843,14 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          // 结果只写进这种输出方式（OPT-07 3.2）。
+          Text(
+            '当前：${AudioOutput.label(_output)}'
+            '${_output == AudioOutput.bluetooth ? '（最多 +$maxMs 毫秒）' : ''}',
+            key: const ValueKey('calibrateOutput'),
+            style: muted,
+          ),
+          const SizedBox(height: 8),
           if (failed)
             Text(
               _failed ? '参考声放不出来，请关掉对话框再试一次。' : ClickSound.failedMessage,
@@ -866,9 +888,9 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
             Slider(
               value: lead.toDouble(),
               min: kCalibrateMinMs.toDouble(),
-              max: kCalibrateMaxMs.toDouble(),
+              max: maxMs.toDouble(),
               divisions:
-                  (kCalibrateMaxMs - kCalibrateMinMs) ~/ kCalibrateStepMs,
+                  (maxMs - kCalibrateMinMs) ~/ kCalibrateStepMs,
               label: '${lead > 0 ? '+' : ''}$lead',
               onChanged: _session.running
                   ? (v) => setState(() => _session.leadMs = v.round())

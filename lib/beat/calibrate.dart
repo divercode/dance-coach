@@ -22,9 +22,10 @@ const Duration kReferenceFirstBeat = Duration(milliseconds: 300);
 /// 参考声的采样率。
 const int kReferenceRate = 22050;
 
-/// 滑块范围和步长（毫秒）。
+/// 滑块范围和步长（毫秒）。上限是外放 / 有线的；蓝牙放宽到 [kCalibrateMaxBluetoothMs]（OPT-07 3.2）。
 const int kCalibrateMinMs = -200;
 const int kCalibrateMaxMs = 200;
+const int kCalibrateMaxBluetoothMs = 500;
 const int kCalibrateStepMs = 5;
 
 /// 参考声的节拍网格。
@@ -44,10 +45,10 @@ const Duration kReferenceLength = Duration(
 );
 
 /// 把滑块值对齐到步长、限制在范围内。
-int snapCalibrateMs(num ms) =>
+int snapCalibrateMs(num ms, {int max = kCalibrateMaxMs}) =>
     ((ms / kCalibrateStepMs).round() * kCalibrateStepMs).clamp(
       kCalibrateMinMs,
-      kCalibrateMaxMs,
+      max,
     );
 
 /// 参考声的基音（OPT-05 3.2）：手机喇叭放得出来（500Hz～2kHz），
@@ -154,7 +155,11 @@ class CalibrationSession {
     required this.clock,
     required int leadMs,
     this.queryEvery = const Duration(milliseconds: 100),
-  }) : _leadMs = leadMs.clamp(kCalibrateMinMs, kCalibrateMaxMs);
+    this.maxMs = kCalibrateMaxMs,
+  }) : _leadMs = leadMs.clamp(kCalibrateMinMs, maxMs);
+
+  /// 滑块上限：外放 / 有线 200ms，蓝牙 500ms（OPT-07 3.2）。
+  final int maxMs;
 
   final ReferencePort reference;
   final MetronomeDriver driver;
@@ -188,7 +193,7 @@ class CalibrationSession {
 
   /// 滑块上的提前量（毫秒）。改了马上生效：下一拍按新值安排。
   int get leadMs => _leadMs;
-  set leadMs(int v) => _leadMs = snapCalibrateMs(v);
+  set leadMs(int v) => _leadMs = snapCalibrateMs(v, max: maxMs);
 
   bool get running => _running;
 

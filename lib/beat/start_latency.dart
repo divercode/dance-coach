@@ -7,6 +7,8 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'beat_grid.dart';
+
 /// 起播的种类：从停着开始播（resume），还是播放中直接跳回（seek）。分开记、分开用（E2）。
 enum StartKind { resume, seek }
 
@@ -125,15 +127,38 @@ class StartLatencyTracker extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 系统报的蓝牙输出延迟（毫秒，OPT-07 3.2），蓝牙没校准过时作声音提前量的默认值。
+  /// 不在蓝牙上、或系统报不出来时为 null（那时用 200ms）。
+  int? _bluetoothDefaultMs;
+  int? get bluetoothDefaultMs => _bluetoothDefaultMs;
+
   /// 问原生端现在声音从哪里出。查不到时保持原来的。
   Future<void> refreshOutput() async {
     try {
       final o = await _ch.invokeMethod<String>('audioOutput');
-      if (o != null && AudioOutput.all.contains(o) && o != _output) {
-        _output = o;
+      if (o != null) await setOutput(o);
+    } catch (_) {}
+  }
+
+  /// 输出方式变了（原生端插拔耳机、连上蓝牙时也会推过来，OPT-07 3.2）。
+  /// 换到蓝牙时顺便问一下系统报的输出延迟。
+  Future<void> setOutput(String o) async {
+    if (!AudioOutput.all.contains(o)) return;
+    if (o != _output) {
+      _output = o;
+      notifyListeners();
+    }
+    if (o == AudioOutput.bluetooth) {
+      int? ms;
+      try {
+        ms = await _ch.invokeMethod<int>('outputLatency');
+      } catch (_) {}
+      final v = ms != null && ms > 0 ? ms : null;
+      if (v != _bluetoothDefaultMs) {
+        _bluetoothDefaultMs = v;
         notifyListeners();
       }
-    } catch (_) {}
+    }
   }
 
   @visibleForTesting
@@ -141,6 +166,19 @@ class StartLatencyTracker extends ChangeNotifier {
     _output = o;
     notifyListeners();
   }
+
+  @visibleForTesting
+  set bluetoothDefaultMs(int? ms) {
+    _bluetoothDefaultMs = ms;
+    notifyListeners();
+  }
+
+  /// 当前输出方式下 [engine] 的声音提前量（OPT-07 3.2）。
+  int leadFor(MetronomeSettings s, String? engine) => s.leadMsFor(
+    engine,
+    output: _output,
+    bluetoothDefaultMs: _bluetoothDefaultMs,
+  );
 
   Duration estimate(StartKind kind) =>
       Duration(milliseconds: _model.estimateMs(_output, kind));
