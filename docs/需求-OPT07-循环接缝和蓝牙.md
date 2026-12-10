@@ -5,7 +5,7 @@
 | 类型 | 体验优化 |
 | 优先级 | 高（AB 循环是最常用的练法，接缝处每一遍都会断一下；跳舞时用蓝牙音箱很常见） |
 | 状态 | 已完成（`62a4e72`），待产品经理验收、待真机。实现说明见第 5 节 |
-| 提交 | `62a4e72`（代码和文档），分支 `opt/opt07-loop-seam-bluetooth` |
+| 提交 | `62a4e72`（代码和文档），分支 `opt/opt07-loop-seam-bluetooth`，PR #37 |
 | 来源 | 产品经理对 OPT-05（`9b12f57`、`319bb01`，分支 `opt/opt05-start-latency`）的只读验收，2026-12-10 |
 | 涉及代码 | `lib/practice_engine.dart`（AB 跳回）、`lib/beat/metronome.dart`（`MetronomeDriver`）、`lib/beat/beat_grid.dart`（`MetronomeSettings`）、`lib/beat/start_latency.dart`、`lib/beat/calibrate.dart`、`lib/ui/player_screen.dart`；实现时还改了 `lib/beat/beat_widgets.dart`、`lib/native_bridge.dart`、`MainActivity.kt` |
 | 测试文档 | [测试-OPT07-循环接缝和蓝牙.md](测试-OPT07-循环接缝和蓝牙.md) |
