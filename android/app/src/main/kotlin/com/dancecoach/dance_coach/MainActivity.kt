@@ -1,10 +1,13 @@
 package com.dancecoach.dance_coach
 
 import android.content.Intent
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -94,6 +97,7 @@ class MainActivity : FlutterActivity() {
                         onError = { result.error("EXPORT", it, null) },
                     )
                 }
+                "audioOutput" -> result.success(audioOutput())
                 "canEncode" -> {
                     val w = call.argument<Number>("width")?.toInt() ?: 1080
                     val h = call.argument<Number>("height")?.toInt() ?: 1920
@@ -196,6 +200,32 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    /**
+     * 声音现在从哪里出（OPT-05 E3）：bluetooth、wired 或 speaker。起播延迟按它分开记。
+     */
+    private fun audioOutput(): String {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val types = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).map { it.type }.toSet()
+            val bt = mutableSetOf(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, AudioDeviceInfo.TYPE_BLUETOOTH_SCO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                bt += AudioDeviceInfo.TYPE_BLE_HEADSET
+                bt += AudioDeviceInfo.TYPE_BLE_SPEAKER
+            }
+            if (types.any { it in bt }) return "bluetooth"
+            val wired = mutableSetOf(AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_DEVICE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) wired += AudioDeviceInfo.TYPE_USB_HEADSET
+            if (types.any { it in wired }) return "wired"
+            return "speaker"
+        }
+        @Suppress("DEPRECATION")
+        return when {
+            am.isBluetoothA2dpOn -> "bluetooth"
+            am.isWiredHeadsetOn -> "wired"
+            else -> "speaker"
         }
     }
 

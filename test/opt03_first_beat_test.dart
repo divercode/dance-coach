@@ -47,6 +47,12 @@ class FakePlayer implements PlayerPort {
   /// 起播、跳转后过这么久视频才真正走起来（OPT-04 3.5）。
   Duration latency = Duration.zero;
 
+  /// 跳转后过这么久才接着走（OPT-05：跳回和起播的延迟可能不同）；不设时和 [latency] 一样。
+  Duration? seekLatency;
+
+  /// 每次发播放命令的时刻（OPT-05：看视频是不是提前起播）。
+  final List<Duration> playCalls = [];
+
   /// 跳转后这么久里，查位置还报旧位置。
   Duration staleFor = Duration.zero;
 
@@ -62,6 +68,7 @@ class FakePlayer implements PlayerPort {
   @override
   Future<void> play() async {
     playing = true;
+    playCalls.add(clock());
     _moveAt = clock() + latency;
   }
 
@@ -72,7 +79,7 @@ class FakePlayer implements PlayerPort {
     _old = pos;
     _staleUntil = clock() + staleFor;
     pos = p;
-    _moveAt = clock() + latency;
+    _moveAt = clock() + (seekLatency ?? latency);
   }
 
   @override
@@ -108,18 +115,19 @@ class Sim {
       }
     });
     if (preRoll) {
-      engine.preRoll = (from, speed, serial) {
+      engine.preRoll = (from, speed, serial, latency) {
         final d = driver.startDelay(
           grid: grid,
           settings: settings,
           from: from,
           speed: speed,
+          latency: latency,
         );
         driver.prime(
           grid: grid,
           settings: settings,
           from: from,
-          at: now + d,
+          at: now + d + latency, // 视频在"发命令 + 起播延迟"时走起来（OPT-05）
           speed: speed,
           serial: serial,
           now: now,
