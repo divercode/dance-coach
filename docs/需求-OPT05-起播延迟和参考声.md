@@ -4,8 +4,8 @@
 |---|---|
 | 类型 | 体验优化 |
 | 优先级 | 高（3.1 影响每一遍练习的第一拍；3.2 影响校准能不能用） |
-| 状态 | 已完成（提交号见下一行），待真机验收。2026-12-10 按测试评审 E1～E7、OPT-03 测试报告 O1 修订，修订处标"（修订）"；实现说明见第 5 节 |
-| 提交 | 待写 |
+| 状态 | 已完成（`9b12f57`），待产品经理验收、待真机。2026-12-10 按测试评审 E1～E7、OPT-03 测试报告 O1 修订，修订处标"（修订）"；实现说明见第 5 节 |
+| 提交 | `9b12f57`（代码和文档），分支 `opt/opt05-start-latency` |
 | 来源 | 产品经理对 OPT-04（`8045305`、`93b0e9e`，PR #23）的只读验收，2026-12-10；3.1 来自开发在 OPT-04 实现说明 5.4 写的已知限制 |
 | 涉及代码 | `lib/practice_engine.dart`（起播、`plannedStart`、`preRoll`）、`lib/beat/metronome.dart`、`lib/beat/calibrate.dart`（`referenceWav`）、`lib/beat/beat_widgets.dart`（校准界面）；实现时新增 `lib/beat/start_latency.dart`，改了 `lib/store.dart`、`lib/ui/player_screen.dart`、`MainActivity.kt`（输出方式） |
 | 测试文档 | [测试-OPT05-起播延迟和参考声.md](测试-OPT05-起播延迟和参考声.md) |
