@@ -604,8 +604,24 @@ class MetronomeDriver {
   /// 拍子本身已经过去这么久（卡顿）就不补了（OPT-03 3.2：按拍子的时刻算，不按提前后的发声时刻算）。
   static const Duration _missLimit = Duration(milliseconds: 60);
 
-  /// 点播放时最多为第一拍等这么久再开始播视频（OPT-03 3.1）。
-  static const Duration maxStartDelay = Duration(milliseconds: 200);
+  /// 声音提前量的上限（OPT-02 3.4，−200～200ms）。
+  static const Duration maxSoundLead = Duration(milliseconds: 200);
+
+  /// 点播放时"按下到视频真正走起来"最多等多久（OPT-05 E1、O1）：
+  /// 声音提前量上限 + 最长的听感起点 + 起播延迟。原来固定 200ms，提前量大时第一拍会被截晚。
+  Duration maxStartWait(Duration latency) {
+    var onset = Duration.zero;
+    final lead = soundLead;
+    if (lead != null) {
+      for (var n = 1; n <= 8; n++) {
+        for (final level in ClickLevel.values) {
+          final d = lead(n, level);
+          if (d > onset) onset = d;
+        }
+      }
+    }
+    return maxSoundLead + onset + latency;
+  }
 
   // 提前安排好的"开始播放后的第一拍"（OPT-03 3.1）。
   Timer? _primeTimer;
@@ -665,18 +681,25 @@ class MetronomeDriver {
     return (beat, level, early);
   }
 
-  /// 点播放时为了让第一拍的字来得及提前念，视频要晚多久开始（0～[maxStartDelay]）。
+  /// 点播放时为了让第一拍的字来得及提前念，要等多久再发播放命令。
+  ///
+  /// [latency] 是起播延迟的估计（OPT-05）：视频在"发命令 + latency"时才真正走起来，
+  /// 这段时间本身就能用来提前念，所以只需要再等 `字要提前的量 − latency`（不小于 0）。
+  /// 总等待（返回值 + latency）不超过 [maxStartWait]。
   Duration startDelay({
     required BeatGrid? grid,
     required MetronomeSettings settings,
     required Duration from,
     required double speed,
     int? soundLeadMs,
+    Duration latency = Duration.zero,
   }) {
     if (grid == null || !settings.enabled || speed <= 0) return Duration.zero;
     final (_, _, early) = _firstBeat(grid, settings, from, speed, soundLeadMs);
-    if (early <= Duration.zero) return Duration.zero;
-    return early > maxStartDelay ? maxStartDelay : early;
+    final wait = early - latency;
+    if (wait <= Duration.zero) return Duration.zero;
+    final cap = maxStartWait(latency) - latency;
+    return wait > cap ? cap : wait;
   }
 
   /// 已经知道视频将在 [at]（和 [now] 同一个时钟）从 [from] 开始播（倒计时、休息结束、AB 跳回、

@@ -42,6 +42,11 @@ class FakeReference implements ReferencePort {
 
   @override
   Future<void> stop() async => stopped = true;
+
+  double volume = 1;
+
+  @override
+  Future<void> setVolume(double v) async => volume = v;
 }
 
 void main() {
@@ -387,4 +392,9 @@ class _InstantReference implements ReferencePort {
 
   @override
   Future<void> stop() async => stopped = true;
+
+  double volume = 1;
+
+  @override
+  Future<void> setVolume(double v) async => volume = v;
 }

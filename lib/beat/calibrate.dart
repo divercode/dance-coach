@@ -1,6 +1,6 @@
 // OPT-04 3.1：声音提前量校准改成"听两声对齐"。
 //
-// 参考声（低沉的"咚"）由播放视频的同一种播放器放，代表"拍子真正在的地方"；
+// 参考声（600Hz 左右的木鱼声"笃"，OPT-05 3.2）由播放视频的同一种播放器放，代表"拍子真正在的地方"；
 // 节拍器按滑块上的提前量在同样的拍子上发声（用当前选的声音）。
 // 两声没对齐时听到"啪啦"双响，用户拖滑块调到只听到一声。
 import 'dart:math' as math;
@@ -50,31 +50,39 @@ int snapCalibrateMs(num ms) =>
       kCalibrateMaxMs,
     );
 
-/// 生成参考声：每拍一下低沉的"咚"（150Hz 往下滑的基音，加 3ms 的噪声起音，
-/// 起音很尖，听得出"那一下"在哪）。和节拍器的"嗒"（1100Hz 以上）、报数都分得开。
+/// 参考声的基音（OPT-05 3.2）：手机喇叭放得出来（500Hz～2kHz），
+/// 又和节拍器嗒嗒声（1100～1760Hz）差半个八度以上，一听就分开。
+const double kReferenceHz = 600;
+
+/// 参考声的"木鱼"声单独一下，[rate] 采样率。
+///
+/// 600Hz 的基音加一点 1.5 倍（900Hz）的非整数泛音（木头敲击的"笃"），
+/// 0.5ms 起音、指数衰减，约 60ms；主要能量都在 500Hz～2kHz。
+/// （OPT-04 的"咚"是 150Hz 往下滑，手机外放放不出来，只剩很轻的"嗒"。）
+Float64List referenceHit([int rate = kReferenceRate]) {
+  const hitMs = 60;
+  final hit = rate * hitMs ~/ 1000;
+  final shape = Float64List(hit);
+  for (var i = 0; i < hit; i++) {
+    final t = i / rate;
+    final w = 2 * math.pi * kReferenceHz * t;
+    final body =
+        math.sin(w) * math.exp(-t * 55) +
+        0.35 * math.sin(1.5 * w) * math.exp(-t * 110);
+    final attack = t < 0.0005 ? t / 0.0005 : 1.0;
+    shape[i] = body * attack;
+  }
+  return shape;
+}
+
+/// 生成参考声：每拍一下"笃"（[referenceHit]，600Hz 左右的木鱼声，起音很尖，
+/// 听得出"那一下"在哪）。比节拍器的"嗒"（1100Hz 以上）低、比报数短，都分得开。
 Uint8List referenceWav() {
   const rate = kReferenceRate;
   final total = rate * kReferenceLength.inMicroseconds ~/ 1000000;
   final pcm = Float64List(total);
-  const hitMs = 90;
-  const hit = rate * hitMs ~/ 1000;
-  var seed = 12345;
-  double noise() {
-    seed = (seed * 1103515245 + 12345) & 0x7fffffff;
-    return seed / 0x3fffffff - 1;
-  }
-
-  final shape = Float64List(hit);
-  var phase = 0.0;
-  for (var i = 0; i < hit; i++) {
-    final t = i / rate;
-    final f = 90 + 60 * math.exp(-t * 40); // 150Hz 往下滑到 90Hz
-    phase += 2 * math.pi * f / rate;
-    final body = math.sin(phase) * math.exp(-t * 30);
-    final click = t < 0.003 ? noise() * (1 - t / 0.003) : 0.0;
-    final attack = t < 0.0005 ? t / 0.0005 : 1.0;
-    shape[i] = (0.85 * body + 0.5 * click) * attack;
-  }
+  final shape = referenceHit(rate);
+  final hit = shape.length;
   final peak = shape.fold(0.0, (m, v) => math.max(m, v.abs()));
   for (var k = 0; k < kReferenceBeats; k++) {
     final start =
@@ -127,6 +135,9 @@ abstract class ReferencePort {
   /// 播放器报告的位置（每遍结束后回到 0）。
   Future<Duration> position();
 
+  /// 参考声的音量（0～1）。"只听节拍器"时调成 0（OPT-05 E6）。
+  Future<void> setVolume(double volume);
+
   /// 停下并释放。
   Future<void> stop();
 }
@@ -154,7 +165,21 @@ class CalibrationSession {
   final Duration queryEvery;
 
   int _leadMs;
+  CalibrateListen _listen = CalibrateListen.both;
   bool _running = false;
+
+  /// 只听一路还是两路都听（OPT-05 E6）。用户能确认两路都在响，"听成一声"不是因为一路没响。
+  CalibrateListen get listen => _listen;
+  set listen(CalibrateListen v) {
+    if (v == _listen) return;
+    _listen = v;
+    if (_running) {
+      reference
+          .setVolume(v == CalibrateListen.metronome ? 0 : 1)
+          .catchError((Object _) {});
+    }
+  }
+
   bool _querying = false;
   Duration? _basePos; // 上次查到的位置（已接上循环）
   Duration _baseWall = Duration.zero;
@@ -169,6 +194,7 @@ class CalibrationSession {
 
   Future<void> start() async {
     await reference.start();
+    if (_listen == CalibrateListen.metronome) await reference.setVolume(0);
     _running = true;
     _basePos = null;
     _wrap = Duration.zero;
@@ -215,9 +241,13 @@ class CalibrationSession {
     if (now - _baseWall >= queryEvery) _query();
     final pos = position;
     if (pos == null) return;
+    // "只听参考声"时节拍器照常数拍子，只是不出声（音量 0），切回来马上接上。
+    final s = settings().copyWith(enabled: true);
     driver.onFrame(
       grid: referenceGrid,
-      settings: settings().copyWith(enabled: true),
+      settings: _listen == CalibrateListen.reference
+          ? s.copyWith(volume: 0)
+          : s,
       position: pos,
       speed: 1.0,
       playing: true,
@@ -225,4 +255,14 @@ class CalibrationSession {
       soundLeadMs: _leadMs,
     );
   }
+}
+
+/// 校准时听哪几路声音（OPT-05 E6）。
+enum CalibrateListen {
+  both('两个都听'),
+  reference('只听参考声'),
+  metronome('只听节拍器');
+
+  const CalibrateListen(this.label);
+  final String label;
 }

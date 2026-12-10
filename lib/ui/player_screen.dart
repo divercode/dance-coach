@@ -15,6 +15,7 @@ import '../beat/beat_grid.dart';
 import '../beat/beat_widgets.dart';
 import '../beat/eights.dart';
 import '../beat/metronome.dart';
+import '../beat/start_latency.dart';
 import '../compare/record_page.dart';
 import '../models.dart';
 import '../native_bridge.dart';
@@ -78,6 +79,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   );
   MetronomeSettings? _savedMetronome;
 
+  /// 本机起播延迟（OPT-05），全 App 共用（校准对话框里也显示）。
+  final StartLatencyTracker _latency = StartLatencyTracker.instance;
+  PracticePhase? _lastPhase;
+
   /// 正在跟拍：下方控件换成敲击面板。
   bool _tapAlong = false;
 
@@ -97,6 +102,10 @@ class _PlayerScreenState extends State<PlayerScreen>
       _beat.loadSettings(s);
     });
     _beat.addListener(_onBeatChanged);
+    // 起播延迟（OPT-05）：按设备保存的样本，记了新样本就存；看现在声音从哪里出。
+    _latency.save = Store.saveStartLatency;
+    Store.loadStartLatency().then(_latency.load);
+    _latency.refreshOutput();
     _restoreLastVideo();
     NativeBridge.onSharedText(_openBili);
     NativeBridge.takeSharedText().then((text) {
@@ -141,6 +150,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _click.setActive(false); // 后台不让兼容方式空跑（OPT-02 3.3）
     } else if (state == AppLifecycleState.resumed) {
       _updateClickActive();
+      _latency.refreshOutput(); // 在后台时可能换了耳机（OPT-05 E3）
     }
   }
 
@@ -364,6 +374,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       engine.onCountTick = (remaining) => _onCountTick(engine, remaining);
       engine.onNotice = _toast;
       engine.preRoll = _preRoll;
+      // 起播延迟补偿（OPT-05）：按当前输出方式的估计值补偿，每次起播量一次记下来。
+      engine.startLatency = _latency.estimate;
+      engine.onStartLatency = _latency.record;
       if (saved != null) {
         await engine.restore(
           a: saved.a,
@@ -449,9 +462,10 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
-  /// 点播放时：节拍器在响的话，视频稍等一下再开始（最多 0.2 秒），让第一拍的字先念起来，
-  /// 听起来正好落在拍子上（OPT-03 3.1）。
-  Duration _preRoll(Duration from, double speed, int serial) {
+  /// 点播放时：节拍器在响的话，视频稍等一下再开始，让第一拍的字先念起来，
+  /// 听起来正好落在拍子上（OPT-03 3.1）。视频在"发命令 + 起播延迟"时才真正走起来（OPT-05），
+  /// 第一拍按那个时刻排；起播延迟够长时就不用再等。
+  Duration _preRoll(Duration from, double speed, int serial, Duration latency) {
     if (!_beat.active) return Duration.zero;
     final leadMs = _beat.settings.leadMsFor(_click.engine);
     final d = _metro.startDelay(
@@ -460,13 +474,14 @@ class _PlayerScreenState extends State<PlayerScreen>
       from: from,
       speed: speed,
       soundLeadMs: leadMs,
+      latency: latency,
     );
     final now = _clock.elapsed;
     _metro.prime(
       grid: _beat.grid,
       settings: _beat.settings,
       from: from,
-      at: now + d,
+      at: now + d + latency,
       speed: speed,
       serial: serial,
       now: now,
@@ -483,6 +498,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       if (!_ticker.isActive) _ticker.start();
     } else if (_ticker.isActive) {
       _ticker.stop();
+    }
+    // 换了状态（开始倒计时、休息、播放、停下）时顺便看一下声音从哪里出（OPT-05 E3）。
+    if (engine.phase != _lastPhase) {
+      _lastPhase = engine.phase;
+      _latency.refreshOutput();
     }
     // 暂停、倒计时、休息时不响，已经排好的那一声也取消。
     if (engine.phase != PracticePhase.playing) _metro.reset();

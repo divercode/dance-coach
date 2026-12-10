@@ -1,0 +1,166 @@
+// OPT-05 3.1：起播延迟补偿。
+//
+// 每次起播（倒计时结束、休息结束、点播放、分解练习换步）和 AB 直接跳回都量一次
+// "从发命令到播放器真正走起来"用了多久，按声音输出方式（外放 / 有线 / 蓝牙）和种类
+// （起播 / 跳回）分开记最近 8 次，取中位数作为"本机起播延迟"。
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+
+/// 起播的种类：从停着开始播（resume），还是播放中直接跳回（seek）。分开记、分开用（E2）。
+enum StartKind { resume, seek }
+
+/// 声音输出方式（E3）。
+abstract final class AudioOutput {
+  static const speaker = 'speaker';
+  static const wired = 'wired';
+  static const bluetooth = 'bluetooth';
+
+  static const all = [speaker, wired, bluetooth];
+
+  static String label(String output) => switch (output) {
+    wired => '有线耳机',
+    bluetooth => '蓝牙',
+    _ => '外放',
+  };
+}
+
+/// 起播延迟的估计。纯逻辑，有单元测试。
+class StartLatencyModel {
+  StartLatencyModel([Map<String, List<int>>? samples])
+    : _samples = {
+        for (final e in (samples ?? const <String, List<int>>{}).entries)
+          e.key: List.of(e.value),
+      };
+
+  /// 取最近几次的中位数。
+  static const int window = 8;
+
+  /// 还没有实测值时用的默认值（毫秒）。
+  static const int defaultMs = 100;
+
+  /// 估计值和单次实测的上限（毫秒）。单次超过它的不计入（E5，偶发的慢解码）。
+  static const int maxMs = 400;
+
+  final Map<String, List<int>> _samples;
+
+  static String _key(String output, StartKind kind) => '$output:${kind.name}';
+
+  /// 这种输出方式、这种起播已有的样本（旧的在前）。
+  List<int> samples(String output, StartKind kind) =>
+      List.unmodifiable(_samples[_key(output, kind)] ?? const <int>[]);
+
+  int count(String output, StartKind kind) => samples(output, kind).length;
+
+  /// 估计值（毫秒）：有实测值时按已有样本（不满 8 次也行）取中位数，没有时用默认值（E4）。
+  int estimateMs(String output, StartKind kind) {
+    final s = samples(output, kind);
+    if (s.isEmpty) return defaultMs;
+    final sorted = List.of(s)..sort();
+    final n = sorted.length;
+    final m = n.isOdd
+        ? sorted[n ~/ 2].toDouble()
+        : (sorted[n ~/ 2 - 1] + sorted[n ~/ 2]) / 2;
+    return m.round().clamp(0, maxMs);
+  }
+
+  /// 记一次实测。超过 [maxMs] 的不计入，返回 false；负数（测量误差）当作 0。
+  bool record(String output, StartKind kind, int ms) {
+    if (ms > maxMs) return false;
+    final list = _samples.putIfAbsent(_key(output, kind), () => []);
+    list.add(ms < 0 ? 0 : ms);
+    while (list.length > window) {
+      list.removeAt(0);
+    }
+    return true;
+  }
+
+  Map<String, Object?> toJson() => {
+    for (final e in _samples.entries) e.key: List.of(e.value),
+  };
+
+  factory StartLatencyModel.fromJson(Object? json) {
+    final out = <String, List<int>>{};
+    if (json is Map) {
+      for (final e in json.entries) {
+        final v = e.value;
+        if (e.key is! String || v is! List) continue;
+        final list = [
+          for (final x in v)
+            if (x is num && x >= 0 && x <= maxMs) x.toInt(),
+        ];
+        if (list.length > window) list.removeRange(0, list.length - window);
+        out[e.key as String] = list;
+      }
+    }
+    return StartLatencyModel(out);
+  }
+}
+
+/// 全 App 共用的起播延迟记录：当前输出方式、估计值、保存、日志。
+class StartLatencyTracker extends ChangeNotifier {
+  StartLatencyTracker({
+    StartLatencyModel? model,
+    this.save,
+    MethodChannel? channel,
+  }) : _model = model ?? StartLatencyModel(),
+       _ch = channel ?? const MethodChannel('dance_coach/native');
+
+  /// 界面用的那一个。
+  static final StartLatencyTracker instance = StartLatencyTracker();
+
+  StartLatencyModel _model;
+  StartLatencyModel get model => _model;
+
+  /// 记了新样本后保存（按设备全局）。
+  void Function(StartLatencyModel model)? save;
+
+  final MethodChannel _ch;
+
+  String _output = AudioOutput.speaker;
+  String get output => _output;
+
+  void load(StartLatencyModel model) {
+    _model = model;
+    notifyListeners();
+  }
+
+  /// 问原生端现在声音从哪里出。查不到时保持原来的。
+  Future<void> refreshOutput() async {
+    try {
+      final o = await _ch.invokeMethod<String>('audioOutput');
+      if (o != null && AudioOutput.all.contains(o) && o != _output) {
+        _output = o;
+        notifyListeners();
+      }
+    } catch (_) {}
+  }
+
+  @visibleForTesting
+  set output(String o) {
+    _output = o;
+    notifyListeners();
+  }
+
+  Duration estimate(StartKind kind) =>
+      Duration(milliseconds: _model.estimateMs(_output, kind));
+
+  int count(StartKind kind) => _model.count(_output, kind);
+
+  /// 记一次实测，写一行日志：`start latency kind=… measured=…ms estimate=…ms`。
+  /// estimate 是这次起播用的估计值，next 是记上这次之后的估计值。
+  void record(StartKind kind, Duration measured) {
+    final used = _model.estimateMs(_output, kind);
+    final ms = measured.inMicroseconds / 1000;
+    final ok = _model.record(_output, kind, ms.round());
+    debugPrint(
+      'start latency kind=${kind.name} measured=${ms.round()}ms '
+      'estimate=${used}ms next=${_model.estimateMs(_output, kind)}ms '
+      'output=$_output n=${_model.count(_output, kind)}'
+      '${ok ? '' : ' (超过 ${StartLatencyModel.maxMs}ms，不计入)'}',
+    );
+    if (!ok) return;
+    save?.call(_model);
+    notifyListeners();
+  }
+}
