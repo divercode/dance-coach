@@ -33,6 +33,11 @@ const int _hop = 128;
 /// 每秒多少帧起音强度。
 const double kOnsetFrameRate = kDetectRate / _hop;
 
+/// 起音强度的峰比真正的起音早一点：窗口（46ms）刚碰到起音时，对数压缩后的变化量就最大了。
+/// 在已知节拍的合成音频上测得早 5～9ms（电脑上，5 种起音、3 种速度），
+/// 模拟器上 AAC 编码后的 mp4 早 12ms（AAC 的前回声让起音更早），取 8ms 补回来（OPT-06 AC-1）。
+const int kOnsetLagUs = 8000;
+
 enum DetectConfidence { high, medium, low }
 
 /// 没识别出来的原因（可信度低时）。
@@ -620,10 +625,11 @@ BeatDetection detectBeats(Float32List pcm) {
       strength[order.first] / strength[order[1]] >= 1.15;
 
   final downFrames = phase + bar * period;
-  // 第 f 帧代表窗口中心的时刻（窗口从 f × hop 开始，长 512 点）。
+  // 第 f 帧代表窗口中心的时刻（窗口从 f × hop 开始，长 512 点），再加 [kOnsetLagUs]。
   final downbeat = Duration(
-    microseconds: ((downFrames * _hop + _fftSize / 2) / kDetectRate * 1e6)
-        .round(),
+    microseconds:
+        ((downFrames * _hop + _fftSize / 2) / kDetectRate * 1e6).round() +
+        kOnsetLagUs,
   );
   return BeatDetection(
     confidence: confidence,

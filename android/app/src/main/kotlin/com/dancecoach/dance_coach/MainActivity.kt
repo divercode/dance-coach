@@ -313,8 +313,10 @@ class MainActivity : FlutterActivity() {
             while (!vDone || !aDone) {
                 val vt = if (vDone) Long.MAX_VALUE else v.sampleTime
                 val at = if (aDone) Long.MAX_VALUE else a.sampleTime
-                if (vt < 0) { vDone = true; continue }
-                if (at < 0) { aDone = true; continue }
+                // 读完用 sampleTrackIndex 判断：时间戳可以是负的（OPT-06：音频按 edit list
+                // 扣掉前置填充后开头几帧是负时间），不能当成"读完了"，否则整条音轨被丢掉。
+                if (!vDone && v.sampleTrackIndex < 0) { vDone = true; continue }
+                if (!aDone && a.sampleTrackIndex < 0) { aDone = true; continue }
                 val useVideo = vt <= at
                 val ex = if (useVideo) v else a
                 buf.clear()

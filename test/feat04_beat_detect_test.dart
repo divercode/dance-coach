@@ -168,6 +168,30 @@ void main() {
     }
   });
 
+  test('OPT-06 AC-1 拍点不系统性偏早：几种速度和起点，平均误差 ≤ 5ms', () {
+    for (final (bpm, first) in [(120.0, 1.0), (97.3, 0.613), (128.0, 0.5)]) {
+      final r = detectBeats(synth(segments: [(bpm, 60)], firstBeat: first));
+      final g = r.grid!;
+      final p = 60 / bpm;
+      var sum = 0.0;
+      var n = 0;
+      for (var t = 5.0; t < 58; t += 7) {
+        final idx = g
+            .beatIndexAt(Duration(microseconds: (t * 1e6).round()))
+            .round();
+        final at = g.beatTime(idx).inMicroseconds / 1e6;
+        final k = ((at - first) / p).round();
+        sum += (at - (first + k * p)) * 1000;
+        n++;
+      }
+      expect(
+        (sum / n).abs(),
+        lessThanOrEqualTo(5),
+        reason: '$bpm：平均 ${sum / n}ms，$r',
+      );
+    }
+  });
+
   test('UT-03 前后两段速度不同（100 → 130 BPM）：判为可信度低，原因是变速', () {
     final r = detectBeats(synth(segments: [(100, 40), (130, 40)]));
     expect(r.ok, isFalse, reason: '$r');
