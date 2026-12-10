@@ -288,6 +288,7 @@ class BeatSettingsSection extends StatelessWidget {
     required this.click,
     required this.onStartTapAlong,
     required this.onAutoDetect,
+    required this.onCancelDetect,
   });
 
   final BeatController beat;
@@ -297,6 +298,9 @@ class BeatSettingsSection extends StatelessWidget {
 
   /// FEAT-04：开始自动识别（已经确认过覆盖）。
   final VoidCallback onAutoDetect;
+
+  /// 取消正在进行的识别（修订 V7）。
+  final VoidCallback onCancelDetect;
 
   @override
   Widget build(BuildContext context) {
@@ -331,7 +335,7 @@ class BeatSettingsSection extends StatelessWidget {
             Expanded(
               child: Text(
                 grid == null
-                    ? (beat.detecting ? '正在识别节拍…' : '未设置')
+                    ? (beat.detecting || beat.detectPending ? '正在识别节拍…' : '未设置')
                     : 'BPM ${grid.bpm.toStringAsFixed(1)} · '
                           '${grid.beatsPerBar} 拍一组',
                 style: theme.textTheme.titleMedium,
@@ -354,14 +358,33 @@ class BeatSettingsSection extends StatelessWidget {
               child: Text(grid == null ? '跟拍设置' : '重新跟拍'),
             ),
             OutlinedButton(
-              onPressed: beat.detecting ? null : () => _autoDetect(context),
+              onPressed: beat.detecting || beat.detectPending
+                  ? null
+                  : () => _autoDetect(context),
               child: Text(beat.detecting ? '正在识别…' : '自动识别'),
             ),
+            if (beat.detecting && beat.detectSlow)
+              TextButton(onPressed: onCancelDetect, child: const Text('取消')),
           ],
         ),
-        if (grid != null && beat.detecting)
-          _hint('正在重新识别节拍…', muted, theme),
-        if (grid == null && !beat.detecting && beat.detected != null)
+        if (beat.detecting && beat.detectSlow)
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: LinearProgressIndicator(value: beat.detectProgress / 100),
+          ),
+        if (beat.detecting && (grid != null || beat.detectSlow))
+          _hint(
+            '${grid == null ? '正在识别节拍' : '正在重新识别节拍'}…'
+            '${beat.detectSlow ? '${beat.detectProgress}%' : ''}',
+            muted,
+            theme,
+          )
+        else if (beat.detectPending)
+          _hint('已识别，这一遍结束后生效（暂停也会马上生效）。', muted, theme),
+        if (grid == null &&
+            !beat.detecting &&
+            !beat.detectPending &&
+            beat.detected != null)
           _hint(detectFailMessage(beat.detected!), muted, theme)
         else if (grid == null)
           _hint('播放时跟着音乐敲出拍子，就能打开节拍器、显示当前拍，按拍倒计时也会用它。', muted, theme)

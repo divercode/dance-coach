@@ -171,16 +171,24 @@ class MainActivity : FlutterActivity() {
                     Thread({
                         val started = System.currentTimeMillis()
                         try {
-                            val pcm = AudioDecoder.decode(path, rate, maxSeconds)
+                            val pcm = AudioDecoder.decode(path, rate, maxSeconds) { pct ->
+                                mainHandler.post { channel?.invokeMethod("decodeProgress", pct) }
+                            }
                             Log.i(TAG, "decodeAudio ${pcm.size / 2} samples in ${System.currentTimeMillis() - started} ms")
                             mainHandler.post { result.success(pcm) }
                         } catch (e: AudioDecoder.NoAudio) {
                             mainHandler.post { result.error("NO_AUDIO", e.message, null) }
+                        } catch (e: AudioDecoder.Cancelled) {
+                            mainHandler.post { result.error("CANCELLED", e.message, null) }
                         } catch (e: Throwable) {
                             Log.e(TAG, "decodeAudio failed", e)
                             mainHandler.post { result.error("DECODE", e.message ?: e.toString(), null) }
                         }
                     }, "dance-decode").start()
+                }
+                "decodeCancel" -> {
+                    AudioDecoder.cancelled.set(true)
+                    result.success(null)
                 }
                 "frameRate" -> {
                     val path = call.argument<String>("path")

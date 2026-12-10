@@ -249,10 +249,7 @@ double estimateTempo(Float64List o) {
       bestBpm = bpm;
     }
   }
-  if (bestBpm >= 80 && bestBpm <= 160) return bestBpm;
-  // 不在舞曲常见范围：看看 2 倍或一半，得分不太差就用它。
-  final alt = bestBpm < 80 ? bestBpm * 2 : bestBpm / 2;
-  if (alt >= 60 && alt <= 200 && tempoScore(o, alt) >= 0.5 * best) return alt;
+  // 2 倍 / 一半的选择在 [chooseLevel] 里做（要看拍点和半拍处的起音强度）。
   return bestBpm;
 }
 
@@ -388,6 +385,72 @@ double refinePhase(Float64List o, double period, double phase) {
   return best;
 }
 
+// ---------------------------------------------------------------- 2 倍 / 一半
+
+/// 一层拍子"半拍处"的起音强度和拍点上的比（拍点上明显更强时远小于 1）。
+double midRatio(Float64List o, double period, double phase) {
+  var on = 0.0;
+  var off = 0.0;
+  for (var x = phase; x < o.length - 1; x += period) {
+    if (x < 0) continue;
+    on += _peakNear(o, x, 2);
+    off += _peakNear(o, x + period / 2, 2);
+  }
+  return on <= 0 ? 1.0 : off / on;
+}
+
+/// 半拍处的强度达到拍点上的这个比例，就认为快一倍那一层每拍一样强
+/// （两层拍点上的平均起音强度相差约 10% 以内）。
+const double kLevelUpRatio = 0.8;
+
+typedef TempoLevel = ({
+  double period,
+  double phase,
+  double midSlow,
+  double midBase,
+});
+
+/// 修订 V2：2 倍 / 一半都说得通时选哪个。
+///
+/// 从最慢的一层往快走：这一层的半拍处和拍点上差不多强（≥ [kLevelUpRatio]），
+/// 说明快一倍那一层每拍都有明显起音，就换成快一倍的；半拍处明显弱就停在这一层。
+/// 所以每拍都有明显起音的 75 BPM 是 75（150 的反拍弱），170 BPM 是 170（85 的半拍处一样强）。
+/// 一直走到 200 BPM 还分不出（每个半拍都一样强）时，才偏向舞曲常见的 80～160。
+TempoLevel chooseLevel(Float64List o, double period, double phase) {
+  double bpmOf(double p) => 60 * kOnsetFrameRate / p;
+  final levels = <(double, double)>[];
+  final slow = period * 2;
+  if (bpmOf(slow) >= 60) {
+    // 慢一倍的拍子落在原来的单数拍还是双数拍上：midRatio ≤ 1 说明 phase 这组更强。
+    final a = midRatio(o, slow, phase);
+    levels.add((slow, a <= 1 ? phase : phase + period));
+  }
+  final base = levels.length;
+  levels.add((period, phase));
+  if (bpmOf(period / 2) <= 200) levels.add((period / 2, phase));
+  final ratios = [for (final (p, ph) in levels) midRatio(o, p, ph)];
+  var i = 0;
+  while (i + 1 < levels.length && ratios[i] >= kLevelUpRatio) {
+    i++;
+  }
+  if (ratios[i] >= kLevelUpRatio) {
+    // 分不出：在走过的层里选落在 80～160 的。
+    for (var k = i; k >= 0; k--) {
+      final b = bpmOf(levels[k].$1);
+      if (b >= 80 && b <= 160) {
+        i = k;
+        break;
+      }
+    }
+  }
+  return (
+    period: levels[i].$1,
+    phase: levels[i].$2,
+    midSlow: base > 0 ? ratios[base - 1] : -1,
+    midBase: ratios[base],
+  );
+}
+
 // ---------------------------------------------------------------- 主流程
 
 /// 识别节拍。[pcm] 是 [kDetectRate] Hz 单声道，范围 −1～1。
@@ -426,8 +489,12 @@ BeatDetection detectBeats(Float32List pcm) {
       stats: {'rms': rms, 'bpm0': bpm0},
     );
   }
-  final period = fit.period;
-  final phase = refinePhase(o, period, fit.phase);
+  final fitPeriod = fit.period;
+  final fitPhase = refinePhase(o, fitPeriod, fit.phase);
+  // 修订 V2：一半 / 原速 / 两倍里哪一层才是"拍"。
+  final level = chooseLevel(o, fitPeriod, fitPhase);
+  final period = level.period;
+  final phase = level.phase;
 
   // 前后两半分别拟合：速度差超过 1.5% 就是中途变速。
   // 太短的片段（每半不到 20 秒）前后两半拍子太少、估不准，不做这项检查，但最多给"中"。
@@ -438,18 +505,18 @@ BeatDetection detectBeats(Float32List pcm) {
       : fitGrid([
           for (final b in beats)
             if (b < mid) b,
-        ], period);
+        ], fitPeriod);
   final second = short
       ? null
       : fitGrid([
           for (final b in beats)
             if (b >= mid) b,
-        ], period);
+        ], fitPeriod);
   final drift = short
       ? 0.0
       : first == null || second == null
       ? 1.0
-      : (first.period - second.period).abs() / period;
+      : (first.period - second.period).abs() / fitPeriod;
   // 前后两半各自估速度：差 3% 以上（又不是正好 2 倍 / 一半）就是变速。
   final half1 = short ? 0.0 : estimateTempo(Float64List.sublistView(o, 0, mid));
   final half2 = short ? 0.0 : estimateTempo(Float64List.sublistView(o, mid));
@@ -488,6 +555,8 @@ BeatDetection detectBeats(Float32List pcm) {
     'drift': drift,
     'half1': half1,
     'half2': half2,
+    'midSlow': level.midSlow,
+    'midBase': level.midBase,
   };
 
   final bpm = 60 * kOnsetFrameRate / period;
@@ -558,7 +627,8 @@ BeatDetection detectBeats(Float32List pcm) {
   );
   return BeatDetection(
     confidence: confidence,
-    grid: BeatGrid(bpm: (bpm * 100).round() / 100, downbeat: downbeat),
+    // 修订 V1：BPM 不取整（每差 0.01，4 分钟末尾就偏约 20ms）。
+    grid: BeatGrid(bpm: bpm, downbeat: downbeat),
     downbeatSure: sure,
     stats: stats
       ..['bpm'] = bpm

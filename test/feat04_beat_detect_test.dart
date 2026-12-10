@@ -121,13 +121,51 @@ void main() {
     });
   });
 
-  test('UT-02 75 BPM 不被识别成 150；一半速度落在常见范围时也能选对', () {
+  test('UT-02 75 BPM（每拍起音明显）：识别成 75，不是 150', () {
     final r = detectBeats(synth(segments: [(75, 60)], kickEvery: 1));
-    expect(r.grid!.bpm, anyOf(closeTo(75, 0.5), closeTo(150, 0.5)));
-    // 需求 2.2：歧义时选落在 80～160 的，所以 75 和 150 里选 150（BPM 一半的歌在舞蹈里很少见）。
-    expect(r.grid!.bpm, inInclusiveRange(80, 160), reason: '$r');
+    expect(r.grid!.bpm, closeTo(75, 0.1), reason: '$r');
     final r2 = detectBeats(synth(segments: [(100, 60)], kickEvery: 1));
-    expect(r2.grid!.bpm, closeTo(100, 0.5), reason: '$r2');
+    expect(r2.grid!.bpm, closeTo(100, 0.1), reason: '$r2');
+  });
+
+  test('UT-08 170 BPM（每拍起音明显）：识别成 170，不被减半成 85', () {
+    final r = detectBeats(synth(segments: [(170, 60)], kickEvery: 1));
+    expect(r.grid!.bpm, closeTo(170, 0.1), reason: '$r');
+    // 底鼓隔拍、每拍都有"嗒"的 120 BPM 也不会被减半成 60
+    final r2 = detectBeats(synth(segments: [(120, 60)], kickEvery: 2));
+    expect(r2.grid!.bpm, closeTo(120, 0.1), reason: '$r2');
+  });
+
+  test('OPT-06 UT-02 150 BPM、半拍只有弱起音：识别成 150，不被改成 75', () {
+    final r = detectBeats(synth(segments: [(150, 60)], kickEvery: 1));
+    expect(r.grid!.bpm, closeTo(150, 0.1), reason: '$r');
+  });
+
+  test('OPT-06 UT-03 BPM 不取整：和拟合值一致', () {
+    final r = detectBeats(synth(segments: [(117.3, 60)], firstBeat: 0.1));
+    expect(r.grid!.bpm, closeTo(r.stats['bpm']!, 1e-6), reason: '$r');
+  });
+
+  test('UT-07 4 分钟 123.45 BPM：BPM 不取整，最后 30 秒拍点误差 ≤ 20ms', () {
+    const bpm = 123.45;
+    const first = 0.37;
+    final r = detectBeats(synth(segments: [(bpm, 240)], firstBeat: first));
+    final g = r.grid!;
+    expect(g.bpm, isNot((g.bpm * 10).roundToDouble() / 10), reason: '不取整：$r');
+    const p = 60 / bpm;
+    for (var t = 210.0; t < 240; t += 5) {
+      final idx = g
+          .beatIndexAt(Duration(microseconds: (t * 1e6).round()))
+          .round();
+      final at = g.beatTime(idx).inMicroseconds / 1e6;
+      final k = ((at - first) / p).round();
+      final err = (at - (first + k * p)) * 1000;
+      expect(
+        err.abs(),
+        lessThanOrEqualTo(20),
+        reason: '${t}s 处偏 ${err.toStringAsFixed(1)}ms：$r',
+      );
+    }
   });
 
   test('UT-03 前后两段速度不同（100 → 130 BPM）：判为可信度低，原因是变速', () {
@@ -217,6 +255,20 @@ void main() {
     });
     test('点 1 不变', () {
       expect(moveOneTo(g, 1).downbeat, g.downbeat);
+    });
+    test('4 拍一组：点 k（1～4）同样平移，组数不变', () {
+      const g4 = BeatGrid(
+        bpm: 120,
+        downbeat: Duration(milliseconds: 250),
+        beatsPerBar: 4,
+      );
+      for (var k = 1; k <= 4; k++) {
+        final moved = moveOneTo(g4, k);
+        final t = Duration(milliseconds: 250 + (k - 1) * 500);
+        expect(g4.at(t).number, k);
+        expect(moved.at(t).number, 1);
+        expect(moved.beatsPerBar, 4);
+      }
     });
   });
 
