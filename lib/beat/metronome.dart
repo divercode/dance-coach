@@ -654,12 +654,16 @@ class MetronomeDriver {
   int? _recentIndex;
   BeatGrid? _recentGrid;
   Duration _recentWall = Duration.zero;
+  // 念它时已经开始过几次（第一拍提前安排的那一声响过几次）。跳回 A 点后上一遍念的拍子不算"刚念过"（OPT-08 Y1）。
+  int _recentStart = 0;
+  int _startsFired = 0;
   static const Duration _recentFor = Duration(milliseconds: 400);
 
   void _remember(BeatGrid grid, int index) {
     _recentIndex = index;
     _recentGrid = grid;
     _recentWall = _lastWall;
+    _recentStart = _startsFired;
   }
 
   Duration? _lastPos;
@@ -843,6 +847,7 @@ class MetronomeDriver {
       _primeTimer = null;
       _primeFired = true;
       _primeFiredWall = _lastWall;
+      _startsFired++;
       play(level, volume, beat.number);
     });
 
@@ -941,6 +946,7 @@ class MetronomeDriver {
       final ri = _recentIndex;
       if (ri != null &&
           _recentGrid == grid &&
+          _recentStart == _startsFired &&
           wall - _recentWall < _recentFor &&
           ri > init &&
           ri - init <= 2) {
