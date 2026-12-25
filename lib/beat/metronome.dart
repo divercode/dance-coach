@@ -654,9 +654,12 @@ class MetronomeDriver {
   int? _recentIndex;
   BeatGrid? _recentGrid;
   Duration _recentWall = Duration.zero;
-  // 念它时已经开始过几次（第一拍提前安排的那一声响过几次）。跳回 A 点后上一遍念的拍子不算"刚念过"（OPT-08 Y1）。
+  // 念它时已经开始过几次（提前安排好的开始，计划时刻过去了几次）。跳回 A 点后上一遍念的拍子不算"刚念过"（OPT-08 Y1）。
   int _recentStart = 0;
   int _startsFired = 0;
+  // 提前安排好、计划时刻还没到的开始。下一次开始的计划可能在这一次开始之前就排上了（提前量大、
+  // 段短），所以记一串。
+  final List<(int, Duration)> _startAts = [];
   static const Duration _recentFor = Duration(milliseconds: 400);
 
   void _remember(BeatGrid grid, int index) {
@@ -738,6 +741,7 @@ class MetronomeDriver {
   void cancelPrime() {
     _primeTimer?.cancel();
     _primeTimer = null;
+    _startAts.clear();
     _cancelFollow();
     _primeIndex = null;
     _primeSerial = null;
@@ -864,6 +868,9 @@ class MetronomeDriver {
     _primeIndex = beat.index;
     _primeSerial = serial;
     _primeAt = at;
+    _startAts
+      ..removeWhere((e) => e.$1 == serial)
+      ..add((serial, at));
     _primeGrid = grid;
     _primeFired = false;
     final volume = settings.volume;
@@ -871,7 +878,6 @@ class MetronomeDriver {
       _primeTimer = null;
       _primeFired = true;
       _primeFiredWall = _lastWall;
-      _startsFired++;
       _firedSerial = serial;
       play(level, volume, beat.number);
     });
@@ -930,6 +936,14 @@ class MetronomeDriver {
   }) {
     // 起播、跳转后还没确认走起来（OPT-04 3.5）：不按位置排新的拍子，但已经排好、马上要响的那一声
     // 照常响。提前跳回时（OPT-07 3.1），B 点前最后那一拍可能就在发跳转命令之后才到时刻。
+    // 提前安排好的这次开始（AB 跳回、起播）的计划时刻过去了：新的一遍开始，上一遍念过的拍子
+    // 不再算"刚念过"。按计划时刻、不按第一拍响的时刻算：A 点不在拍子上时，第一拍在开始以后才响
+    // （OPT-08 Y1）。
+    if (_startAts.isNotEmpty) {
+      final before = _startAts.length;
+      _startAts.removeWhere((e) => wall >= e.$2);
+      if (_startAts.length != before) _startsFired++;
+    }
     if (holding && grid != null && settings.enabled && speed > 0) return;
     if (!playing || grid == null || !settings.enabled || speed <= 0) {
       reset();

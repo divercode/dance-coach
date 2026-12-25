@@ -282,7 +282,21 @@ class PracticeEngine extends ChangeNotifier {
       microseconds: ((loopB - startPoint).inMicroseconds / _currentSpeed)
           .round(),
     );
-    return seg >= jumpLead + jumpSlack;
+    if (seg < jumpLead + jumpSlack) return false;
+    // A 点不在拍子上时，这一遍的第一拍在 A 点之后才响；它还没响时不排跳回（OPT-08 2.1），
+    // 所以发跳转命令的时刻要在第一拍之后，否则跳转晚发、"一"每隔一遍晚几十毫秒（OPT-08 Y1）。
+    final g = _grid;
+    if (g != null) {
+      final first = g.beatTime(g.beatIndexAt(startPoint).ceil());
+      final offset = Duration(
+        microseconds: ((first - startPoint).inMicroseconds / _currentSpeed)
+            .round(),
+      );
+      if (offset > Duration.zero && seg - jumpLead < offset + jumpSlack) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// 直接循环时，节拍器的声音提前量（含字的起点）最多能用多少（OPT-08 Y2）；不直接循环时为 null。

@@ -43,9 +43,10 @@ List<int> beatsIn(double a, double seg) => [
 
 void main() {
   y2y3Tests();
+  seamTests();
   group('Y1 非整拍短段：每一遍听到的数都等于段里的拍子', () {
-    for (final a in [8.0, 8.5]) {
-      for (final speed in [1.0, 1.5]) {
+    for (final a in [8.0, 8.5, 8.3]) {
+      for (final speed in [1.0, 1.5, 0.5]) {
         for (final seek in [0, 100, 300]) {
           for (var t = 6; t <= 14; t++) {
             final seg = t / 10;
@@ -95,8 +96,12 @@ void main() {
                 }
                 // 相邻两遍的第一拍：提前跳时隔真实段长，段太短不提前跳时再加跳回延迟。
                 final real = seg / speed * 1000;
+                final slack = PracticeEngine.jumpSlack.inMilliseconds;
+                // A 点不在拍子上：发跳转命令的时刻还要在这一遍第一拍之后（OPT-08 Y1）。
+                final firstOffset = ((a * 2).ceil() / 2 - a) * 1000 / speed;
                 final early =
-                    real >= seek + PracticeEngine.jumpSlack.inMilliseconds;
+                    real >= seek + slack &&
+                    (firstOffset <= 0 || real - seek >= firstOffset + slack);
                 final period = real + (early ? 0 : seek);
                 for (var l = 1; l < loops; l++) {
                   final gap =
@@ -221,6 +226,39 @@ void y2y3Tests() {
                 (heardOnes[l] - videoOnes[l]).inMilliseconds.abs(),
                 lessThanOrEqualTo(15),
                 reason: '第 ${l + 1} 遍：听到 $heardOnes，视频 $videoOnes',
+              );
+            }
+          });
+        });
+      }
+    }
+  });
+}
+
+void seamTests() {
+  group('完整八拍的接缝：提前量 500ms、跳回延迟 ≤ 20ms 不多念"一"', () {
+    for (final seek in [0, 10, 20]) {
+      for (final speed in [1.0, 1.25]) {
+        test('跳回延迟 ${seek}ms、$speed×', () {
+          fakeAsync((async) {
+            const loops = 4;
+            final s = loopSim(
+              async,
+              a: 8,
+              seg: 4,
+              seekMs: seek,
+              speed: speed,
+              leadMs: 500,
+              loops: loops,
+            );
+            s.engine.togglePlay();
+            s.run(sec(4 / speed * loops + 3));
+            final got = [for (final (_, n) in s.heard) n];
+            for (var l = 0; l < loops; l++) {
+              expect(
+                got.sublist(l * 8, l * 8 + 8),
+                [1, 2, 3, 4, 5, 6, 7, 8],
+                reason: '$got',
               );
             }
           });
