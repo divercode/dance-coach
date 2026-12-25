@@ -9,6 +9,14 @@ import 'package:flutter_test/flutter_test.dart';
 
 const int rate = 44100;
 
+/// 分析合成录音。App 里总带着当前提前量和范围（FEAT-05 Z1 起必填）；没特别给时按当前 0、
+/// 蓝牙的范围 −200～500。
+MicResult analyze(
+  Float32List pcm,
+  int rate, {
+  (int, int, int) leadRange = (0, kCalibrateMinMs, 500),
+}) => analyzeMicRecording(pcm, rate, leadRange: leadRange);
+
 Float64List _clickPcm(double hz) {
   final wav = ClickSound.clickWav(frequency: hz);
   final d = ByteData.sublistView(wav);
@@ -73,7 +81,7 @@ void main() {
   group('UT-01 合成录音', () {
     for (final (lead, current) in [(80, 0), (200, 0), (350, 200), (30, 60)]) {
       test('真实提前量 $lead ms、当前 $current ms：误差 ≤ 5ms', () {
-        final r = analyzeMicRecording(
+        final r = analyze(
           synth(lateMs: (lead - current).toDouble()),
           rate,
         );
@@ -84,7 +92,7 @@ void main() {
     }
 
     test('加大噪声、"嗒"比参考声小很多也能量', () {
-      final r = analyzeMicRecording(
+      final r = analyze(
         synth(lateMs: 120, noise: 0.03, clickGain: 0.15, seed: 7),
         rate,
       );
@@ -94,7 +102,7 @@ void main() {
 
     test('能量范围两头：早 140ms、晚 340ms', () {
       for (final late in [kMicMinOffsetMs, kMicMaxOffsetMs]) {
-        final r = analyzeMicRecording(synth(lateMs: late.toDouble()), rate);
+        final r = analyze(synth(lateMs: late.toDouble()), rate);
         expect(r.ok, isTrue, reason: '$late: $r');
         expect(r.offsetMs!, closeTo(late, 5));
       }
@@ -104,7 +112,7 @@ void main() {
   group('UT-02 判为失败', () {
     test('只有 6 下有效：不给值', () {
       // 16 下里录到 10 下，去掉前 4 下剩 6 下。
-      final r = analyzeMicRecording(
+      final r = analyze(
         synth(lateMs: 80, skipClicks: {1, 3, 5, 7, 9, 11}),
         rate,
       );
@@ -114,25 +122,25 @@ void main() {
     });
 
     test('四分位距 > 15ms：不稳，不给值', () {
-      final r = analyzeMicRecording(synth(lateMs: 80, jitterMs: 40), rate);
+      final r = analyze(synth(lateMs: 80, jitterMs: 40), rate);
       expect(r.ok, isFalse, reason: '$r');
       expect(r.failure, MicFailure.unstable);
       expect(r.iqrMs, greaterThan(kMicMaxIqrMs));
     });
 
     test('麦克风只听到参考声（耳机里的"嗒"录不到）', () {
-      final r = analyzeMicRecording(synth(clickGain: 0), rate);
+      final r = analyze(synth(clickGain: 0), rate);
       expect(r.ok, isFalse);
       expect(r.failure, MicFailure.tooFew);
     });
 
     test('什么都没录到', () {
-      final r = analyzeMicRecording(synth(clickGain: 0, refGain: 0), rate);
+      final r = analyze(synth(clickGain: 0, refGain: 0), rate);
       expect(r.failure, MicFailure.tooFew);
     });
 
     test('真实提前量和当前值差 450ms：超出量程，判失败，不给值', () {
-      final r = analyzeMicRecording(synth(lateMs: 450), rate);
+      final r = analyze(synth(lateMs: 450), rate);
       expect(r.ok, isFalse, reason: '$r');
       expect(r.failure, MicFailure.outOfRange);
       expect(r.offsetMs, isNull);
@@ -142,12 +150,20 @@ void main() {
     for (final (current, max, late, ok) in [
       (0, 200, 100, true), // 外放：100 或 −500，只有 100 在范围里
       (200, 500, 150, true), // 蓝牙默认 200、实际 350
-      (400, 500, -500, false), // 实际 −100，看起来像 +100（500 也在范围里）→ 失败
-      (0, 500, 480, false), // 实际 480，看起来像 −120（−120 也在范围里）→ 失败
+      (400, 500, -400, false), // 看起来像 +200（偏差大、600 外也在范围里）→ 失败（X1）
+      (100, 500, 400, false), // 看起来像 −200（−100 也在范围里）→ 失败（X1）
+      (100, 500, -300, false), // 看起来像 +300（−200 也在范围里）→ 失败（X1）
+      // Z1：蓝牙实际 395～500ms，粗调准了（偏差 0）或差一点（100），都要测对。
+      (400, 500, 0, true),
+      (420, 500, 0, true),
+      (450, 500, 0, true),
+      (500, 500, 0, true),
+      (350, 500, 100, true),
+      (-150, 500, -50, true), // 另一头：实际 −200，−200 + 600 也在范围里，偏差小取它
       (200, 200, -400, false), // 外放：实际 −200，看起来像 +200（400 超上限、−200 在范围里）→ 失败
     ]) {
       test('当前 $current、上限 $max、偏差 $late：${ok ? '能量' : '分不清，判失败'}', () {
-        final r = analyzeMicRecording(
+        final r = analyze(
           synth(lateMs: late.toDouble(), seed: 5),
           rate,
           leadRange: (current, kCalibrateMinMs, max),
@@ -163,7 +179,7 @@ void main() {
 
     for (final late in [360.0, 400.0, 455.0]) {
       test('差 ${late.round()}ms（量程外、贴着折叠边缘）：判失败', () {
-        final r = analyzeMicRecording(synth(lateMs: late, seed: 3), rate);
+        final r = analyze(synth(lateMs: late, seed: 3), rate);
         expect(r.ok, isFalse, reason: '$r');
         expect(
           r.failure,
@@ -177,7 +193,7 @@ void main() {
   group('UT-03 输入延迟', () {
     test('录音整体晚 30ms（输入延迟）、晚 137ms：结果不变', () {
       for (final d in [30.0, 137.0]) {
-        final r = analyzeMicRecording(synth(lateMs: 90, inputDelayMs: d), rate);
+        final r = analyze(synth(lateMs: 90, inputDelayMs: d), rate);
         expect(r.ok, isTrue, reason: '$r');
         expect(r.offsetMs!, closeTo(90, 5));
       }

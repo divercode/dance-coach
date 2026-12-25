@@ -38,6 +38,9 @@ const double _minGapMs = 60;
 const int kMicMinOffsetMs = -140;
 const int kMicMaxOffsetMs = 340;
 
+/// 量出的偏差不超过这么多时，差一个周期的另一种解释即使也在范围里，也取偏差小的（FEAT-05 Z1）。
+const int kMicTrustMs = 150;
+
 /// 自动校准录多久：16 下"嗒"再加一点余量（约 10 秒）。
 Duration get kMicRecordFor =>
     kReferencePeriod * kMicClicks + const Duration(milliseconds: 300);
@@ -305,15 +308,16 @@ List<MicHit> findMicHits(Float32List pcm, int rate) {
 
 /// 分析一次自动校准的录音：参考声每 [period] 一下，"嗒"排在每下之后 [clickOffset]。
 ///
-/// [leadRange]（当前提前量, 下限, 上限）：给了时再做一层量程保护。参考声、"嗒"都按周期重复，
+/// [leadRange]（当前提前量, 下限, 上限，必填）：再做一层量程保护。参考声、"嗒"都按周期重复，
 /// 偏差差整整一个周期（600ms）在录音里看起来一样；量出的偏差 ± 一个周期算出来的提前量也在
-/// 范围里时，分不清是哪一个，判失败（[MicFailure.outOfRange]）。
+/// 范围里时分不清是哪一个：偏差不超过 [kMicTrustMs] 时取偏差小的（当前值粗调过、或者是系统给的
+/// 默认值，差得少的可信得多，FEAT-05 Z1），更大时判失败（[MicFailure.outOfRange]）。
 MicResult analyzeMicRecording(
   Float32List pcm,
   int rate, {
   Duration period = kReferencePeriod,
   Duration clickOffset = kMicClickOffset,
-  (int, int, int)? leadRange,
+  required (int, int, int) leadRange,
 }) => analyzeMicHits(
   findMicHits(pcm, rate),
   period: period,
@@ -326,7 +330,7 @@ MicResult analyzeMicHits(
   List<MicHit> hits, {
   Duration period = kReferencePeriod,
   Duration clickOffset = kMicClickOffset,
-  (int, int, int)? leadRange,
+  required (int, int, int) leadRange,
 }) {
   final p = period.inMicroseconds / 1000;
   MicResult fail(MicFailure f, {int valid = 0, double iqr = 0}) =>
@@ -417,9 +421,10 @@ MicResult analyzeMicHits(
       inRange * 2 < devs.length) {
     return fail(MicFailure.outOfRange, valid: devs.length, iqr: iqr);
   }
-  // 差一个周期也说得通：分不清，判失败。
-  if (leadRange != null) {
-    final (current, lo, hi) = leadRange;
+  // 差一个周期也说得通：偏差小时取偏差小的（Z1：蓝牙范围 700ms 比周期宽，实际 395～500ms 时
+  // "实际 − 600" 也在范围里，原来每次都判失败，粗调准了也一样），偏差大时分不清，判失败。
+  final (current, lo, hi) = leadRange;
+  if (median.abs() > kMicTrustMs) {
     for (final shift in [-p, p]) {
       final other = current + median + shift;
       if (other >= lo - tol && other <= hi + tol) {
