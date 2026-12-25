@@ -173,7 +173,7 @@ class NativeBridge {
     }
   }
 
-  /// 告诉解码那边视频是不是正在播放（OPT-06 TC-09：播放时少开几段，见 AudioDecoder.playingParts）。
+  /// 告诉解码那边视频是不是正在播放（OPT-06 TC-09：播放时同时少解几段，见 AudioDecoder.playingParts）。
   static Future<void> setDecodePlaying(bool playing) async {
     try {
       await _ch.invokeMethod<void>('decodePlaying', playing);

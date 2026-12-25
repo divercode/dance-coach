@@ -592,7 +592,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (engine.phase != _lastPhase) {
       _lastPhase = engine.phase;
       _latency.refreshOutput();
-      // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
+      // OPT-06 TC-09、M2：正在识别时开始 / 停止播放，解码那边同时解的段数跟着减少 / 增加。
       if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
       if (!_practicing) {
         _sincePlayStart
