@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
+import '../beat/start_latency.dart';
 import '../models.dart';
 import '../native_bridge.dart';
 import '../skin/skin.dart';
@@ -24,6 +25,7 @@ class ComparePage extends StatefulWidget {
     required this.sourceMirrored,
     required this.recordingPath,
     required this.recordingLead,
+    this.sourceRunUntilStop,
     required this.retake,
   });
 
@@ -36,6 +38,10 @@ class ComparePage extends StatefulWidget {
 
   /// 录像开头多出来的一小段（原视频还没开播），对比和合成时跳过。
   final Duration recordingLead;
+
+  /// 原视频从真正开播到停录走了多久（真实时间）。有它就用录像时长倒推开头多出来的那段，
+  /// 比 [recordingLead] 准（BUG-04 1.1）。
+  final Duration? sourceRunUntilStop;
 
   /// 重录时打开的页面。
   final Widget Function() retake;
@@ -52,8 +58,18 @@ class _ComparePageState extends State<ComparePage> {
   String? _error;
   CompareTiming? _timing;
 
+  /// 算出来的录像开头多出来的那段（不含手动微调）。
+  Duration _baseLead = Duration.zero;
+
   /// 手动对齐微调：正数表示录像往后挪（原视频相对提前）。
+  /// 按声音输出方式记住，下次录完自动带上（BUG-04 2.1）。
   Duration _offset = Duration.zero;
+
+  /// 进来时沿用的上次的微调（没有为 0）；改过之后不再提示"已沿用"。
+  Duration _inheritedOffset = Duration.zero;
+
+  /// 微调记在哪种声音输出方式下（进页面时的输出方式）。
+  final String _output = StartLatencyTracker.instance.output;
   static const Duration _offsetStep = Duration(milliseconds: 40);
   static const Duration _offsetMax = Duration(seconds: 2);
 
@@ -123,23 +139,41 @@ class _ComparePageState extends State<ComparePage> {
       } finally {
         await probe.dispose();
       }
-      final timing = CompareTiming(
+      _baseLead = recordingLeadFromStop(
+        recordingDuration: recDuration,
+        sourceRun: widget.sourceRunUntilStop,
+        fallback: widget.recordingLead,
+      );
+      var timing = CompareTiming(
         sourceStart: widget.sourceStart,
         sourceEnd: widget.sourceEnd,
         speed: widget.speed,
         recordingDuration: recDuration,
-        lead: widget.recordingLead,
+        lead: _baseLead,
       );
       if (timing.length <= Duration.zero) throw Exception('录像太短');
-      final results = await Future.wait([
+      final results = await Future.wait<Object>([
         NativeBridge.canEncode(1080, 1920),
         Store.loadExportLabels(),
+        Store.loadCompareOffset(_output),
       ]);
       if (!mounted) return;
+      // 沿用这种输出方式上次的微调，一进来就按它合成，只合成一次。
+      var saved = Duration(milliseconds: results[2] as int);
+      if (saved > _offsetMax) saved = _offsetMax;
+      if (saved < -_offsetMax) saved = -_offsetMax;
+      if (saved != Duration.zero) {
+        final t = timing.withLead(_baseLead + saved);
+        if (t.length >= const Duration(milliseconds: 500)) {
+          timing = t;
+          _offset = saved;
+          _inheritedOffset = saved;
+        }
+      }
       setState(() {
         _timing = timing;
-        _fullHd = results[0];
-        _labels = results[1];
+        _fullHd = results[0] as bool;
+        _labels = results[1] as bool;
       });
       await _compose();
     } catch (e) {
@@ -340,19 +374,23 @@ class _ComparePageState extends State<ComparePage> {
     var next = _offset + delta;
     if (next > _offsetMax) next = _offsetMax;
     if (next < -_offsetMax) next = -_offsetMax;
-    final t = timing.withLead(widget.recordingLead + next);
+    final t = timing.withLead(_baseLead + next);
     if (t.length < const Duration(milliseconds: 500)) return;
     _offset = next;
     _timing = t;
+    Store.saveCompareOffset(_output, next.inMilliseconds);
     _settingsChanged();
   }
 
-  /// 正数表示录像跳过更多开头，画面里的动作整体提前。
-  String get _offsetLabel {
-    final ms = _offset.inMilliseconds;
+  /// 微调的显示，例如"+0.12 秒"。
+  static String offsetText(Duration d) {
+    final ms = d.inMilliseconds;
     final sign = ms > 0 ? '+' : (ms < 0 ? '−' : '±');
     return '$sign${(ms.abs() / 1000).toStringAsFixed(2)} 秒';
   }
+
+  /// 正数表示录像跳过更多开头，画面里的动作整体提前。
+  String get _offsetLabel => offsetText(_offset);
 
   // ------------------------------------------------------------ 界面
 
@@ -572,6 +610,26 @@ class _ComparePageState extends State<ComparePage> {
                 ),
               ],
             ),
+            if (_offset != Duration.zero)
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _offset == _inheritedOffset
+                          ? '已沿用上次的 ${offsetText(_offset)}'
+                                '（${AudioOutput.label(_output)}）'
+                          : '会记住这次的微调，下次录完自动带上',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: skin.muted,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => _nudgeOffset(-_offset),
+                    child: const Text('归零'),
+                  ),
+                ],
+              ),
             Row(
               children: [
                 Expanded(

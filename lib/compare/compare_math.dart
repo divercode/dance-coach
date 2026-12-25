@@ -59,6 +59,28 @@ class CompareTiming {
       Duration(microseconds: (d.inMicroseconds * k).round());
 }
 
+/// 录像开头比原视频开播早了多少（BUG-04 1.1）。
+///
+/// 摄像头插件等第一帧写进文件才返回，返回的时刻比录像的第 0 秒晚，晚多少不固定。
+/// 所以不用"返回的时刻"，而是倒推：录像文件的时长 [recordingDuration] 就是从第 0 帧
+/// 到停录的时间，原视频从开播到停录走了 [sourceRun]（真实时间），两者相减就是开头多出来的那段。
+///
+/// [fallback] 是旧算法（从返回的时刻算起）。没有 [sourceRun]，或者倒推出来的结果不合理
+/// （比旧算法还小 50ms 以上：第 0 帧不可能比返回还晚；或者比旧算法大 2 秒以上）时用旧算法。
+Duration recordingLeadFromStop({
+  required Duration recordingDuration,
+  required Duration? sourceRun,
+  required Duration fallback,
+}) {
+  if (sourceRun == null) return fallback;
+  final lead = recordingDuration - sourceRun;
+  if (lead < fallback - const Duration(milliseconds: 50) ||
+      lead > fallback + const Duration(seconds: 2)) {
+    return fallback;
+  }
+  return lead < Duration.zero ? Duration.zero : lead;
+}
+
 /// 画面里的一块区域（像素，左上角为原点）。
 class PixelRect {
   const PixelRect(this.x, this.y, this.width, this.height);

@@ -214,6 +214,19 @@ class Store {
 
   static const _exportLabelsKey = 'exportLabels';
 
+  /// 录制对比的手动微调（毫秒），按声音输出方式分开记（BUG-04 2.1）。
+  static String _compareOffsetKey(String output) => 'compareOffset:$output';
+
+  static Future<int> loadCompareOffset(String output) async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getInt(_compareOffsetKey(output)) ?? 0;
+  }
+
+  static Future<void> saveCompareOffset(String output, int ms) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_compareOffsetKey(output), ms);
+  }
+
   /// 合成视频里是否显示"原视频""我的录像"标签，默认显示。
   static Future<bool> loadExportLabels() async {
     final prefs = await SharedPreferences.getInstance();

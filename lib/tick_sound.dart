@@ -7,8 +7,9 @@ import 'package:path_provider/path_provider.dart';
 
 /// 倒计时的滴答声。声音在启动时用正弦波合成，不需要音频素材文件。
 class TickSound {
-  final AudioPlayer _low = AudioPlayer();
-  final AudioPlayer _high = AudioPlayer();
+  // 用到时才建（测试里的子类不碰 audioplayers）。
+  late final AudioPlayer _low = AudioPlayer();
+  late final AudioPlayer _high = AudioPlayer();
   String? _lowPath;
   String? _highPath;
   bool _ready = false;

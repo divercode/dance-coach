@@ -42,8 +42,23 @@ class RecordPage extends StatefulWidget {
 
 enum _Stage { preparing, ready, countdown, recording, finishing, failed }
 
+/// 录制页用的计时器（测试里换成假时钟的）。
+@visibleForTesting
+Stopwatch Function() recordStopwatch = Stopwatch.new;
+
+/// 倒计时音效（测试里换成不出声的）。
+@visibleForTesting
+TickSound Function() recordTickSound = TickSound.new;
+
+/// 删掉临时录像。用同步删除：文件不大，而且测试的假时钟里异步文件操作不会完成。
+void deleteRecording(String path) {
+  try {
+    File(path).deleteSync();
+  } catch (_) {}
+}
+
 class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
-  final TickSound _sound = TickSound();
+  final TickSound _sound = recordTickSound();
 
   /// 摄像头已经开始录（还没停）。
   bool _recordingStarted = false;
@@ -62,10 +77,16 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   int _count = 0;
   Timer? _countTimer;
   Timer? _watch;
-  final Stopwatch _elapsed = Stopwatch();
+  final Stopwatch _elapsed = recordStopwatch();
 
-  /// 从录像开始到原视频真正开播之间的时间，合成和对比时从录像里跳过这一段。
+  /// 从"开始录制"返回到原视频真正开播之间的时间（旧算法，倒推不出来时用）。
   Duration _recordLead = Duration.zero;
+
+  /// 这次录制的计时：调 `startVideoRecording` 之前开始。
+  Stopwatch? _session;
+
+  /// 原视频真正开播的时刻（[_session] 上的时间）。
+  Duration? _sourceStartedAt;
 
   @override
   void initState() {
@@ -87,8 +108,8 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       // 没录完就离开：停掉并删掉临时录像。
       camera
           .stopVideoRecording()
-          .then((f) => File(f.path).delete())
-          .catchError((Object _) => File(''))
+          .then((f) => deleteRecording(f.path))
+          .catchError((Object _) {})
           .whenComplete(camera.dispose);
     } else {
       camera?.dispose();
@@ -195,8 +216,11 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     if (camera == null || video == null || _stage != _Stage.countdown) return;
     try {
       final from = await video.position ?? widget.a;
+      final session = recordStopwatch()..start();
+      _session = session;
+      _sourceStartedAt = null;
       await camera.startVideoRecording();
-      final clock = Stopwatch()..start();
+      final returnedAt = session.elapsed;
       _recordingStarted = true;
       _elapsed
         ..reset()
@@ -204,7 +228,10 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       if (!mounted || _stage != _Stage.countdown) return;
       setState(() => _stage = _Stage.recording);
       await video.play();
-      _recordLead = await _measureLead(video, from, clock);
+      final startedAt = await _measureStart(video, from, session);
+      _sourceStartedAt = startedAt;
+      final lead = startedAt - returnedAt;
+      _recordLead = lead < Duration.zero ? Duration.zero : lead;
       if (!mounted || _stage != _Stage.recording) return;
       _watch = Timer.periodic(const Duration(milliseconds: 30), (_) {
         if (!mounted) return;
@@ -220,11 +247,11 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     }
   }
 
-  /// 录像开始后多久原视频才真正动起来。
+  /// 原视频真正动起来的时刻（[clock] 上的时间）。
   ///
   /// `play()` 返回不代表画面已经在走，所以反复查询播放位置，直到它第一次真正前进，
   /// 再用前进了多少倒推出开始的时刻。查不到就退回用 `play()` 返回的时间。
-  Future<Duration> _measureLead(
+  Future<Duration> _measureStart(
     VideoPlayerController video,
     Duration from,
     Stopwatch clock,
@@ -240,8 +267,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
         final played = Duration(
           microseconds: ((pos - from).inMicroseconds / widget.speed).round(),
         );
-        final lead = now - played;
-        return lead < Duration.zero ? Duration.zero : lead;
+        return now - played;
       }
       await Future<void>.delayed(const Duration(milliseconds: 4));
     }
@@ -257,7 +283,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     _recordingStarted = false;
     try {
       final file = await camera.stopVideoRecording();
-      await File(file.path).delete();
+      deleteRecording(file.path);
     } catch (_) {}
   }
 
@@ -306,10 +332,12 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       await video.pause();
       var end = await video.position ?? video.value.position;
       if (end > widget.b) end = widget.b;
+      // 停录的时刻：录像文件的时长就是从第 0 帧到这里（BUG-04 1.1）。
+      final stopAt = _session?.elapsed;
       final file = await camera.stopVideoRecording();
       _recordingStarted = false;
       if (!mounted) {
-        await File(file.path).delete().catchError((Object _) => File(''));
+        deleteRecording(file.path);
         return;
       }
       await Navigator.of(context).pushReplacement(
@@ -322,6 +350,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
             sourceMirrored: widget.mirrored,
             recordingPath: file.path,
             recordingLead: _recordLead,
+            sourceRunUntilStop: stopAt != null && _sourceStartedAt != null
+                ? stopAt - _sourceStartedAt!
+                : null,
             retake: () => RecordPage(
               videoPath: widget.videoPath,
               a: widget.a,
