@@ -90,6 +90,44 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 每帧现取：插拔耳机、连上蓝牙后，下一拍起就用新方式的值。
   int get _leadMs => _latency.leadFor(_beat.settings, _click.engine);
 
+  /// 节拍器打拍子用的提前量：直接循环的段太短时不超过引擎给的上限（OPT-08 Y2），
+  /// 否则下一遍的"一"来不及排，会念两次、越来越早。
+  int get _beatLeadMs {
+    final engine = _engine;
+    if (engine == null) return _leadMs;
+    return _metro.loopLeadMs(
+      leadMs: _leadMs,
+      limit: engine.loopLeadLimit,
+      grid: _beat.grid,
+      settings: _beat.settings,
+      from: engine.startPoint,
+      speed: engine.currentSpeed,
+    );
+  }
+
+  /// 已经提示过"这一段太短"的段（A、B 点），换段后再提示。
+  (Duration, Duration)? _shortLoopWarned;
+
+  /// 提前量被截短了（蓝牙 + 很短的段）：提示一次报数对不上，不悄悄念错（OPT-08 Y2）。
+  void _maybeWarnShortLoop(PracticeEngine engine, int beatLead) {
+    if (beatLead >= _leadMs || !_beat.active) return;
+    if (engine.phase != PracticePhase.playing) return;
+    final key = (engine.startPoint, engine.loopB);
+    if (_shortLoopWarned == key || !mounted) return;
+    _shortLoopWarned = key;
+    final bt = AudioOutput.isBluetooth(_latency.output);
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            '这一段太短，${bt ? '蓝牙下' : ''}报数对不上（每遍的“一”会晚一点）',
+          ),
+          duration: const Duration(seconds: 6),
+        ),
+      );
+  }
+
   /// 第一次用某种输出方式开节拍器、这种方式还没校准过：提示一次"自动校准一次"（FEAT-05 2.4；
   /// OPT-07 3.2 时只提示蓝牙）。每种输出方式、每个蓝牙设备（OPT-08 2.4）只提示一次，关掉就不再提示。
   void _maybePromptCalibrate() {
@@ -516,6 +554,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     final wall = _clock.elapsed;
     engine.tick(wall);
     // 已经知道什么时候从哪里开始播（倒计时、休息结束、快到 B 点要跳回）：提前安排第一拍（OPT-03 3.1）。
+    final beatLead = _beatLeadMs;
+    _maybeWarnShortLoop(engine, beatLead);
     final planned = engine.plannedStart;
     if (planned != null) {
       _metro.prime(
@@ -526,7 +566,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         speed: planned.speed,
         serial: planned.serial,
         now: wall,
-        soundLeadMs: _leadMs,
+        soundLeadMs: beatLead,
         until: engine.loopB, // 跟着第一拍提前排的几拍不越过 B 点（OPT-08）
       );
     } else {
@@ -541,7 +581,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 跳转后还没确认走起来：已排好的那一声照常响（OPT-07 3.1）。
       holding: engine.phase == PracticePhase.playing && !engine.positionSettled,
       wall: wall,
-      soundLeadMs: _leadMs,
+      soundLeadMs: beatLead,
       cutAt: engine.cutAt, // 要跳回时 B 点那一拍不念（OPT-03 3.3）
       cutLead: engine.jumpLead, // 跳转命令提前这么久发，B 点前的拍子先排好（OPT-07 3.1）
     );
@@ -552,7 +592,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 第一拍按那个时刻排；起播延迟够长时就不用再等。
   Duration _preRoll(Duration from, double speed, int serial, Duration latency) {
     if (!_beat.active) return Duration.zero;
-    final leadMs = _leadMs;
+    final leadMs = _beatLeadMs;
     final d = _metro.startDelay(
       grid: _beat.grid,
       settings: _beat.settings,

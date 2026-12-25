@@ -110,7 +110,9 @@ class StartLatencyModel {
   static const int defaultMs = 100;
 
   /// 估计值和单次实测的上限（毫秒）。单次超过它的不计入（E5，偶发的慢解码）。
-  static const int maxMs = 400;
+  /// 原来是 400ms：跳转要 500ms 的慢手机，实测全被丢掉、估计值卡在 400，跳转命令晚发 100ms，
+  /// 每遍的"一"比视频早 100ms（OPT-08 Y3）。放宽到 800ms（确认走起来的超时是 1 秒）。
+  static const int maxMs = 800;
 
   final Map<String, List<int>> _samples;
 

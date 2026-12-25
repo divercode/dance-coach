@@ -42,6 +42,7 @@ List<int> beatsIn(double a, double seg) => [
 ];
 
 void main() {
+  y2y3Tests();
   group('Y1 非整拍短段：每一遍听到的数都等于段里的拍子', () {
     for (final a in [8.0, 8.5]) {
       for (final speed in [1.0, 1.5]) {
@@ -113,6 +114,117 @@ void main() {
             });
           }
         }
+      }
+    }
+  });
+}
+
+void y2y3Tests() {
+  group('Y2 提前量不小于段长：任何一遍都不念两次，每遍一样，界面知道对不上', () {
+    for (final (seg, lead) in [
+      (0.5, 500), // 提前量 = 段长
+      (0.5, 600), // 提前量 > 段长
+      (0.6, 500), // 提前量 < 段长但超过上限（0.6 秒 − 30ms − 字起点）
+      (0.5, 450), // 原来正常的，仍然对拍
+    ]) {
+      for (final seek in [150, 300]) {
+        test('段长 $seg 秒、提前量 ${lead}ms、跳回延迟 ${seek}ms', () {
+          fakeAsync((async) {
+            const loops = 6;
+            final s = loopSim(
+              async,
+              a: 8,
+              seg: seg,
+              seekMs: seek,
+              leadMs: lead,
+              loops: loops,
+            );
+            s.engine.togglePlay();
+            s.run(sec(0.3));
+            final beatLead = s.beatLeadMs; // 播放中界面用的提前量
+            s.run(sec((seg + 0.4) * loops + 2));
+            expect(s.engine.phase, PracticePhase.finished);
+            final want = beatsIn(8, seg);
+            final got = [for (final (_, n) in s.heard) n];
+            for (var l = 0; l < loops; l++) {
+              expect(
+                got.sublist(l * want.length, (l + 1) * want.length),
+                want,
+                reason: '第 ${l + 1} 遍：${s.heard}',
+              );
+            }
+            // 每遍的"一"间隔一样（= 一遍的真实时长），不会念两次、不会越来越早。
+            final real = seg * 1000;
+            final early =
+                real >= seek + PracticeEngine.jumpSlack.inMilliseconds;
+            final period = real + (early ? 0 : seek);
+            final ones = [
+              for (var l = 0; l < loops; l++) s.heard[l * want.length].$1,
+            ];
+            for (var l = 1; l < loops; l++) {
+              final gap = (ones[l] - ones[l - 1]).inMicroseconds / 1000;
+              expect(
+                (gap - period).abs(),
+                lessThanOrEqualTo(15),
+                reason: '第 $l→${l + 1} 遍"一"间隔 $gap，应为 $period：${s.heard}',
+              );
+            }
+            // 能对拍就对拍：提前量没超过上限时，"一"和视频到 A 点的时刻差 ≤ 15ms；
+            // 超过时提示对不上（界面看 beatLeadMs < leadMs），"一"每遍一样晚。
+            final limited = beatLead < lead;
+            final offs = [
+              for (final (n, o) in s.offsets())
+                if (n == 1) o,
+            ];
+            // 上限 = 一遍的时长 − 30ms − "一"的字起点（a1 25ms）。
+            final period0 = seg * 1000 + (early ? 0 : seek);
+            expect(limited, lead > period0 - 55, reason: "$beatLead");
+            if (!limited) {
+              for (final o in offs) {
+                expect(o.abs(), lessThanOrEqualTo(15), reason: '$offs');
+              }
+            }
+          });
+        });
+      }
+    }
+  });
+
+  group('Y3 跳回延迟 500～700ms：每遍的"一"和视频到 A 点对得上', () {
+    for (final seek in [400, 500, 600, 700]) {
+      for (final lead in [0, 300]) {
+        test('段长 1 秒、跳回延迟 ${seek}ms、提前量 ${lead}ms', () {
+          fakeAsync((async) {
+            final s = loopSim(
+              async,
+              a: 8,
+              seg: 1.0,
+              seekMs: seek,
+              leadMs: lead,
+              loops: 5,
+            );
+            s.engine.togglePlay();
+            s.run(sec(9));
+            expect(s.engine.phase, PracticePhase.finished);
+            expect(s.engine.jumpLead, Duration(milliseconds: seek));
+            final heardOnes = [
+              for (final (t, n) in s.heard)
+                if (n == 1) t,
+            ];
+            final videoOnes = [
+              for (final (t, n) in s.crossings)
+                if (n == 1) t,
+            ];
+            expect(heardOnes.length, greaterThanOrEqualTo(5));
+            for (var l = 0; l < 5; l++) {
+              expect(
+                (heardOnes[l] - videoOnes[l]).inMilliseconds.abs(),
+                lessThanOrEqualTo(15),
+                reason: '第 ${l + 1} 遍：听到 $heardOnes，视频 $videoOnes',
+              );
+            }
+          });
+        });
       }
     }
   });

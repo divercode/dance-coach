@@ -63,12 +63,12 @@ void main() {
       expect(m.estimateMs(speaker, StartKind.resume), 150); // 早的都挤出去了
     });
 
-    test('单次超过 400ms 不计入，负数当作 0（E5）；估计值在 0～400ms', () {
+    test('单次超过 800ms 不计入，负数当作 0（E5，OPT-08 Y3 从 400 放宽）；估计值在 0～800ms', () {
       final m = StartLatencyModel();
-      expect(m.record(speaker, StartKind.resume, 401), isFalse);
+      expect(m.record(speaker, StartKind.resume, 801), isFalse);
       expect(m.count(speaker, StartKind.resume), 0);
-      expect(m.record(speaker, StartKind.resume, 400), isTrue);
-      expect(m.estimateMs(speaker, StartKind.resume), 400);
+      expect(m.record(speaker, StartKind.resume, 800), isTrue);
+      expect(m.estimateMs(speaker, StartKind.resume), 800);
       final n = StartLatencyModel();
       n.record(speaker, StartKind.resume, -12);
       expect(n.estimateMs(speaker, StartKind.resume), 0);
@@ -137,13 +137,13 @@ void main() {
       var saved = 0;
       final t = StartLatencyTracker()..save = (_) => saved++;
       t.record(StartKind.resume, ms(152));
-      t.record(StartKind.seek, ms(800));
+      t.record(StartKind.seek, ms(900));
       expect(
         logs[0],
         startsWith('start latency kind=resume measured=152ms estimate=100ms'),
       );
       expect(logs[0], contains('next=152ms'));
-      expect(logs[1], startsWith('start latency kind=seek measured=800ms'));
+      expect(logs[1], startsWith('start latency kind=seek measured=900ms'));
       expect(logs[1], contains('不计入'));
       expect(saved, 1);
     });

@@ -279,6 +279,27 @@ class PracticeEngine extends ChangeNotifier {
     return seg >= jumpLead + jumpSlack;
   }
 
+  /// 直接循环时，节拍器的声音提前量（含字的起点）最多能用多少（OPT-08 Y2）；不直接循环时为 null。
+  ///
+  /// 下一遍的"一"要在视频到 A 点之前"提前量"那么久念出来，而下一遍的计划要等这一遍跳回 A 点、
+  /// 确认走起来、这一遍的"一"响过以后才排（OPT-08 2.1）。所以提前量要比一遍的真实时长短
+  /// [loopLeadMargin]；更长时按这个上限念（每遍的"一"一样晚、不会念两次），界面上提示对不上。
+  Duration? get loopLeadLimit {
+    final n = _peekLoopEnd();
+    if (n == null || !n.restart || !n.direct || _currentSpeed <= 0) return null;
+    final seg = Duration(
+      microseconds: ((loopB - startPoint).inMicroseconds / _currentSpeed)
+          .round(),
+    );
+    final period = _canJumpEarly ? seg : seg + jumpLead;
+    final limit = period - loopLeadMargin;
+    return limit.isNegative ? Duration.zero : limit;
+  }
+
+  /// 见 [loopLeadLimit]：跳回后确认走起来、排下一遍的计划要一两帧。模拟里提前量 + 字的起点比段长
+  /// 短 25ms 以内都对得上，再短就开始漂（OPT-08 Y2），取 30ms。
+  static const Duration loopLeadMargin = Duration(milliseconds: 30);
+
   /// 这一遍到 B 点以后会怎样：null 表示不在循环练习里（自由播放、播完继续播）。
   ({bool restart, bool direct, Duration from, double speed})? _peekLoopEnd() {
     if (!practiceMode || _freeRun) return null;

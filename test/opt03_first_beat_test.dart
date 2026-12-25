@@ -127,6 +127,7 @@ class Sim {
         final d = driver.startDelay(
           grid: grid,
           settings: settings,
+          soundLeadMs: beatLeadMs,
           from: from,
           speed: speed,
           latency: latency,
@@ -134,6 +135,7 @@ class Sim {
         driver.prime(
           grid: grid,
           settings: settings,
+          soundLeadMs: beatLeadMs,
           from: from,
           at: now + d + latency, // 视频在"发命令 + 起播延迟"时走起来（OPT-05）
           speed: speed,
@@ -149,6 +151,17 @@ class Sim {
   final FakeAsync async;
   final BeatGrid grid;
   final int leadMs;
+
+  /// 和界面一样：直接循环的段太短时，节拍器用的提前量不超过引擎给的上限（OPT-08 Y2）。
+  /// 听到的时刻仍按真实的 [leadMs] 算。
+  int get beatLeadMs => driver.loopLeadMs(
+    leadMs: leadMs,
+    limit: engine.loopLeadLimit,
+    grid: grid,
+    settings: settings,
+    from: engine.startPoint,
+    speed: engine.currentSpeed,
+  );
   final Duration frame;
   late final MetronomeSettings settings;
   late final player = FakePlayer(() => async.elapsed);
@@ -170,6 +183,7 @@ class Sim {
       driver.prime(
         grid: grid,
         settings: settings,
+        soundLeadMs: beatLeadMs,
         from: p.from,
         at: p.at,
         speed: p.speed,
@@ -183,6 +197,7 @@ class Sim {
     driver.onFrame(
       grid: grid,
       settings: settings,
+      soundLeadMs: beatLeadMs,
       position: engine.positionNow,
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing && engine.positionSettled,
