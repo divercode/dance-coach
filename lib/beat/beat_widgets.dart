@@ -980,10 +980,18 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
     } finally {
       _restoreSound();
     }
+    // X2：校准中途输出设备变了（连上 / 断开蓝牙、插拔耳机），量的就不是这种输出方式，这次作废。
+    await _latency.refreshOutput();
+    final switched = _latency.output != _output;
     if (!mounted) return;
     debugPrint('mic calibrate output=$_output lead=${lead}ms $r');
     setState(() {
       _micRunning = false;
+      if (switched && r != null) {
+        _micText = '校准时声音输出变了（现在是${AudioOutput.label(_latency.output)}），这次结果作废。'
+            '请关掉校准页重新打开，再自动校准一次。';
+        return;
+      }
       if (r == null) {
         if (broken) _micText = '录音没能开始，请再试一次，或者用下面的"听两声对齐"。';
         return;

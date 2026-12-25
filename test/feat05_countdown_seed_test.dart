@@ -332,8 +332,9 @@ void main() {
 
     Future<(BeatController, ClickSound)> open(
       WidgetTester tester,
-      FakeMic mic,
-    ) async {
+      FakeMic mic, {
+      StartLatencyTracker? latency,
+    }) async {
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'clickLoad') return {'ok': true, 'engine': 'pool'};
         return true;
@@ -352,7 +353,7 @@ void main() {
                 beat: beat,
                 click: click,
                 reference: o4.FakeReference(() => Duration.zero),
-                latency: StartLatencyTracker(channel: channel),
+                latency: latency ?? StartLatencyTracker(channel: channel),
                 mic: mic,
               ),
             ),
@@ -419,6 +420,24 @@ void main() {
       await tester.pump();
       expect(beat.settings.leadMsFor('pool'), 80);
       expect(beat.settings.isCalibrated('pool', AudioOutput.speaker), isTrue);
+      await close(tester);
+    });
+
+    testWidgets('校准中途输出设备变了：这次结果作废，提示重试，不改滑块（X2）', (tester) async {
+      final mic = FakeMic(
+        recording: (pcm: f5.synth(lateMs: 60), rate: f5.rate),
+      );
+      final latency = StartLatencyTracker(channel: channel);
+      final (beat, _) = await open(tester, mic, latency: latency);
+      await tester.tap(find.byKey(const ValueKey('micCalibrate')));
+      await tester.pump();
+      latency.output = 'bluetooth:Buds'; // 录音时连上了蓝牙
+      await tester.runAsync(() async {});
+      await tester.pump(kMicRecordFor + const Duration(milliseconds: 100));
+      await tester.pump();
+      expect(find.textContaining('这次结果作废'), findsOneWidget);
+      expect(find.text('+20 毫秒'), findsOneWidget);
+      expect(beat.settings.leadMsFor('pool'), 20);
       await close(tester);
     });
 

@@ -42,7 +42,7 @@ class MainActivity : FlutterActivity() {
 
     // ------------------------------------------------------------ 录音权限（FEAT-05）
 
-    private val mic by lazy { MicRecorder() }
+    private val mic by lazy { MicRecorder(applicationContext) }
     private var pendingMic: MethodChannel.Result? = null
 
     /** 有录音权限返回 "granted"；没有就申请，用户拒绝返回 "denied"，选了"不再询问"返回 "blocked"。 */
