@@ -3,13 +3,17 @@
 // 输入：单声道 PCM（[kDetectRate] Hz）。输出：固定速度的节拍网格（BPM、起拍点"1"、8 拍一组）
 // 和可信度。步骤：
 // 1. 起音强度：512 点 FFT、每 128 点一帧（约 11.6ms），对数幅度谱的正向变化量之和；
-//    另算一份只看 200Hz 以下的（低音、底鼓），用来猜"1"；
-// 2. 速度：起音强度的自相关，在 60～200 BPM 里找；遇到 2 倍 / 一半的歧义时选落在 80～160 的；
-// 3. 拍点：动态规划（Ellis 2007）沿起音强度找一串间隔接近一拍的拍点；
-// 4. 固定速度的网格：对拍点做稳健的直线拟合（时刻 = 起点 + 序号 × 一拍），得到精确的 BPM 和相位；
+//    另算一份只看 200Hz 以下的（低音、底鼓），用来猜"1"；再按四个频段各算一份，用来定速度；
+// 2. 周期：四个频段的自相关，把一个周期和它的 2 倍、4 倍、8 倍合在一起打分，
+//    先只定"周期家族"，不管是 60、120 还是 240（OPT-06 U1）；
+// 3. 细格：按半拍的间隔做动态规划（Ellis 2007），沿起音强度找一串间隔接近半拍的点；
+// 4. 固定速度的网格：对这些点做稳健的直线拟合（时刻 = 起点 + 序号 × 间隔），得到精确的速度和相位；
 //    前后两半分别拟合，速度差太多就是中途变速；
-// 5. "1"：8 个可能的位置里，低音起音平均最强的那个；
-// 6. 可信度：拍点上的起音强度比平均高多少、动态规划拍点落在网格上的比例、前后两半是否一致。
+// 5. 拍子层级和正拍：家族里 60～200 BPM 的每一层、每个可能的正拍位置都是候选，
+//    按速度先验和节奏特征打分，取最高的（OPT-06 U1）；
+// 6. "1"：8 个可能的位置里，低音起音平均最强的那个；
+// 7. 可信度：拍点上的起音强度比平均高多少、细格的点落在直线上的比例、前后两半是否一致、
+//    最高分的候选比第二名高多少。
 import 'dart:math' as math;
 import 'dart:typed_data';
 
@@ -85,12 +89,21 @@ class BeatDetection {
 
 // ---------------------------------------------------------------- 1. 起音强度
 
-/// 起音强度：每帧一个值（全频段、低频段）。
-class OnsetEnvelope {
-  OnsetEnvelope(this.full, this.low);
+/// 定速度用的四个频段的上限（Hz，OPT-06 U1）：底鼓和贝斯、军鼓的鼓身、人声和弦、
+/// 踩镲和军鼓的沙声。
+const List<double> kBandEdges = [120, 400, 1500, 5500];
 
+/// 起音强度，每帧一个值。
+class OnsetEnvelope {
+  OnsetEnvelope(this.full, this.low, this.bands);
+
+  /// 全频段和 200Hz 以下，减去了局部平均、归一化到标准差 1。
   final Float64List full;
   final Float64List low;
+
+  /// [kBandEdges] 四个频段各自的起音。幅度只开方、不取对数：对数会把轻的踩镲抬得和底鼓、
+  /// 军鼓差不多，分不出哪些是正拍。没有减局部平均。
+  final List<Float64List> bands;
 
   int get length => full.length;
 }
@@ -145,15 +158,24 @@ OnsetEnvelope onsetEnvelope(Float32List pcm) {
       : (pcm.length - _fftSize) ~/ _hop + 1;
   final full = Float64List(frames);
   final low = Float64List(frames);
-  if (frames == 0) return OnsetEnvelope(full, low);
+  final bands = [for (final _ in kBandEdges) Float64List(frames)];
+  if (frames == 0) return OnsetEnvelope(full, low, bands);
   final window = Float64List(_fftSize);
   for (var i = 0; i < _fftSize; i++) {
     window[i] = 0.5 - 0.5 * math.cos(2 * math.pi * i / _fftSize);
   }
   const bins = _fftSize ~/ 2;
   final lowBins = (200 * _fftSize / kDetectRate).ceil();
+  // 每个频率格属于哪个频段（超出最后一个上限的不算）。
+  final bandOf = Int32List(bins)..fillRange(0, bins, -1);
+  for (var b = kBandEdges.length - 1; b >= 0; b--) {
+    final end = (kBandEdges[b] * _fftSize / kDetectRate).round();
+    bandOf.fillRange(0, math.min(end, bins), b);
+  }
   var prev = Float64List(bins);
   var cur = Float64List(bins);
+  var prevRoot = Float64List(bins);
+  var curRoot = Float64List(bins);
   final re = Float64List(_fftSize);
   final im = Float64List(_fftSize);
   for (var f = 0; f < frames; f++) {
@@ -166,24 +188,28 @@ OnsetEnvelope onsetEnvelope(Float32List pcm) {
     var sum = 0.0;
     var sumLow = 0.0;
     for (var k = 1; k < bins; k++) {
+      final mag = math.sqrt(re[k] * re[k] + im[k] * im[k]);
       // 对数压缩：响的和轻的乐器都能贡献起音。
-      final m = math.log(1 + 100 * math.sqrt(re[k] * re[k] + im[k] * im[k]));
+      final m = math.log(1 + 100 * mag);
       cur[k] = m;
       final d = m - prev[k];
       if (d > 0) {
         sum += d;
         if (k <= lowBins) sumLow += d;
       }
+      final root = math.sqrt(mag);
+      curRoot[k] = root;
+      final dRoot = root - prevRoot[k];
+      if (dRoot > 0 && f > 0 && bandOf[k] >= 0) bands[bandOf[k]][f] += dRoot;
     }
     if (f > 0) {
       full[f] = sum;
       low[f] = sumLow;
     }
-    final t = prev;
-    prev = cur;
-    cur = t;
+    (prev, cur) = (cur, prev);
+    (prevRoot, curRoot) = (curRoot, prevRoot);
   }
-  return OnsetEnvelope(_novelty(full), _novelty(low));
+  return OnsetEnvelope(_novelty(full), _novelty(low), bands);
 }
 
 /// 减去局部平均（约 0.5 秒），只留正的部分，再归一化到标准差 1。
@@ -215,55 +241,146 @@ Float64List _novelty(Float64List x) {
   return out;
 }
 
-// ---------------------------------------------------------------- 2. 速度
+// ---------------------------------------------------------------- 2. 周期家族
 
-/// 起音强度在 [lag] 帧的自相关（线性插值，lag 可以是小数）。
-double _acf(Float64List o, double lag) {
-  final l0 = lag.floor();
-  final f = lag - l0;
-  var s0 = 0.0;
-  var s1 = 0.0;
-  for (var i = 0; i + l0 + 1 < o.length; i++) {
-    s0 += o[i] * o[i + l0];
-    s1 += o[i] * o[i + l0 + 1];
-  }
-  return (s0 * (1 - f) + s1 * f) / o.length;
-}
+/// 周期家族：一个周期和它的 2 倍、4 倍……合在一起（60、120、240 BPM 是同一个家族）。
+/// [seconds] 是落在 [kFamilyMinSeconds]～2 倍之间的那个周期；[score] 是这个周期和它的 2、4、8 倍
+/// 四个间隔上归一化自相关的平均（1 是完全重复）；[lead] 是比第二名的家族高多少。
+typedef TempoFamily = ({double seconds, double score, double lead});
 
-/// 每个候选速度的得分：一拍、两拍、四拍的自相关加权和（把"一半速度"的峰也压下去一点）。
-double tempoScore(Float64List o, double bpm) {
-  final lag = 60 * kOnsetFrameRate / bpm;
-  return _acf(o, lag) + 0.5 * _acf(o, 2 * lag) + 0.25 * _acf(o, 4 * lag);
-}
+/// 家族里最短的周期。四个间隔合起来是 0.35～5.6 秒，盖住 1～8 拍。
+const double kFamilyMinSeconds = 0.35;
+const int _familyLags = 4;
 
-/// 估计速度（BPM）：60～200 每 0.5 BPM 算一次得分，取最高；2 倍 / 一半的歧义选 80～160 的。
-double estimateTempo(Float64List o) {
-  var best = 0.0;
-  var bestBpm = 120.0;
-  final scores = <double, double>{};
-  for (var bpm = 60.0; bpm <= 200; bpm += 0.5) {
-    final s = tempoScore(o, bpm);
-    scores[bpm] = s;
-    if (s > best) {
-      best = s;
-      bestBpm = bpm;
+/// 找得分最高的周期家族（OPT-06 U1）。太短或没有起伏时返回 null。
+///
+/// 以前直接在 60～200 BPM 里找自相关最高的速度，90 会测成 60、105 会测成 70：
+/// 八分踩镲让 3 个八分音符的间隔也很强。现在：
+/// - 一个家族要在 1、2、4、8 倍的间隔上都强才得高分，差 3:2 的周期只有一部分间隔对得上；
+/// - [bands] 四个频段各算各的自相关再平均，踩镲再响也只占四分之一，底鼓、军鼓说了算。
+///
+/// [mask] 不为 null 时只用有音乐的帧。
+TempoFamily? findTempoFamily(List<Float64List> bands, {Uint8List? mask}) {
+  final maxLag =
+      (kFamilyMinSeconds * (1 << _familyLags) * kOnsetFrameRate).ceil() + 2;
+  final r = Float64List(maxLag + 1);
+  for (final band in bands) {
+    final a = _autocorrelation(_smooth(band), maxLag, mask);
+    if (a == null) continue;
+    for (var lag = 0; lag <= maxLag; lag++) {
+      r[lag] += a[lag] / bands.length;
     }
   }
-  // 局部细化到 0.1
-  for (var bpm = bestBpm - 0.5; bpm <= bestBpm + 0.5; bpm += 0.1) {
-    final s = tempoScore(o, bpm);
-    if (s > best) {
-      best = s;
-      bestBpm = bpm;
+  if (r[0] <= 0) return null;
+  double scoreOf(double seconds) {
+    // 细调时可能越过范围的两头：折回同一个范围再算，不然同一个家族会算出两种分数。
+    var p = seconds;
+    if (p >= 2 * kFamilyMinSeconds) p /= 2;
+    if (p < kFamilyMinSeconds) p *= 2;
+    var s = 0.0;
+    for (var i = 0; i < _familyLags; i++) {
+      s += _at(r, p * (1 << i) * kOnsetFrameRate);
     }
+    return s / _familyLags;
   }
-  // 2 倍 / 一半的选择在 [chooseLevel] 里做（要看拍点和半拍处的起音强度）。
-  return bestBpm;
+
+  // 周期从 0.35 秒到 0.7 秒每 0.3% 算一次。首尾是同一个家族，按环形找峰，再细调。
+  const step = 1.003;
+  final grid = <double>[];
+  for (var p = kFamilyMinSeconds; p < 2 * kFamilyMinSeconds; p *= step) {
+    grid.add(p);
+  }
+  final scores = [for (final p in grid) scoreOf(p)];
+  final n = grid.length;
+  final peaks = <(double seconds, double score)>[];
+  for (var i = 0; i < n; i++) {
+    if (scores[i] < scores[(i + 1) % n] ||
+        scores[i] <= scores[(i + n - 1) % n]) {
+      continue;
+    }
+    var best = (grid[i], scores[i]);
+    for (var p = grid[i] / step; p <= grid[i] * step; p *= 1.0005) {
+      final s = scoreOf(p);
+      if (s > best.$2) best = (p, s);
+    }
+    peaks.add(best);
+  }
+  if (peaks.isEmpty) return null;
+  peaks.sort((a, b) => b.$2.compareTo(a.$2));
+  final (seconds, score) = peaks.first;
+  final second = peaks
+      .skip(1)
+      .where((p) => !sameFamily(p.$1, seconds))
+      .firstOrNull;
+  return (
+    seconds: seconds,
+    score: score,
+    lead: second == null ? score : score - second.$2,
+  );
 }
 
-// ---------------------------------------------------------------- 3. 拍点（动态规划）
+/// 两个周期是不是同一个家族（相差 2 倍、一半都算，允许 3% 误差）。
+bool sameFamily(double a, double b) {
+  final octaves = math.log(a / b) / math.ln2;
+  return (math.pow(2, octaves - octaves.round()) - 1).abs() <= 0.03;
+}
 
-/// 动态规划找拍点（帧序号）。[period] 是一拍多少帧，[tightness] 越大越不许偏离这个间隔。
+/// 高斯平滑（标准差 1.5 帧，约 17ms）：真人演奏的起音前后差一两帧，自相关也对得上。
+Float64List _smooth(Float64List o) {
+  const sigma = 1.5;
+  const radius = 5;
+  final kernel = [
+    for (var i = -radius; i <= radius; i++)
+      math.exp(-0.5 * i * i / (sigma * sigma)),
+  ];
+  final total = kernel.reduce((a, b) => a + b);
+  final out = Float64List(o.length);
+  for (var i = 0; i < o.length; i++) {
+    var s = 0.0;
+    for (var j = -radius; j <= radius; j++) {
+      final k = i + j;
+      if (k >= 0 && k < o.length) s += o[k] * kernel[j + radius];
+    }
+    out[i] = s / total;
+  }
+  return out;
+}
+
+/// 归一化的自相关（减去平均，间隔 0 是 1）。[mask] 去掉的帧当作平均值。没有起伏时返回 null。
+Float64List? _autocorrelation(Float64List o, int maxLag, Uint8List? mask) {
+  final n = o.length;
+  if (n <= maxLag) return null;
+  var mean = 0.0;
+  var count = 0;
+  for (var i = 0; i < n; i++) {
+    if (mask != null && mask[i] == 0) continue;
+    mean += o[i];
+    count++;
+  }
+  if (count == 0) return null;
+  mean /= count;
+  final d = Float64List(n);
+  for (var i = 0; i < n; i++) {
+    if (mask == null || mask[i] == 1) d[i] = o[i] - mean;
+  }
+  final r = Float64List(maxLag + 1);
+  for (var lag = 0; lag <= maxLag; lag++) {
+    var s = 0.0;
+    for (var i = 0; i + lag < n; i++) {
+      s += d[i] * d[i + lag];
+    }
+    r[lag] = s / (n - lag);
+  }
+  if (r[0] <= 0) return null;
+  for (var lag = maxLag; lag >= 0; lag--) {
+    r[lag] /= r[0];
+  }
+  return r;
+}
+
+// ---------------------------------------------------------------- 3. 细格（动态规划）
+
+/// 动态规划找等间隔的起音（帧序号）。[period] 是间隔多少帧，[tightness] 越大越不许偏离这个间隔。
 List<int> trackBeats(Float64List o, double period, {double tightness = 100}) {
   final n = o.length;
   if (n == 0) return const [];
@@ -286,7 +403,7 @@ List<int> trackBeats(Float64List o, double period, {double tightness = 100}) {
     score[t] = o[t] + (arg >= 0 && best > 0 ? best : 0);
     back[t] = arg >= 0 && best > 0 ? arg : -1;
   }
-  // 从最后一拍附近得分最高的地方往回找。
+  // 从最后一个间隔附近得分最高的地方往回找。
   var end = n - 1;
   var top = -double.infinity;
   for (var t = math.max(0, n - hi); t < n; t++) {
@@ -393,70 +510,165 @@ double refinePhase(Float64List o, double period, double phase) {
   return best;
 }
 
-// ---------------------------------------------------------------- 2 倍 / 一半
+// ---------------------------------------------------------------- 5. 拍子层级和正拍（OPT-06 U1）
 
-/// 一层拍子"半拍处"的起音强度和拍点上的比（拍点上明显更强时远小于 1）。
-double midRatio(Float64List o, double period, double phase) {
-  var on = 0.0;
-  var off = 0.0;
-  for (var x = phase; x < o.length - 1; x += period) {
-    if (x < 0) continue;
-    on += _peakNear(o, x, 2);
-    off += _peakNear(o, x + period / 2, 2);
-  }
-  return on <= 0 ? 1.0 : off / on;
-}
+/// 拍子的速度范围（BPM）。拟合出来的 60、200 可能差一点点，两头各放宽一点。
+const double _minLevelBpm = 59.8;
+const double _maxLevelBpm = 200.5;
 
-/// 半拍处的强度达到拍点上的这个比例，就认为快一倍那一层每拍一样强
-/// （两层拍点上的平均起音强度相差约 10% 以内）。
-const double kLevelUpRatio = 0.8;
-
+/// 选出来的拍子：一拍 [period] 帧，某个正拍在第 [phase] 帧。
+/// [margin] 是最高分的候选比第二名高多少（见 [_scoreOf]），越大越有把握。
+/// [grid] 是细格的点（只留有音乐的），[fit] 是它们的直线拟合。
 typedef TempoLevel = ({
   double period,
   double phase,
-  double midSlow,
-  double midBase,
+  double margin,
+  List<int> grid,
+  LineFit fit,
 });
 
-/// 修订 V2：2 倍 / 一半都说得通时选哪个。
+/// 选拍子的层级（要不要快一倍 / 慢一倍）和正拍位置（在哪个半拍上）。
 ///
-/// 从最慢的一层往快走：这一层的半拍处和拍点上差不多强（≥ [kLevelUpRatio]），
-/// 说明快一倍那一层每拍都有明显起音，就换成快一倍的；半拍处明显弱就停在这一层。
-/// 所以每拍都有明显起音的 75 BPM 是 75（150 的反拍弱），170 BPM 是 170（85 的半拍处一样强）。
-/// 一直走到 200 BPM 还分不出（每个半拍都一样强）时，才偏向舞曲常见的 80～160。
-TempoLevel chooseLevel(Float64List o, double period, double phase) {
-  double bpmOf(double p) => 60 * kOnsetFrameRate / p;
-  final levels = <(double, double)>[];
-  final slow = period * 2;
-  if (bpmOf(slow) >= 60) {
-    // 慢一倍的拍子落在原来的单数拍还是双数拍上：midRatio ≤ 1 说明 phase 这组更强。
-    final a = midRatio(o, slow, phase);
-    levels.add((slow, a <= 1 ? phase : phase + period));
+/// 先按细格拟合出精确的速度：细格是 [family] 里最快一层（不超过 200 BPM）的半拍。
+/// 动态规划放在半拍上，不放在拍上：反拍的开镲、贝斯和正拍一样响时，按拍找会半路从正拍
+/// 跳到反拍；按半拍找，正拍、反拍都在格子上。
+/// 再把 60～200 BPM 的每一层、每个可能的正拍位置各当一个候选，用 [_scoreOf] 打分，取最高的。
+///
+/// [o] 是去掉讲解段的起音强度，[mask] 是有音乐的帧。拟合不出来时返回 null。
+TempoLevel? chooseLevel(
+  OnsetEnvelope env,
+  Float64List o,
+  TempoFamily family, {
+  Uint8List? mask,
+}) {
+  var fastest = family.seconds * kOnsetFrameRate;
+  while (_bpmOf(fastest / 2) <= _maxLevelBpm) {
+    fastest /= 2;
   }
-  final base = levels.length;
-  levels.add((period, phase));
-  if (bpmOf(period / 2) <= 200) levels.add((period / 2, phase));
-  final ratios = [for (final (p, ph) in levels) midRatio(o, p, ph)];
-  var i = 0;
-  while (i + 1 < levels.length && ratios[i] >= kLevelUpRatio) {
-    i++;
-  }
-  if (ratios[i] >= kLevelUpRatio) {
-    // 分不出：在走过的层里选落在 80～160 的。
-    for (var k = i; k >= 0; k--) {
-      final b = bpmOf(levels[k].$1);
-      if (b >= 80 && b <= 160) {
-        i = k;
-        break;
-      }
+  final grid = [
+    for (final f in trackBeats(env.full, fastest / 2))
+      if (mask == null || mask[f] == 1) f,
+  ];
+  final fit = fitGrid(grid, fastest / 2);
+  if (fit == null) return null;
+  final phase = refinePhase(o, fit.period, fit.phase);
+
+  final floor = [for (final b in env.bands) _median(b, mask)];
+  final candidates =
+      <({double period, double phase, List<Float64List> profile})>[];
+  for (final step in const [2, 4]) {
+    final period = fit.period * step;
+    final bpm = _bpmOf(period);
+    if (bpm < _minLevelBpm || bpm > _maxLevelBpm) continue;
+    for (var k = 0; k < step; k++) {
+      final p = phase + k * fit.period;
+      candidates.add((
+        period: period,
+        phase: p,
+        profile: _profile(env.bands, floor, period, p, mask),
+      ));
     }
   }
+  if (candidates.isEmpty) return null;
+  // 各频段按所有候选里最强的一格归一化，响的频段不会压过别的频段。
+  final loudest = [
+    for (var b = 0; b < env.bands.length; b++)
+      candidates.expand((c) => c.profile[b]).reduce(math.max),
+  ];
+  final scored = [
+    for (final c in candidates)
+      (candidate: c, score: _scoreOf(_bpmOf(c.period), c.profile, loudest)),
+  ]..sort((a, b) => b.score.compareTo(a.score));
+  final best = scored.first;
   return (
-    period: levels[i].$1,
-    phase: levels[i].$2,
-    midSlow: base > 0 ? ratios[base - 1] : -1,
-    midBase: ratios[base],
+    period: best.candidate.period,
+    phase: best.candidate.phase,
+    margin: best.score - scored[1].score,
+    grid: grid,
+    fit: fit,
   );
+}
+
+double _bpmOf(double period) => 60 * kOnsetFrameRate / period;
+
+/// 候选的得分，4 项加权求和：
+/// - 速度先验：离 120 BPM 越远越低（按倍数算，60 和 240 一样远）；
+/// - 拍点比半拍处强多少（四个频段平均）；
+/// - 隔拍交替：底鼓在单拍、军鼓（或拍手）在双拍，或者反过来。流行歌的"咚、嗒"；
+/// - 每拍都有起音：单拍、双拍里弱的那一组有多强。快了一倍时会有一组很弱。
+///
+/// 权重用条件逻辑回归拟合：合成的歌（验收的 126 组、另外 17 种节奏型、300 组随机组合）加上
+/// 一批标了速度的真实曲目。所以两个候选的分差就是"是这个、不是那个"的对数几率。
+/// 数据和结果见 docs/testset-FEAT04.md 第 5 节。
+double _scoreOf(double bpm, List<Float64List> profile, List<double> loudest) {
+  final bands = loudest.length;
+  double at(int band, int slot) =>
+      loudest[band] <= 0 ? 0 : profile[band][slot] / loudest[band];
+  // 双拍比单拍强多少。
+  double swing(int band) =>
+      (at(band, 2) + at(band, 6) - at(band, 0) - at(band, 4)) / 2;
+  double strongest(int slot) {
+    var m = 0.0;
+    for (var b = 0; b < bands; b++) {
+      m = math.max(m, at(b, slot));
+    }
+    return m;
+  }
+
+  final octaves = math.log(bpm / 120) / math.ln2;
+  final prior = -0.5 * octaves * octaves;
+  var onBeat = 0.0;
+  for (var b = 0; b < bands; b++) {
+    for (var slot = 0; slot < 8; slot += 2) {
+      onBeat += (at(b, slot) - at(b, slot + 1)) / (4 * bands);
+    }
+  }
+  final backbeat = ((swing(1) + swing(2) + swing(3)) / 3 - swing(0)).abs() / 2;
+  final filled = math.min(
+    (strongest(0) + strongest(4)) / 2,
+    (strongest(2) + strongest(6)) / 2,
+  );
+  return 5.4 * prior + 2.2 * onBeat + 4.9 * backbeat + 5.0 * filled;
+}
+
+/// 连续 4 拍的拍点和半拍处（共 8 格）的平均起音（±1 帧里最强的），减去各频段的中位数 [floor]。
+List<Float64List> _profile(
+  List<Float64List> bands,
+  List<double> floor,
+  double period,
+  double phase,
+  Uint8List? mask,
+) {
+  final out = [for (final _ in bands) Float64List(8)];
+  final count = List.filled(8, 0);
+  final step = period / 2;
+  final frames = bands.first.length;
+  for (var k = (-phase / step).ceil(); ; k++) {
+    final x = phase + k * step;
+    if (x >= frames - 1) break;
+    if (mask != null && mask[x.round()] == 0) continue;
+    count[k % 8]++;
+    for (var b = 0; b < bands.length; b++) {
+      out[b][k % 8] += _peakNear(bands[b], x, 1);
+    }
+  }
+  for (var b = 0; b < bands.length; b++) {
+    for (var slot = 0; slot < 8; slot++) {
+      out[b][slot] = count[slot] == 0
+          ? 0
+          : math.max(0, out[b][slot] / count[slot] - floor[b]);
+    }
+  }
+  return out;
+}
+
+/// 中位数，只算有音乐的帧。
+double _median(Float64List v, Uint8List? mask) {
+  final s = [
+    for (var i = 0; i < v.length; i++)
+      if (mask == null || mask[i] == 1) v[i],
+  ]..sort();
+  return s.isEmpty ? 0 : s[s.length ~/ 2];
 }
 
 // ---------------------------------------------------------------- 有音乐的区间（OPT-09 K1）
@@ -540,6 +752,20 @@ Uint8List? musicMask(Float64List o, {List<double>? scores}) {
 
 // ---------------------------------------------------------------- 主流程
 
+/// 前后两半的周期家族得分都到这个数才比较（OPT-06 U1）：节奏弱的歌各自找出来的周期不可靠，
+/// 不能因为它们不一样就说"中途变速"。
+const double kClearFamilyScore = 0.4;
+
+/// 可信度是"高"还要满足这三条（OPT-06 U1），达不到给"中"，提示用户核对：
+/// - 最高分的候选比第二名高这么多，约合 96% 的把握。不然速度可能差一倍、差一半，
+///   或者正拍和反拍反了；
+/// - 周期家族的得分比第二名高这么多。不然速度可能差 3:2（例如 146 测成 97）；
+/// - 不慢于 85 BPM（拟合出来可能是 84.99，留一点）。Trap、抒情歌底鼓、军鼓很稀，
+///   按 70 数、按 140 数都说得通，分差再大也不算有把握。
+const double kSureLevelMargin = 3.3;
+const double kSureFamilyLead = 0.1;
+const double kSureMinBpm = 84.5;
+
 /// 识别节拍。[pcm] 是 [kDetectRate] Hz 单声道，范围 −1～1。
 BeatDetection detectBeats(Float32List pcm) {
   final maxLen = kDetectRate * kDetectMaxSeconds;
@@ -573,7 +799,7 @@ BeatDetection detectBeats(Float32List pcm) {
     return i >= 0 && i < mask.length && mask[i] == 1;
   }
 
-  // 讲解段的起音清零后的起音强度：算速度、相位、2 倍 / 一半、前后两半用。
+  // 讲解段的起音清零后的起音强度：算周期、相位、拍子层级、前后两半用。
   final om = mask == null ? o : Float64List(o.length);
   var musicFrames = o.length;
   var musicStart = 0;
@@ -597,26 +823,20 @@ BeatDetection detectBeats(Float32List pcm) {
       stats: {'rms': rms, 'music': musicSeconds},
     );
   }
-  final bpm0 = estimateTempo(om);
-  final period0 = 60 * kOnsetFrameRate / bpm0;
-  final beats = [
-    for (final b in trackBeats(o, period0))
-      if (inMusic(b)) b,
-  ];
-  final fit = fitGrid(beats, period0);
-  if (fit == null) {
+  // OPT-06 U1：先定周期家族，再定一半 / 原速 / 两倍里哪一层才是"拍"、哪个半拍是正拍。
+  final family = findTempoFamily(env.bands, mask: mask);
+  final level = family == null
+      ? null
+      : chooseLevel(env, om, family, mask: mask);
+  if (family == null || level == null) {
     return BeatDetection(
       confidence: DetectConfidence.low,
       problem: DetectProblem.noBeat,
-      stats: {'rms': rms, 'bpm0': bpm0, 'music': musicSeconds},
+      stats: {'rms': rms, 'music': musicSeconds},
     );
   }
-  final fitPeriod = fit.period;
-  final fitPhase = refinePhase(om, fitPeriod, fit.phase);
-  // 修订 V2：一半 / 原速 / 两倍里哪一层才是"拍"。
-  final level = chooseLevel(om, fitPeriod, fitPhase);
-  final period = level.period;
-  final phase = level.phase;
+  final (:grid, :fit, :period, :margin, phase: _) = level;
+  final phase = refinePhase(om, period, level.phase);
 
   // 前后两半分别拟合：速度差超过 1.5% 就是中途变速。两半按有音乐的时长平分。
   // 太短的片段（音乐每半不到 20 秒）前后两半拍子太少、估不准，不做这项检查，但最多给"中"。
@@ -635,31 +855,31 @@ BeatDetection detectBeats(Float32List pcm) {
   final first = short
       ? null
       : fitGrid([
-          for (final b in beats)
-            if (b < mid) b,
-        ], fitPeriod);
+          for (final f in grid)
+            if (f < mid) f,
+        ], fit.period);
   final second = short
       ? null
       : fitGrid([
-          for (final b in beats)
-            if (b >= mid) b,
-        ], fitPeriod);
+          for (final f in grid)
+            if (f >= mid) f,
+        ], fit.period);
   final drift = short
       ? 0.0
       : first == null || second == null
       ? 1.0
-      : (first.period - second.period).abs() / fitPeriod;
-  // 前后两半各自估速度：差 3% 以上（又不是正好 2 倍 / 一半）就是变速。
-  final half1 = short
-      ? 0.0
-      : estimateTempo(Float64List.sublistView(om, 0, mid));
-  final half2 = short ? 0.0 : estimateTempo(Float64List.sublistView(om, mid));
-  bool near(double r, double target) => (r / target - 1).abs() <= 0.03;
+      : (first.period - second.period).abs() / fit.period;
+  // 前后两半各自找周期家族：两半都有明显的周期、又不是同一个家族，就是变速。
+  TempoFamily? familyIn(int from, int to) => findTempoFamily([
+    for (final b in env.bands) Float64List.sublistView(b, from, to),
+  ], mask: mask == null ? null : Uint8List.sublistView(mask, from, to));
+  final half1 = short ? null : familyIn(0, mid);
+  final half2 = short ? null : familyIn(mid, o.length);
   final halvesDiffer =
-      !short &&
-      !(near(half1 / half2, 1) ||
-          near(half1 / half2, 2) ||
-          near(half1 / half2, 0.5));
+      half1 != null &&
+      half2 != null &&
+      math.min(half1.score, half2.score) >= kClearFamilyScore &&
+      !sameFamily(half1.seconds, half2.seconds);
 
   // 网格上的起音强度比平均高多少（节奏越清楚越高）。只算有音乐的区间。
   var onBeat = 0.0;
@@ -681,28 +901,22 @@ BeatDetection detectBeats(Float32List pcm) {
 
   final stats = <String, double>{
     'rms': rms,
-    'bpm0': bpm0,
+    'family': 60 / family.seconds,
+    'familyScore': family.score,
+    'familyLead': family.lead,
+    'margin': margin,
     'pulse': pulse,
     'contrast': contrast,
     'inliers': fit.inliers,
     'madMs': fit.madFrames / kOnsetFrameRate * 1000,
     'drift': drift,
-    'half1': half1,
-    'half2': half2,
-    'midSlow': level.midSlow,
-    'midBase': level.midBase,
+    'half1': half1 == null ? 0 : 60 / half1.seconds,
+    'half2': half2 == null ? 0 : 60 / half2.seconds,
     'music': musicSeconds,
     'musicStart': musicStart / kOnsetFrameRate,
   };
 
-  final bpm = 60 * kOnsetFrameRate / period;
-  if (bpm < 60 || bpm > 200) {
-    return BeatDetection(
-      confidence: DetectConfidence.low,
-      problem: DetectProblem.noBeat,
-      stats: stats..['bpm'] = bpm,
-    );
-  }
+  final bpm = _bpmOf(period);
   if ((drift > 0.015 || halvesDiffer) && pulse >= 1.3) {
     return BeatDetection(
       confidence: DetectConfidence.low,
@@ -712,13 +926,16 @@ BeatDetection detectBeats(Float32List pcm) {
   }
 
   final DetectConfidence confidence;
-  // 拍点离拟合直线的中位偏差：音乐几毫秒，说话、口令几十毫秒。
+  // 细格的点离拟合直线的中位偏差：音乐几毫秒，说话、口令几十毫秒。
   final madMs = fit.madFrames / kOnsetFrameRate * 1000;
   if (!short &&
       pulse >= 2.5 &&
       fit.inliers >= 0.85 &&
       madMs <= 12 &&
-      drift <= 0.005) {
+      drift <= 0.005 &&
+      margin >= kSureLevelMargin &&
+      family.lead >= kSureFamilyLead &&
+      bpm >= kSureMinBpm) {
     confidence = DetectConfidence.high;
   } else if (pulse >= 1.6 &&
       fit.inliers >= 0.7 &&
