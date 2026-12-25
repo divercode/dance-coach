@@ -96,6 +96,12 @@ int? pickSystemLatency(Object? raw) {
 }
 
 /// 起播延迟的估计。纯逻辑，有单元测试。
+///
+/// 样本按键记最近 [window] 次，取中位数：
+/// - 起播（resume）按输出方式记：`speaker:resume`；
+/// - 跳回（seek）按输出方式记一份全局的 `speaker:seek`，另外按视频、按"视频 + A 点"各记一份
+///   （BUG-03 2.2：跳回延迟取决于 A 点离前一个关键帧多远，每一段都不一样）：
+///   `speaker:seek@v:<视频>`、`speaker:seek@s:<视频>#<A 点按 0.25 秒取整>`。
 class StartLatencyModel {
   StartLatencyModel([Map<String, List<int>>? samples])
     : _samples = {
@@ -109,33 +115,64 @@ class StartLatencyModel {
   /// 还没有实测值时用的默认值（毫秒）。
   static const int defaultMs = 100;
 
-  /// 估计值和单次实测的上限（毫秒）。单次超过它的不计入（E5，偶发的慢解码）。
-  /// 原来是 400ms：跳转要 500ms 的慢手机，实测全被丢掉、估计值卡在 400，跳转命令晚发 100ms，
-  /// 每遍的"一"比视频早 100ms（OPT-08 Y3）。放宽到 800ms（确认走起来的超时是 1 秒）。
-  static const int maxMs = 800;
+  /// 单次实测的绝对上限（毫秒）：再长就当播放器卡住了，不算跳回延迟（BUG-03 2.1）。
+  /// 原来 400ms 一刀切，跳回总是超过 400ms 的视频、手机永远学不会。偶发的慢解码改用
+  /// "和这一段已有的样本比差得太多"排除（[record]）。
+  static const int maxMs = 2000;
+
+  /// 和已有样本的中位数差多少算"差得太多"：至少 [outlierMinMs]，或中位数的一半。
+  static const int outlierMinMs = 100;
+
+  /// 按段、按视频记的键最多留多少个（旧的先删，BUG-03 2.2）。
+  static const int maxSegments = 100;
+  static const int maxVideos = 30;
 
   final Map<String, List<int>> _samples;
 
+  /// 每个键上一次被当成离群、没记下的值。下一次又是差不多的值，说明情况真的变了（AC-4）。
+  final Map<String, int> _suspect = {};
+
   static String _key(String output, StartKind kind) => '$output:${kind.name}';
+  static String _videoKey(String output, String video) =>
+      '$output:seek@v:$video';
+  static String _segmentKey(String output, String segment) =>
+      '$output:seek@s:$segment';
 
-  /// 这种输出方式、这种起播已有的样本（旧的在前）。
-  List<int> samples(String output, StartKind kind) =>
-      List.unmodifiable(_samples[_key(output, kind)] ?? const <int>[]);
+  /// 一段的标识：视频 + A 点按 0.25 秒取整（A 点微调几十毫秒不算新的一段）。
+  static String segmentOf(String video, Duration a) =>
+      '$video#${(a.inMilliseconds / 250).round()}';
 
-  int count(String output, StartKind kind) => samples(output, kind).length;
-
-  /// 估计值（毫秒）：有实测值时按已有样本（不满 8 次也行）取中位数，没有时用默认值（E4）。
-  ///
-  /// 跳回还没有样本、同一输出方式的起播已有样本时，用起播的估计值作种子（FEAT-05 3.2）：
-  /// 两者都是"发命令到走起来"，比固定的 100ms 接近。两者都没有才用默认值。
-  int estimateMs(String output, StartKind kind) {
-    final s = samples(output, kind);
-    if (s.isEmpty) {
-      if (kind == StartKind.seek && count(output, StartKind.resume) > 0) {
-        return estimateMs(output, StartKind.resume);
-      }
-      return defaultMs;
+  /// 视频的短标识（路径的 FNV-1a 哈希），存进键里不会太长。
+  static String videoId(String path) {
+    var h = 0x811c9dc5;
+    for (final c in path.codeUnits) {
+      h ^= c;
+      h = (h * 0x01000193) & 0xffffffff;
     }
+    return h.toRadixString(16).padLeft(8, '0');
+  }
+
+  /// 这种输出方式、这种起播已有的样本（旧的在前）。跳回给了 [segment] / [video] 时是那一段 /
+  /// 那个视频的。
+  List<int> samples(
+    String output,
+    StartKind kind, {
+    String? video,
+    String? segment,
+  }) {
+    final key = kind == StartKind.seek && segment != null
+        ? _segmentKey(output, segment)
+        : kind == StartKind.seek && video != null
+        ? _videoKey(output, video)
+        : _key(output, kind);
+    return List.unmodifiable(_samples[key] ?? const <int>[]);
+  }
+
+  int count(String output, StartKind kind, {String? video, String? segment}) =>
+      samples(output, kind, video: video, segment: segment).length;
+
+  static int? _median(List<int>? s) {
+    if (s == null || s.isEmpty) return null;
     final sorted = List.of(s)..sort();
     final n = sorted.length;
     final m = n.isOdd
@@ -144,21 +181,106 @@ class StartLatencyModel {
     return m.round().clamp(0, maxMs);
   }
 
-  /// 记一次实测。超过 [maxMs] 的不计入，返回 false；负数（测量误差）当作 0。
-  bool record(String output, StartKind kind, int ms) {
+  /// 估计值（毫秒），有实测值时取中位数（不满 8 次也行，E4）。
+  ///
+  /// 跳回依次用：这一段的 → 这个视频其他段的 → 这种输出方式全部的（BUG-03 2.2）→ 起播的
+  /// （FEAT-05 3.2：两者都是"发命令到走起来"）→ 默认值。起播：这种输出方式的 → 默认值。
+  int estimateMs(
+    String output,
+    StartKind kind, {
+    String? video,
+    String? segment,
+  }) {
+    if (kind == StartKind.seek) {
+      return (segment != null
+              ? _median(_samples[_segmentKey(output, segment)])
+              : null) ??
+          (video != null
+              ? _median(_samples[_videoKey(output, video)])
+              : null) ??
+          _median(_samples[_key(output, StartKind.seek)]) ??
+          _median(_samples[_key(output, StartKind.resume)]) ??
+          defaultMs;
+    }
+    return _median(_samples[_key(output, kind)]) ?? defaultMs;
+  }
+
+  /// 记一次实测。负数（测量误差）当作 0；超过 [maxMs] 的不计入。跳回同时记进这一段、这个视频、
+  /// 全局三份。返回这一段（没给段时是全局）有没有记下。
+  ///
+  /// 离群（BUG-03 2.1）：某一份已经有 3 个以上样本、这次和中位数差得太多（[outlierMinMs] 或
+  /// 中位数的一半）时先不记；下一次又差不多是这个值（情况真的变了，例如切换清晰度），就把这
+  /// 一份换成这两次（AC-4）。只有一两个样本时先相信新值。
+  bool record(
+    String output,
+    StartKind kind,
+    int ms, {
+    String? video,
+    String? segment,
+  }) {
     if (ms > maxMs) return false;
-    final list = _samples.putIfAbsent(_key(output, kind), () => []);
-    list.add(ms < 0 ? 0 : ms);
+    final v = ms < 0 ? 0 : ms;
+    var ok = _add(_key(output, kind), v);
+    if (kind == StartKind.seek) {
+      if (video != null) {
+        _add(_videoKey(output, video), v);
+        _trim('$output:seek@v:', maxVideos);
+      }
+      if (segment != null) {
+        ok = _add(_segmentKey(output, segment), v);
+        _trim('$output:seek@s:', maxSegments);
+      }
+    }
+    return ok;
+  }
+
+  bool _add(String key, int v) {
+    final list = _samples.remove(key) ?? <int>[];
+    _samples[key] = list; // 放到最后：最近用过的
+    final med = list.length >= 3 ? _median(list)! : null;
+    if (med != null) {
+      final tol = (med ~/ 2) > outlierMinMs ? med ~/ 2 : outlierMinMs;
+      if ((v - med).abs() > tol) {
+        final s = _suspect[key];
+        final sTol = s == null
+            ? 0
+            : ((s ~/ 4) > outlierMinMs ? s ~/ 4 : outlierMinMs);
+        if (s != null && (v - s).abs() <= sTol) {
+          _suspect.remove(key);
+          list
+            ..clear()
+            ..addAll([s, v]);
+          return true;
+        }
+        _suspect[key] = v;
+        return false;
+      }
+    }
+    _suspect.remove(key);
+    list.add(v);
     while (list.length > window) {
       list.removeAt(0);
     }
     return true;
   }
 
+  /// 前缀是 [prefix] 的键超过 [max] 个时删最旧的。
+  void _trim(String prefix, int max) {
+    final keys = [
+      for (final k in _samples.keys)
+        if (k.startsWith(prefix)) k,
+    ];
+    for (var i = 0; i < keys.length - max; i++) {
+      _samples.remove(keys[i]);
+      _suspect.remove(keys[i]);
+    }
+  }
+
   Map<String, Object?> toJson() => {
     for (final e in _samples.entries) e.key: List.of(e.value),
   };
 
+  /// 旧版本存的（只有 `输出方式:种类`、上限 400ms）照样能读。
   factory StartLatencyModel.fromJson(Object? json) {
     final out = <String, List<int>>{};
     if (json is Map) {
@@ -263,25 +385,48 @@ class StartLatencyTracker extends ChangeNotifier {
     bluetoothDefaultMs: _bluetoothDefaultMs,
   );
 
-  Duration estimate(StartKind kind) =>
-      Duration(milliseconds: _model.estimateMs(_output, kind));
+  /// 正在播的视频（BUG-03 2.2：跳回延迟按"视频 + A 点"记）。界面打开视频时设。
+  String? _video;
+  set video(String? path) =>
+      _video = path == null ? null : StartLatencyModel.videoId(path);
+
+  String? _segment(Duration? a) => _video == null || a == null
+      ? null
+      : StartLatencyModel.segmentOf(_video!, a);
+
+  /// 估计值。跳回给了 [a]（这一段的 A 点）时按这一段、这个视频、全局的顺序取（BUG-03 2.2）。
+  Duration estimate(StartKind kind, {Duration? a}) => Duration(
+    milliseconds: _model.estimateMs(
+      _output,
+      kind,
+      video: _video,
+      segment: _segment(a),
+    ),
+  );
 
   int count(StartKind kind) => _model.count(_output, kind);
 
   /// 记一次实测，写一行日志：`start latency kind=… measured=…ms estimate=…ms`。
-  /// estimate 是这次起播用的估计值，next 是记上这次之后的估计值。
-  void record(StartKind kind, Duration measured) {
-    final used = _model.estimateMs(_output, kind);
-    final ms = measured.inMicroseconds / 1000;
-    final ok = _model.record(_output, kind, ms.round());
+  /// estimate 是这次起播用的估计值，next 是记上这次之后的估计值；跳回还写上属于哪一段
+  /// （BUG-03 AC-7，真机上收集分布用）。
+  void record(StartKind kind, Duration measured, {Duration? a}) {
+    final seg = kind == StartKind.seek ? _segment(a) : null;
+    int est() => _model.estimateMs(_output, kind, video: _video, segment: seg);
+    final used = est();
+    final ms = (measured.inMicroseconds / 1000).round();
+    final ok = _model.record(_output, kind, ms, video: _video, segment: seg);
     debugPrint(
-      'start latency kind=${kind.name} measured=${ms.round()}ms '
-      'estimate=${used}ms next=${_model.estimateMs(_output, kind)}ms '
-      'output=$_output n=${_model.count(_output, kind)}'
-      '${ok ? '' : ' (超过 ${StartLatencyModel.maxMs}ms，不计入)'}',
+      'start latency kind=${kind.name} measured=${ms}ms '
+      'estimate=${used}ms next=${est()}ms '
+      'output=$_output n=${_model.count(_output, kind, segment: seg)}'
+      '${seg == null ? '' : ' segment=$seg'}'
+      '${ok
+          ? ''
+          : ms > StartLatencyModel.maxMs
+          ? ' (超过 ${StartLatencyModel.maxMs}ms，不计入)'
+          : ' (和这一段差得太多，先不计入)'}',
     );
-    if (!ok) return;
     save?.call(_model);
-    notifyListeners();
+    if (ok) notifyListeners();
   }
 }

@@ -153,7 +153,8 @@ class PracticeEngine extends ChangeNotifier {
   bool _settling = false;
   Duration _settleTarget = Duration.zero;
   Duration _settleSince = Duration.zero;
-  static const Duration _settleTimeout = Duration(seconds: 1);
+  // 跳回延迟最长按 [StartLatencyModel.maxMs]（2 秒）量，原来 1 秒，跳回超过 1 秒就量不到（BUG-03 2.1）。
+  static const Duration _settleTimeout = Duration(milliseconds: 2500);
 
   // OPT-05：这次确认是哪种起播（null：用户拖动等，不量起播延迟）。
   StartKind? _settleKind;
@@ -199,7 +200,12 @@ class PracticeEngine extends ChangeNotifier {
     await player.play();
   }
 
-  static const Duration _nearEnd = Duration(seconds: 1);
+  // 离 B 点这么近时每帧精确查位置。至少比跳回延迟长一点，跳回延迟接近 1 秒时也来得及按时刻
+  // 安排跳转命令（BUG-03 2.1）。
+  Duration get _nearEnd {
+    final d = jumpLead + const Duration(milliseconds: 300);
+    return d > const Duration(seconds: 1) ? d : const Duration(seconds: 1);
+  }
 
   Duration _deadline = Duration.zero;
   Duration _countInterval = const Duration(seconds: 1);

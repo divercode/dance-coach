@@ -489,8 +489,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 这一遍开头的"一"还没响时不排下一次跳回（OPT-08 2.1）。
       engine.firstBeatPending = _metro.primePendingFor;
       // 起播延迟补偿（OPT-05）：按当前输出方式的估计值补偿，每次起播量一次记下来。
-      engine.startLatency = _latency.estimate;
-      engine.onStartLatency = _latency.record;
+      // 跳回延迟按"视频 + A 点"记（BUG-03 2.2）。
+      _latency.video = key;
+      engine.startLatency = (k) => _latency.estimate(k, a: engine.startPoint);
+      engine.onStartLatency = (k, d) =>
+          _latency.record(k, d, a: engine.startPoint);
       if (saved != null) {
         await engine.restore(
           a: saved.a,
