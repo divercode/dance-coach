@@ -18,14 +18,17 @@ List<int> loopSeg(
   StartLatencyTracker t,
   double a,
   int Function(int k) seekFor,
-  int loops,
-) {
+  int loops, {
+  double seg = 4,
+  int leadMs = 0,
+}) {
   final offs = <int>[];
   fakeAsync((async) {
     const grid = BeatGrid(bpm: 120);
     final s = o3.Sim(
       async,
       grid: grid,
+      leadMs: leadMs,
       config: PracticeConfig(
         countdownType: CountdownType.off,
         repeatCount: loops,
@@ -41,9 +44,9 @@ List<int> loopSeg(
     };
     s.engine
       ..setA(sec(a))
-      ..setB(sec(a + 4));
+      ..setB(sec(a + seg));
     s.engine.togglePlay();
-    s.run(sec((4.6 + 2.0) * loops + 2));
+    s.run(sec((seg + 0.6 + 2.0) * loops + 2));
     final arrivals = <int>[];
     var k = 1;
     for (final (at, to) in s.player.seekCalls.skip(1)) {
@@ -80,6 +83,7 @@ void expectFrom(List<int> offs, int from, {String what = ''}) {
 }
 
 void main() {
+  shortSegTests();
   group('AC-1 跳回 100～1000ms：第 2 次跳回起每遍偏差 ≤ 20ms', () {
     for (final seek in [100, 200, 300, 390, 420, 500, 600, 800, 1000]) {
       test('跳回 ${seek}ms', () {
@@ -230,5 +234,29 @@ void main() {
     expect(n.record(o, k, 500), isFalse);
     expect(n.record(o, k, 510), isTrue); // 连着两次差不多：情况变了
     expect(n.estimateMs(o, k), 505);
+  });
+}
+
+// UT-02：短一点的段。段比"跳回延迟 + 20ms"短时到 B 点再跳，"一"仍然跟着画面。
+void shortSegTests() {
+  group('UT-02 段长 1 / 2 秒、跳回 450 / 550ms、提前量 0 / 300ms', () {
+    for (final seg in [1.0, 2.0]) {
+      for (final seek in [450, 550]) {
+        for (final lead in [0, 300]) {
+          test('段长 $seg 秒、跳回 ${seek}ms、提前量 ${lead}ms', () {
+            final offs = loopSeg(
+              tracker(),
+              8,
+              (_) => seek,
+              6,
+              seg: seg,
+              leadMs: lead,
+            );
+            expect(offs.length, 5, reason: '$offs');
+            expectFrom(offs, 2);
+          });
+        }
+      }
+    }
   });
 }
