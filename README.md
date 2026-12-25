@@ -90,7 +90,7 @@ v0.2.0 已知问题里的"跳回时'八'到'一'变长""蓝牙报数晚""识别�
 | `lib/beat/mic_calibrate.dart` + `android/.../MicRecorder.kt` | 麦克风自动校准（FEAT-05）：在录音里找起音（1ms 能量包络）、按高低频分出参考声和节拍器、按参考声拟合拍子直线、算偏差的中位数和四分位距（纯逻辑，有合成录音的单元测试）；录音接口（原生端用 `AudioRecord` 的 `VOICE_RECOGNITION` 来源、关掉降噪 / 自动增益 / 回声消除，只录在内存里）。录音权限由 `MainActivity.kt` 的 `micPermission` 申请 |
 | `lib/bili/` | B 站解析和下载（流程参考 yt-dlp 的 bilibili 提取器：view 接口 → WBI 签名的 playurl → DASH 音视频流） |
 | `lib/native_bridge.dart` + `MainActivity.kt` | 安卓端用 MediaMuxer 合并音视频（不转码，不需要 ffmpeg）；接收分享过来的链接；声音输出设备列表（种类和名字，Android 13 起用媒体声音实际走的设备，插拔时推给 Dart）和系统输出延迟（`ClickPlayer.kt` 的 AudioTrack 时间戳推算，加上隐藏接口）（OPT-05、OPT-07、OPT-08）；申请录音权限（FEAT-05） |
-| `integration_test/perf_tc09_test.dart` + `perf_stats.dart`、`test_driver/integration_test.dart`、`tool/perf_tc09.sh` | 性能测试（OPT-06 TC-09）：在设备上自动打开视频、播放、播放中识别，"只播放"和"播放 + 识别"交替跑 N 轮，用 `FrameTiming` 统计最慢帧、p99、超过 50 / 100ms 的帧数和识别用时，输出汇总表（中位数 / 最大值和两者之差）。用法见"运行"里的"性能测试" |
+| `integration_test/perf_tc09_test.dart` + `perf_stats.dart`、`test_driver/integration_test.dart`、`tool/perf_tc09.sh` | 性能测试（OPT-06 TC-09）：在设备上自动打开视频、播放、播放中识别，"只播放"和"播放 + 识别"交替跑 N 轮（单双数轮换先后），用 `FrameTiming` 统计最慢帧、p99、超过 50 / 100ms 的帧占比、平均帧率和识别用时，输出汇总表（中位数 / 最差值、两者之差、每轮配对的差）。用法见"运行"里的"性能测试" |
 | `tool/bili_probe.dart` | 在电脑上调试 B 站解析：`dart run tool/bili_probe.dart <链接>` |
 | `tool/voice/` | 生成节拍器报数素材：`generate.sh` 用 espeak-ng 合成“一”～“八”，`process.dart` 去静音、按响度统一（固定目标响度 + 前瞻限幅，不削波）、测每个字的听感起点，写到 `assets/voice/`（真人录音也用它处理） |
 | `lib/skin/` | 界面风格：`skin.dart` 是三套配色、字体和主题，`skin_widgets.dart` 是各风格的背景、倒计时、按钮、标题和风格选择卡片 |
@@ -155,7 +155,7 @@ flutter build apk --release --split-per-abi
 
 ### 性能测试（播放时识别节拍，OPT-06 TC-09）
 
-模拟器和手机前后快慢差别很大（同一个包可能一会儿 13 秒、一会儿 25 秒），只测一两次不可靠。`tool/perf_tc09.sh` 在设备上自动跑：打开视频 → 从头播放 → 统计 15 秒（"只播放"，基线）；再从头播放 → 打开"练习设置"点"自动识别"→ 确认 → 关掉面板，统计到识别出结果（"播放 + 识别"）。两种交替跑 N 轮（默认 5），全部按按钮的提示文字找按钮，不依赖屏幕坐标。
+模拟器和手机前后快慢差别很大（同一个包可能一会儿 13 秒、一会儿 25 秒），只测一两次不可靠。`tool/perf_tc09.sh` 在设备上自动跑：打开视频 → 从头播放 → 统计 15 秒（"只播放"，基线）；再从头播放 → 打开"练习设置"点"自动识别"→ 确认 → 关掉面板，统计到识别出结果（"播放 + 识别"）。两种交替跑 N 轮（默认 5）：设备往往越跑越慢，所以单数轮先"只播放"、双数轮先"播放 + 识别"，抵消先后顺序的影响。全部按按钮的提示文字找按钮，不依赖屏幕坐标。
 
 在仓库根目录用 Git Bash 跑（`flutter`、`adb` 要在 PATH 里，设备只能是模拟器或测试机：会覆盖安装 profile 包）：
 
@@ -165,7 +165,7 @@ tool/perf_tc09.sh <视频> [轮数，默认 5] [设备号]
 
 `<视频>` 可以是电脑上的 mp4（会推到设备上），也可以是设备上的路径（`/sdcard/...`）。脚本把视频复制进 App 自己的目录（App 没有读存储卡的权限），构建 `integration_test/perf_tc09_test.dart` 的 profile 包，用 `flutter drive` 跑。每轮约 1 分钟，5 轮约 10 分钟。
 
-结果：终端打印每一次的数据（`PERF base#1 …`、`PERF detect#1 …`）和汇总表，同时写到 `build/perf/tc-09-<时间>.json`（每次的明细）和 `.md`（汇总表）。汇总表每项给中位数和最大值，最后一列是"播放 + 识别"减"只播放"的中位数之差。帧时间是 `FrameTiming.totalSpan`（从 vsync 到画完）。开始播放后先等 3 秒再统计，`PERF_BASE_SECONDS` 可以改基线统计多久。
+结果：终端打印每一次的数据（`PERF base#1 …`、`PERF detect#1 …`）和汇总表，同时写到 `build/perf/tc-09-<时间>.json`（每次的明细）和 `.md`（汇总表）。汇总表有最慢一帧、p99 帧、超过 50 / 100ms 的帧**占总帧数的百分比**（两种情况统计的时长不同，不能直接比帧数）、平均帧率和识别用时；每项给中位数和最差值，"差（中位数）"是两种情况中位数之差，"每轮配对的差"是同一轮里识别减基线、再取中位数和范围，范围跨过 0 时表里直接写"看不出差别"。帧时间是 `FrameTiming.totalSpan`（从 vsync 到画完）。开始播放后先等 3 秒再统计，`PERF_BASE_SECONDS` 可以改基线统计多久。
 
 注意：要用 profile 包（脚本已经是），debug 包的帧时间没有意义；跑完 App 留在设备上（`--keep-app-running`），下次再跑不用重新识别。
 

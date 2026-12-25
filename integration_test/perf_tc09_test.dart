@@ -26,7 +26,10 @@ import 'perf_stats.dart';
 const int kRuns = int.fromEnvironment('PERF_RUNS', defaultValue: 5);
 
 /// "只播放"统计多少秒。默认和模拟器上播放中识别的用时差不多。
-const int kBaseSeconds = int.fromEnvironment('PERF_BASE_SECONDS', defaultValue: 15);
+const int kBaseSeconds = int.fromEnvironment(
+  'PERF_BASE_SECONDS',
+  defaultValue: 15,
+);
 
 /// 要测的视频（设备上的路径）。不给就用 App 上次打开的视频。
 const String kVideo = String.fromEnvironment('PERF_VIDEO');
@@ -46,17 +49,24 @@ Future<void> main() async {
     try {
       if (kVideo.isNotEmpty) await Store.setLastVideoPath(kVideo);
       await app.main();
-      await _waitFor(tester, find.byTooltip('练习设置'), const Duration(seconds: 30));
+      await _waitFor(
+        tester,
+        find.byTooltip('练习设置'),
+        const Duration(seconds: 30),
+      );
       await _sleep(tester, const Duration(seconds: 6)); // 视频载入
       await _waitDetectIdle(tester);
 
       for (var i = 1; i <= kRuns; i++) {
-        final base = await _runBase(tester, rec, i);
-        print('PERF ${base.line()}');
-        runs.add(base);
-        final det = await _runDetect(tester, rec, detect, i);
-        print('PERF ${det.line()}');
-        runs.add(det);
+        // 设备越跑越慢：单数轮先基线、双数轮先识别，抵消先后顺序带来的偏差。
+        final order = i.isOdd ? ['base', 'detect'] : ['detect', 'base'];
+        for (final kind in order) {
+          final run = kind == 'base'
+              ? await _runBase(tester, rec, i)
+              : await _runDetect(tester, rec, detect, i);
+          print('PERF ${run.line()}');
+          runs.add(run);
+        }
       }
     } finally {
       rec.detach();
@@ -85,6 +95,7 @@ Future<PerfRun> _runBase(WidgetTester tester, _FrameRecorder rec, int i) async {
     kind: 'base',
     index: i,
     frameMs: f.total,
+    windowMs: f.windowMs,
     buildMaxMs: f.buildMax,
     rasterMaxMs: f.rasterMax,
   );
@@ -129,6 +140,7 @@ Future<PerfRun> _runDetect(
     kind: 'detect',
     index: i,
     frameMs: f.total,
+    windowMs: f.windowMs,
     buildMaxMs: f.buildMax,
     rasterMaxMs: f.rasterMax,
     detectMs: sw.elapsedMilliseconds,
@@ -141,9 +153,7 @@ Future<void> _startFromBeginning(WidgetTester tester) async {
   final fromStart = find.byTooltip('从头播放');
   await _tap(
     tester,
-    fromStart.evaluate().isNotEmpty
-        ? fromStart
-        : find.byTooltip('从 A 点重来'),
+    fromStart.evaluate().isNotEmpty ? fromStart : find.byTooltip('从 A 点重来'),
   );
   await _waitFor(tester, find.byTooltip('暂停'), const Duration(seconds: 15));
   await _sleep(tester, kWarmup);
@@ -189,8 +199,15 @@ Future<void> _waitFor(WidgetTester tester, Finder f, Duration timeout) async {
   final sw = Stopwatch()..start();
   while (f.evaluate().isEmpty) {
     if (sw.elapsed > timeout) {
-      final tips = find.byType(Tooltip).evaluate().map((e) => (e.widget as Tooltip).message);
-      final texts = find.byType(Text).evaluate().map((e) => (e.widget as Text).data).take(30);
+      final tips = find
+          .byType(Tooltip)
+          .evaluate()
+          .map((e) => (e.widget as Tooltip).message);
+      final texts = find
+          .byType(Text)
+          .evaluate()
+          .map((e) => (e.widget as Text).data)
+          .take(30);
       throw TimeoutException('等不到 $f；界面上的提示：$tips；文字：$texts', timeout);
     }
     await _sleep(tester, const Duration(milliseconds: 200));
@@ -215,9 +232,10 @@ class _FrameRecorder {
 
   void stop() => _to = Timeline.now;
 
-  Future<({List<double> total, double buildMax, double rasterMax})> collect(
-    WidgetTester tester,
-  ) async {
+  Future<
+    ({List<double> total, double windowMs, double buildMax, double rasterMax})
+  >
+  collect(WidgetTester tester) async {
     await _sleep(tester, const Duration(milliseconds: 1500));
     final inWin = _all.where((t) {
       final v = t.timestampInMicroseconds(FramePhase.vsyncStart);
@@ -227,6 +245,7 @@ class _FrameRecorder {
     double maxOf(Iterable<double> xs) => xs.fold(0, (a, b) => a > b ? a : b);
     return (
       total: [for (final t in inWin) ms(t.totalSpan)],
+      windowMs: (_to! - _from!) / 1000,
       buildMax: maxOf(inWin.map((t) => ms(t.buildDuration))),
       rasterMax: maxOf(inWin.map((t) => ms(t.rasterDuration))),
     );
@@ -246,7 +265,8 @@ class _DetectWatcher {
         final hit = _done.firstMatch(m);
         if (hit != null && !(_c?.isCompleted ?? true)) {
           _c!.complete(int.parse(hit[1]!));
-        } else if (m.contains('beat detect failed') && !(_c?.isCompleted ?? true)) {
+        } else if (m.contains('beat detect failed') &&
+            !(_c?.isCompleted ?? true)) {
           _c!.completeError(StateError(m));
         }
       }
