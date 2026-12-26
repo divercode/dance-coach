@@ -515,8 +515,14 @@ class _PlayerScreenState extends State<PlayerScreen>
         engine.phase == PracticePhase.countdown ||
         engine.phase == PracticePhase.resting;
     _jump(() {
-      // 倒计时、休息快完时视频可能已经提前起播了，先停好，不然重来以后视频会停着不走。
-      if (waiting) engine.stop();
+      if (waiting) {
+        // 倒计时、休息快完时视频可能已经提前起播了，先停好，不然重来以后视频会停着不走。
+        engine.stop();
+      } else {
+        // 快到 B 点时引擎已经排好了跳回，重来时不会取消，节拍器会照着那个旧的时刻等，漏念第一拍。
+        // 换练习设置会取消；这里设置没变，只是借它取消。
+        engine.updateConfig(engine.config);
+      }
       return engine.restart();
     });
   }
