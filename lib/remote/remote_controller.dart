@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -55,10 +56,24 @@ class RemoteController {
   @visibleForTesting
   static Duration Function()? debugClock;
 
-  // 不用 KeyEvent.timeStamp：安卓引擎填的是毫秒，Dart 端当微秒读，差一千倍。
   static final _watch = Stopwatch()..start();
 
-  static Duration _now() => debugClock?.call() ?? _watch.elapsed;
+  /// 算连按、去重用的时刻。用系统记的按下时间，不用收到的时间：起播会卡住界面，后面的按键处理时已经晚了，
+  /// 同一次按键的两个键码会算成两下，连按两下会算成各按一下。没有按下时间时才用收到的时间。
+  static Duration _pressedAt(int? uptimeMs) {
+    final clock = debugClock;
+    if (clock != null) return clock();
+    return uptimeMs != null && uptimeMs > 0
+        ? Duration(milliseconds: uptimeMs)
+        : _watch.elapsed;
+  }
+
+  /// 安卓引擎把毫秒数（KeyEvent.getEventTime）原样填进 timeStamp，Dart 端当微秒读：这里的微秒数其实是
+  /// 毫秒数，和 [RemoteNativeKey.uptimeMs] 同一个时钟。升级 Flutter 时要核对还是不是这样。
+  static int? _uptimeMs(KeyEvent event) =>
+      defaultTargetPlatform == TargetPlatform.android
+      ? event.timeStamp.inMicroseconds
+      : null;
 
   final _logic = RemoteKeyLogic();
   bool _attached = false;
@@ -75,7 +90,7 @@ class RemoteController {
     // 开关弹窗、换页面、输入框得到和失去焦点，焦点都会变：顺便重算要不要拦音量键。
     FocusManager.instance.addListener(sync);
     settings.addListener(sync);
-    RemoteNative.listen(this, _onNative);
+    RemoteNative.listen(this, _onNative, onRegain: _onRegain);
     settings.load().then((_) => sync());
   }
 
@@ -99,11 +114,20 @@ class RemoteController {
   /// 要手动调一次，否则面板开着时外接音量键没有反应、也不调音量。
   void sync() {
     if (!_attached || !settings.loaded) return;
+    // 上面叠着另一个播放页时由它说了算，这里再说一次“别拦”会盖掉它的。
+    if (!RemoteNative.isReceiver(this)) return;
     final active = _trial != null || _responding;
     final next = (active: active, volumeKeys: active && settings.volumeKeys);
     if (next == _sent) return;
     _sent = next;
     RemoteNative.setIntercept(active: next.active, volumeKeys: next.volumeKeys);
+  }
+
+  /// 叠在上面的播放页关了，按键又归这里收。安卓端留着的是它说的状态，要重新说一次。
+  void _onRegain() {
+    _sent = null;
+    // 正在它的 dispose 里，等这一帧收拾完再问 canRespond。
+    scheduleMicrotask(sync);
   }
 
   /// 进入“按一下试试”：收到的键交给 [onKey]，不触发动作，不认识的键也吃掉。返回键照常返回。
@@ -127,9 +151,15 @@ class RemoteController {
     switch (event) {
       case KeyDownEvent():
         // 引擎补发的按下（用来对齐键盘状态）不是用户刚按的。
-        consumed = !event.synthesized && _down(event.logicalKey, id: id);
+        consumed =
+            !event.synthesized &&
+            _down(event.logicalKey, id: id, uptimeMs: _uptimeMs(event));
       case KeyRepeatEvent():
-        consumed = _logic.repeat(id);
+        // 按住回车关掉弹窗后手还没松：按下不是这里吃的，重复也不能放给页面上有焦点的按钮。
+        consumed =
+            _logic.repeat(id) ||
+            ((_trial != null || _responding) &&
+                remoteActionFor(event.logicalKey) != null);
       case KeyUpEvent():
         consumed = _logic.up(id);
       default:
@@ -140,7 +170,12 @@ class RemoteController {
 
   void _onNative(RemoteNativeKey event) {
     if (!_attached) return;
-    _down(event.key, source: RemoteKeySource.native, external: event.external);
+    _down(
+      event.key,
+      source: RemoteKeySource.native,
+      external: event.external,
+      uptimeMs: event.uptimeMs,
+    );
     // 状态刚变、安卓端还没收到停止的消息时会多拦一下，这里顺便对齐。
     sync();
   }
@@ -153,11 +188,12 @@ class RemoteController {
     Object? id,
     RemoteKeySource source = RemoteKeySource.flutter,
     bool? external = true,
+    int? uptimeMs,
   }) {
     final trial = _trial;
     final press = _logic.down(
       key,
-      at: _now(),
+      at: _pressedAt(uptimeMs),
       id: id,
       source: source,
       respond: trial == null && _responding,

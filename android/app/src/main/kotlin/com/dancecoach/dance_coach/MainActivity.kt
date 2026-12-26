@@ -81,6 +81,11 @@ class MainActivity : FlutterActivity() {
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean = remoteKeys.onKey(event) || super.dispatchKeyEvent(event)
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) remoteKeys.takeFocus(this)
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         remoteKeys.detach()
         super.cleanUpFlutterEngine(flutterEngine)

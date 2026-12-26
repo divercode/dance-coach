@@ -42,6 +42,8 @@ final _actions = <LogicalKeyboardKey, RemoteAction>{
   LogicalKeyboardKey.keyB: RemoteAction.restart,
   LogicalKeyboardKey.period: RemoteAction.restart,
   LogicalKeyboardKey.home: RemoteAction.restart,
+  // 有的翻页笔的放映键轮流发 F5 和 Esc（开始、结束放映），不认 Esc 的话隔一下就没反应。
+  LogicalKeyboardKey.escape: RemoteAction.restart,
 };
 
 /// 手机、耳机上也有的键。只有安卓端能分清是不是外接设备按的，它确认过的才会从
@@ -160,8 +162,9 @@ class RemotePress {
 class RemoteKeyLogic {
   static const doubleTapWindow = Duration(milliseconds: 450);
 
-  /// 比人连按两下的最短间隔（约 100ms）短得多，不会误伤真的连按。
-  static const duplicateWindow = Duration(milliseconds: 60);
+  /// 要比人连按两下的最短间隔（约 100ms）短，才不会误伤真的连按；
+  /// 又不能太短，蓝牙自拍器的两个键码可能隔几十毫秒才到。
+  static const duplicateWindow = Duration(milliseconds: 80);
 
   /// 吃掉了按下、还没抬起的键。
   final _held = <Object>{};
@@ -177,7 +180,7 @@ class RemoteKeyLogic {
   })?
   _last;
 
-  /// 按下。[at] 是单调的时间；[id] 是物理按键，用来和重复、抬起配对，安卓端转来的只有按下，不用给。
+  /// 按下。[at] 是按下的时刻，单调的时间；[id] 是物理按键，用来和重复、抬起配对，安卓端转来的只有按下，不用给。
   /// [respond] 为 false 时只放行。[takeAll]（按一下试试）时除返回键和手机自带的键外都吃掉。
   RemotePress down(
     LogicalKeyboardKey key, {
@@ -247,8 +250,7 @@ class RemoteKeyLogic {
     _last = null;
   }
 
-  static bool _within(Duration from, Duration to, Duration window) {
-    final d = to - from;
-    return d >= Duration.zero && d <= window;
-  }
+  /// 不管先后：两条路互不等待，先按下的可能后送到。
+  static bool _within(Duration a, Duration b, Duration window) =>
+      (b - a).abs() <= window;
 }

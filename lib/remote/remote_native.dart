@@ -6,12 +6,15 @@ import 'remote_keys.dart';
 
 /// 安卓端拦下来的一次按下。
 class RemoteNativeKey {
-  const RemoteNativeKey(this.key, {this.external});
+  const RemoteNativeKey(this.key, {this.external, this.uptimeMs});
 
   final LogicalKeyboardKey key;
 
   /// 是不是外接设备按的；Android 10 以下分不清，为 null。
   final bool? external;
+
+  /// 按下的时刻：开机后的毫秒数（安卓的 KeyEvent.getEventTime）。
+  final int? uptimeMs;
 }
 
 /// 和安卓端 RemoteKeys.kt 通信。只管音量键、拍照键，其他键走 Flutter 自己的按键事件。
@@ -46,34 +49,56 @@ class RemoteNative {
     }
   }
 
-  static Object? _owner;
-  static void Function(RemoteNativeKey key)? _onKey;
+  /// 后来的排在后面，只有最后一个收得到按键。
+  static final _receivers =
+      <
+        ({
+          Object owner,
+          void Function(RemoteNativeKey key) onKey,
+          void Function() onRegain,
+        })
+      >[];
 
-  /// 开始接收按键。同一时间只有一个接收者，后来的顶替先来的。
-  static void listen(Object owner, void Function(RemoteNativeKey key) onKey) {
-    _owner = owner;
-    _onKey = onKey;
+  /// 开始接收按键。同一时间只有一个接收者，后来的顶替先来的；后来的不收了，再还给先来的，
+  /// 这时调用 [onRegain]（可能正在后来那个页面的 dispose 里）。
+  static void listen(
+    Object owner,
+    void Function(RemoteNativeKey key) onKey, {
+    required void Function() onRegain,
+  }) {
+    _receivers.add((owner: owner, onKey: onKey, onRegain: onRegain));
     // 处理函数设上以后不再去掉：去掉后引擎会把没人收的按键存着，等下次有人收时补发，变成凭空多按一下。
     _ch.setMethodCallHandler((call) async {
       if (call.method != 'key') return null;
-      final onKey = _onKey;
-      if (onKey == null) return false; // 告诉安卓端没人要，别再拦了
+      final receiver = _receivers.lastOrNull;
+      if (receiver == null) return false; // 告诉安卓端没人要，别再拦了
       final args = call.arguments;
       if (args is! Map) return true;
       final code = args['keyCode'];
       final key = code is int ? remoteKeyFromAndroid(code) : null;
       if (key != null) {
-        onKey(RemoteNativeKey(key, external: args['external'] as bool?));
+        receiver.onKey(
+          RemoteNativeKey(
+            key,
+            external: args['external'] as bool?,
+            uptimeMs: args['time'] as int?,
+          ),
+        );
       }
       return true;
     });
   }
 
-  /// 不再接收。返回 false 表示已经被别的接收者顶替，这时不能去停安卓端的拦截。
+  /// 现在按键是不是归 [owner] 收。
+  static bool isReceiver(Object owner) =>
+      identical(_receivers.lastOrNull?.owner, owner);
+
+  /// 不再接收。返回 false 表示还有别的接收者，这时不能去停安卓端的拦截。
   static bool unlisten(Object owner) {
-    if (!identical(_owner, owner)) return false;
-    _owner = null;
-    _onKey = null;
-    return true;
+    final wasReceiver = isReceiver(owner);
+    _receivers.removeWhere((r) => identical(r.owner, owner));
+    if (_receivers.isEmpty) return true;
+    if (wasReceiver) _receivers.last.onRegain();
+    return false;
   }
 }

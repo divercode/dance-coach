@@ -14,7 +14,8 @@ Future<void> showRemotePanel(BuildContext context, RemoteController remote) {
     showDragHandle: true,
     builder: (context) => DraggableScrollableSheet(
       expand: false,
-      initialChildSize: 0.7,
+      // 横屏时七成高只够放开头的说明，试键的结果在屏幕外，按了看不到反应。
+      initialChildSize: MediaQuery.sizeOf(context).height < 480 ? 0.92 : 0.7,
       maxChildSize: 0.92,
       builder: (context, scroll) => PrimaryScrollController(
         controller: scroll,
@@ -134,7 +135,7 @@ class _RemotePanelState extends State<RemotePanel> {
                   effect: '从 A 点重新开始；没设 A、B 就从视频开头。',
                   keys:
                       '上面那些键快速连按两下；翻页笔的放映键、黑屏键；'
-                      '键盘的 F5、B、句点、Home',
+                      '键盘的 F5、B、句点、Home、Esc',
                 ),
                 const _ActionRow(
                   action: RemoteAction.next,

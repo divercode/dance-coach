@@ -1,5 +1,6 @@
 package com.dancecoach.dance_coach
 
+import android.app.Activity
 import android.content.Context
 import android.hardware.usb.UsbConstants
 import android.hardware.usb.UsbManager
@@ -9,6 +10,8 @@ import android.os.Build
 import android.util.Log
 import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.View
+import io.flutter.embedding.android.FlutterActivity
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 
@@ -17,7 +20,7 @@ private const val TAG = "DanceCoach"
 /**
  * FEAT-08 免手遥控：外接设备（自拍器、翻页笔、键盘）的音量键、拍照键。
  *
- * 只管这几个键，因为只有这里能看出按键来自哪个设备；其他键 Flutter 自己收得到。
+ * 只管这几个键，因为只有这里能看出按键来自哪个设备；其他键 Flutter 自己收得到（要先 [takeFocus]）。
  * Dart 端说“开始拦”（播放页在最前面、没有弹窗）时才拦，拦下的键不再调音量，通知 Dart 端去做动作。
  * 在后台时系统不会把按键发给我们，onPause 不用处理。
  */
@@ -59,6 +62,19 @@ class RemoteKeys(private val context: Context) {
         held.clear()
     }
 
+    /**
+     * 窗口得到焦点时调用：把 View 焦点交给 Flutter 的画面，外接键盘的按键才送得到它。
+     *
+     * 用手指操作时系统不自动分配焦点，冷启动后谁都没有：第一下回车、方向键被系统拿去分配焦点，
+     * F5、媒体键按几次都收不到。切到后台、选完视频再回来也一样：Flutter 在 onStop 里把画面藏起来，焦点就丢了。
+     */
+    fun takeFocus(activity: Activity) {
+        val view = activity.findViewById<View>(FlutterActivity.FLUTTER_VIEW_ID) ?: return
+        // 按过外接键盘后，系统会给有焦点的 View 画一圈绿框，这里就是屏幕四周。
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) view.defaultFocusHighlightEnabled = false
+        if (activity.currentFocus == null) view.requestFocus()
+    }
+
     /** Activity 的 dispatchKeyEvent 先问这里；返回 true 表示拦下了。 */
     fun onKey(event: KeyEvent): Boolean {
         when (event.keyCode) {
@@ -98,6 +114,7 @@ class RemoteKeys(private val context: Context) {
         val args = mapOf(
             "keyCode" to event.keyCode,
             "external" to if (externalSupported) true else null,
+            "time" to event.eventTime, // 按下的时间，和 Flutter 收到的按键事件同一个时钟
         )
         channel?.invokeMethod("key", args, object : MethodChannel.Result {
             override fun success(result: Any?) {

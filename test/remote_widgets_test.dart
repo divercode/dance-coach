@@ -1,3 +1,6 @@
+import 'dart:io' show sleep;
+import 'dart:ui' as ui;
+
 import 'package:dance_coach/remote/remote_controller.dart';
 import 'package:dance_coach/remote/remote_flash.dart';
 import 'package:dance_coach/remote/remote_keys.dart';
@@ -53,17 +56,54 @@ void main() {
   });
 
   /// 安卓端拦下音量键、拍照键后发来的通知，返回 Dart 端的答复。
-  Future<Object?> nativeKey(int keyCode, {bool? external = true}) async {
+  /// [uptimeMs]：安卓记的按下时间，开机后的毫秒数。
+  Future<Object?> nativeKey(
+    int keyCode, {
+    bool? external = true,
+    int? uptimeMs,
+  }) async {
     const codec = StandardMethodCodec();
     Object? reply;
     await messenger.handlePlatformMessage(
       channel.name,
       codec.encodeMethodCall(
-        MethodCall('key', {'keyCode': keyCode, 'external': external}),
+        MethodCall('key', {
+          'keyCode': keyCode,
+          'external': external,
+          'time': uptimeMs,
+        }),
       ),
       (data) => reply = codec.decodeEnvelope(data!),
     );
     return reply;
+  }
+
+  /// 照安卓引擎的样子按一下回车，带上按下的时间：引擎把毫秒数填进单位是微秒的字段里。
+  /// sendKeyEvent 发的时间固定是 0，测不了这个。
+  Future<void> enterAt(WidgetTester tester, int uptimeMs) async {
+    for (final down in [true, false]) {
+      tester.binding.platformDispatcher.onKeyData!(
+        ui.KeyData(
+          type: down ? ui.KeyEventType.down : ui.KeyEventType.up,
+          physical: PhysicalKeyboardKey.enter.usbHidUsage,
+          logical: LogicalKeyboardKey.enter.keyId,
+          timeStamp: Duration(microseconds: uptimeMs),
+          character: null,
+          synthesized: false,
+        ),
+      );
+      // 引擎还会发一份旧格式的，框架收到它才把按键派发出去。
+      await messenger.handlePlatformMessage(
+        SystemChannels.keyEvent.name,
+        SystemChannels.keyEvent.codec.encodeMessage({
+          'type': down ? 'keydown' : 'keyup',
+          'keymap': 'android',
+          'keyCode': 66,
+          'scanCode': 28,
+        }),
+        (_) {},
+      );
+    }
   }
 
   Future<_PageState> open(WidgetTester tester) async {
@@ -151,6 +191,50 @@ void main() {
     });
   });
 
+  group('界面卡住、按键晚处理时，按真正按下的时间算', () {
+    setUp(() => RemoteController.debugClock = null);
+
+    testWidgets('按一下发两个键码，做第一个的动作卡了 120ms：仍然只算一次', (tester) async {
+      final page = await open(tester);
+      page.stall = const Duration(milliseconds: 120);
+      await nativeKey(24, uptimeMs: 100000);
+      await enterAt(tester, 100005);
+      expect(page.actions, [RemoteAction.playPause]);
+      // 先收到回车、后收到音量加也一样。
+      page.actions.clear();
+      await enterAt(tester, 200000);
+      await nativeKey(24, uptimeMs: 200005);
+      expect(page.actions, [RemoteAction.playPause]);
+    });
+
+    testWidgets('隔 400ms 连按两下，第二下晚处理 100ms：仍然是从头再来', (tester) async {
+      final page = await open(tester);
+      page.stall = const Duration(milliseconds: 500);
+      await nativeKey(24, uptimeMs: 100000);
+      await nativeKey(24, uptimeMs: 100400);
+      expect(page.actions, [RemoteAction.playPause, RemoteAction.restart]);
+    });
+
+    testWidgets('隔 600ms 按两下，挤在一起处理：是两次播放 / 暂停', (tester) async {
+      final page = await open(tester);
+      await enterAt(tester, 100000);
+      await enterAt(tester, 100600);
+      expect(page.actions, [RemoteAction.playPause, RemoteAction.playPause]);
+      await enterAt(tester, 100900);
+      expect(page.actions.last, RemoteAction.restart);
+    });
+
+    testWidgets('没带时间的按键用收到的时间', (tester) async {
+      final page = await open(tester);
+      await nativeKey(24);
+      await nativeKey(24);
+      expect(page.actions, [RemoteAction.playPause, RemoteAction.restart]);
+      sleep(const Duration(milliseconds: 460));
+      await nativeKey(24);
+      expect(page.actions.last, RemoteAction.playPause);
+    });
+  });
+
   group('UT-05 什么时候不响应', () {
     const on = (active: true, volumeKeys: true);
     const off = (active: false, volumeKeys: false);
@@ -185,6 +269,31 @@ void main() {
       expect(intercepts, [on, off, on]);
       await press(tester, LogicalKeyboardKey.enter);
       expect(page.actions, [RemoteAction.playPause]);
+    });
+
+    testWidgets('按住回车关掉对话框，手还没松：重复事件不会点到页面上的按钮', (tester) async {
+      final page = await open(tester);
+      showDialog<void>(
+        context: page.context,
+        builder: (context) => TextButton(
+          autofocus: true,
+          onPressed: () => Navigator.pop(context),
+          child: const Text('好'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.sendKeyDownEvent(LogicalKeyboardKey.enter);
+      await tester.pumpAndSettle();
+      expect(find.text('好'), findsNothing);
+      expect(page.buttonFocus.hasPrimaryFocus, isTrue);
+      expect(await tester.sendKeyRepeatEvent(LogicalKeyboardKey.enter), isTrue);
+      expect(page.taps, 0);
+      expect(page.actions, isEmpty);
+      // 按下不是我们吃掉的，抬起要放行。
+      expect(await tester.sendKeyUpEvent(LogicalKeyboardKey.enter), isFalse);
+      await press(tester, LogicalKeyboardKey.enter);
+      expect(page.actions, [RemoteAction.playPause]);
+      expect(page.taps, 0);
     });
 
     testWidgets('底部面板打开时不响应', (tester) async {
@@ -254,6 +363,58 @@ void main() {
       await nativeKey(24);
       expect(page.actions, [RemoteAction.playPause]);
       expect(old.actions, isEmpty);
+    });
+  });
+
+  group('两个播放页叠着', () {
+    const on = (active: true, volumeKeys: true);
+    const off = (active: false, volumeKeys: false);
+
+    /// 在 [below] 上面再打开一页。
+    Future<_PageState> pushAbove(WidgetTester tester, _PageState below) async {
+      Navigator.of(
+        below.context,
+      ).push(MaterialPageRoute<void>(builder: (_) => const _Page()));
+      await tester.pumpAndSettle();
+      final above = tester.state<_PageState>(find.byType(_Page));
+      expect(above, isNot(same(below)));
+      return above;
+    }
+
+    testWidgets('上面那页收遥控，返回后还给下面那页', (tester) async {
+      final below = await open(tester);
+      final above = await pushAbove(tester, below);
+      expect(intercepts.last, on);
+      await nativeKey(24);
+      expect(above.actions, [RemoteAction.playPause]);
+
+      // 上面那页开关弹窗，被盖住的那页不来抢。
+      showDialog<void>(
+        context: above.context,
+        builder: (_) => const AlertDialog(),
+      );
+      await tester.pumpAndSettle();
+      expect(intercepts.last, off);
+      Navigator.pop(above.context);
+      await tester.pumpAndSettle();
+      expect(intercepts.last, on);
+
+      Navigator.pop(above.context);
+      await tester.pumpAndSettle();
+      expect(tester.state<_PageState>(find.byType(_Page)), same(below));
+      expect(intercepts.last, on);
+      now += const Duration(seconds: 1);
+      expect(await nativeKey(24), isTrue);
+      expect(below.actions, [RemoteAction.playPause]);
+      expect(above.actions, hasLength(1));
+    });
+
+    testWidgets('两页一起关掉：停止拦截', (tester) async {
+      await pushAbove(tester, await open(tester));
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      expect(intercepts.last, off);
+      expect(await nativeKey(24), isFalse);
     });
   });
 
@@ -444,6 +605,35 @@ void main() {
       expect(find.textContaining('打开下面的开关'), findsOneWidget);
     });
 
+    testWidgets('横屏、字体 1.3 倍：不滚动就能看到键名和动作', (tester) async {
+      tester.view.physicalSize = const Size(640, 360);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.textScaleFactorTestValue = 1.3;
+      addTearDown(tester.view.reset);
+      addTearDown(tester.platformDispatcher.clearAllTestValues);
+      for (final skin in Skin.all) {
+        final skins = SkinController()..value = skin;
+        await tester.pumpWidget(
+          SkinScope(
+            controller: skins,
+            child: MaterialApp(theme: skin.toTheme(), home: const _Page()),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final page = tester.state<_PageState>(find.byType(_Page));
+        showRemotePanel(page.context, page.remote);
+        await tester.pumpAndSettle();
+        await press(tester, LogicalKeyboardKey.enter);
+        expect(
+          tester.getRect(_trialText('播放 / 暂停')).bottom,
+          lessThan(360),
+          reason: '${skin.id}',
+        );
+        await tester.pumpWidget(const SizedBox());
+        skins.dispose();
+      }
+    });
+
     testWidgets('360 宽、字体 1.3 倍，四种皮肤都不溢出，能滚到底', (tester) async {
       tester.view.physicalSize = const Size(360, 640);
       tester.view.devicePixelRatio = 1;
@@ -580,7 +770,10 @@ class _PageState extends State<_Page> {
   late final RemoteController remote = RemoteController(
     canRespond: () =>
         mounted && !busy && (ModalRoute.of(context)?.isCurrent ?? true),
-    onAction: actions.add,
+    onAction: (action) {
+      actions.add(action);
+      sleep(stall);
+    },
     onFirstKey: () => hints++,
   );
   final flash = RemoteFlashController();
@@ -588,6 +781,9 @@ class _PageState extends State<_Page> {
   final actions = <RemoteAction>[];
   int taps = 0;
   int hints = 0;
+
+  /// 做动作时界面卡住多久。
+  Duration stall = Duration.zero;
 
   /// 相当于跟拍面板开着：不是弹窗，焦点也不变。
   bool busy = false;

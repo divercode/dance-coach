@@ -6,7 +6,7 @@
 | 优先级 | 中高 |
 | 状态 | 开发中，分支 `feat/feat08-remote-keys` |
 | 来源 | 同类 App 评价 + 走查（见[产品规划 v0.4.0](产品规划-v0.4.0-站在两三米外也能顺手练.md)），2026-12-26 |
-| 涉及代码 | 新增 `lib/remote/remote_keys.dart`、`lib/remote/remote_settings.dart`、`android/.../RemoteKeys.kt`；`MainActivity.kt`（`dispatchKeyEvent` 一行委托）、`AndroidManifest.xml`、`lib/ui/player_screen.dart`、`lib/ui/settings_sheet.dart`（一个入口） |
+| 涉及代码 | 新增 `lib/remote/remote_keys.dart`、`lib/remote/remote_settings.dart`、`android/.../RemoteKeys.kt`；`MainActivity.kt`（`dispatchKeyEvent`、`onWindowFocusChanged` 只加委托）、`AndroidManifest.xml`、`lib/ui/player_screen.dart`、`lib/ui/settings_sheet.dart`（一个入口） |
 | 测试文档 | [测试-FEAT08-免手遥控.md](测试-FEAT08-免手遥控.md) |
 | 相关需求 | [FEAT-07](需求-FEAT07-八拍前后和换段.md)（上一段、下一段用同一套动作） |
 
@@ -37,7 +37,9 @@
 | 回车、小键盘回车、空格、媒体播放 / 暂停 | 播放 / 暂停 | 自拍器、键盘 |
 | Page Down、→、↓、媒体下一首 | 下一个 | 翻页笔、键盘 |
 | Page Up、←、↑、媒体上一首 | 上一个 | 翻页笔、键盘 |
-| F5、B、句点、Home | 从头再来 | 翻页笔的“放映 / 黑屏”键、键盘 |
+| F5、B、句点、Home、Esc | 从头再来 | 翻页笔的“放映 / 黑屏”键、键盘 |
+
+有的翻页笔的放映键轮流发 F5 和 Esc（开始、结束放映），所以 Esc 也算“从头再来”，不然隔一下就没反应。
 
 **只有一个键的自拍器**：按一下 = 播放 / 暂停，立即生效，不等第二下；450ms 内再按一下 = 从头再来。任何对应“播放 / 暂停”的键都适用。
 
@@ -51,13 +53,15 @@
 
 ### 2.4 什么时候不响应
 
-设置面板、段落列表、对话框、跟拍面板打开时，以及正在输入文字时，不响应遥控器，按键保持系统原来的作用。返回键永远不拦截。长按产生的重复按键忽略。
+设置面板、段落列表、对话框、跟拍面板打开时，以及正在输入文字时，不响应遥控器，按键保持系统原来的作用。返回键永远不拦截。长按产生的重复按键忽略；按住回车关掉弹窗、手还没松时，重复的回车也不能点到播放页上的按钮。
 
 ### 2.5 让人知道按键收到了
 
 1. 每次触发，画面中间闪一下动作的图标和名字（约 0.6 秒，不拦截点击），两三米外能看清；全屏、控件隐藏时也有；
 2. 第一次收到外接设备的按键时提示一次“遥控器已连上：按一下播放 / 暂停，连按两下从头再来”，之后不再提示；
-3. 同一个按键不能触发两次（例如回车同时按下屏幕上有焦点的按钮）。
+3. 同一个按键不能触发两次（例如回车同时按下屏幕上有焦点的按钮）。有的自拍器按一下同时发音量加和回车，相隔 80ms 以内的算同一次；
+4. 连按、去重按系统记的按下时间算，不按处理的时间算：起播时界面会卡一下，后面的按键要晚处理；
+5. 打开 App、切到后台再回来、选完视频回来，第一下按键就有反应；按键后屏幕四周不出现系统的焦点框。
 
 ### 2.6 设置
 
@@ -82,7 +86,7 @@
 
 - 按键 → 动作、连按判断、去重写成纯 Dart（`lib/remote/remote_keys.dart`），时间从外面传入，便于测试；
 - Kotlin 只处理音量键、拍照键：判断是不是外接设备、要不要拦截，然后通知 Dart。其他键用 Flutter 自带的按键事件；
-- `MainActivity.kt` 只加一行委托，逻辑放 `RemoteKeys.kt`（BUG-05 也要改 MainActivity，减少冲突）。
+- `MainActivity.kt` 只加委托（按键、窗口得到焦点），逻辑放 `RemoteKeys.kt`（BUG-05 也要改 MainActivity，减少冲突）。
 
 ## 3. 验收标准
 

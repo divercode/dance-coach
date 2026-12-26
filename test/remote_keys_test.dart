@@ -30,6 +30,7 @@ void main() {
       LogicalKeyboardKey.keyB: RemoteAction.restart,
       LogicalKeyboardKey.period: RemoteAction.restart,
       LogicalKeyboardKey.home: RemoteAction.restart,
+      LogicalKeyboardKey.escape: RemoteAction.restart,
     };
 
     test('需求 2.2 表里的每个键都触发对应的动作，并且吃掉', () {
@@ -76,7 +77,6 @@ void main() {
     test('不认识的键不处理，也不吃', () {
       for (final key in [
         LogicalKeyboardKey.keyA,
-        LogicalKeyboardKey.escape,
         LogicalKeyboardKey.tab,
         LogicalKeyboardKey.headsetHook,
         LogicalKeyboardKey.audioVolumeMute,
@@ -178,6 +178,21 @@ void main() {
       }
     });
 
+    test('翻页笔的放映键轮流发 F5 和 Esc，每一下都是从头再来', () {
+      final logic = RemoteKeyLogic();
+      for (final (i, key) in [
+        LogicalKeyboardKey.f5,
+        LogicalKeyboardKey.escape,
+        LogicalKeyboardKey.f5,
+      ].indexed) {
+        expect(
+          logic.down(key, at: ms(i * 1000)).action,
+          RemoteAction.restart,
+          reason: '$i',
+        );
+      }
+    });
+
     test('进出“按一下试试”后重新数', () {
       final logic = RemoteKeyLogic();
       logic.down(enter, at: ms(0));
@@ -213,11 +228,25 @@ void main() {
       );
     });
 
-    test('60ms 以外的不同键是两下', () {
+    test('80ms 以外的不同键是两下', () {
       final logic = RemoteKeyLogic();
       logic.down(enter, at: ms(0));
       expect(logic.down(space, at: ms(60)).kind, RemotePressKind.duplicate);
+      expect(logic.down(space, at: ms(80)).kind, RemotePressKind.duplicate);
       expect(logic.down(space, at: ms(130)).action, RemoteAction.restart);
+      final next = RemoteKeyLogic()..down(enter, at: ms(0));
+      expect(next.down(space, at: ms(81)).action, RemoteAction.restart);
+    });
+
+    test('先按下的后送到，也认得出是同一次', () {
+      final logic = RemoteKeyLogic();
+      logic.down(enter, at: ms(1005));
+      final late = logic.down(
+        remoteKeyFromAndroid(24)!,
+        at: ms(1000),
+        source: native,
+      );
+      expect(late.kind, RemotePressKind.duplicate);
     });
 
     test('同一个键又来一次按下，隔多近都是又按了一下', () {
