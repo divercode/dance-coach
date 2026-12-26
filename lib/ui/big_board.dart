@@ -501,6 +501,7 @@ List<String> _rows(List<String> notes) => [
 /// 每行小字怎么写、用多大：按 [size] 放得下就写全，放不下先换短的写法，再不行才缩小。
 ///
 /// 不折行：会从中间断成"第 3 / 10"和孤零零一个"遍"，远处更看不明白。
+/// 几行一起换写法：黄油体的 1 特别窄，各换各的会写成"2/4步"底下一行"第1/3遍"。
 /// 缩到 16 还放不下，就由外面的 FittedBox 连数字一起缩小。
 (List<String>, double) _fitNotes(
   List<String> lines,
@@ -508,21 +509,20 @@ List<String> _rows(List<String> notes) => [
   double size,
   Size room,
 ) {
-  final texts = <String>[];
+  final forms = [
+    for (final line in lines) [line, ..._shorter(line)],
+  ];
+  final last = forms.fold(0, (n, f) => math.max(n, f.length - 1));
+  var texts = lines;
   var width = 0.0;
   var height = 0.0;
-  for (final line in lines) {
-    var text = line;
-    var s = _measure(line, style, size);
-    for (final short in _shorter(line)) {
-      // 只超出一点点的不换，字缩小一点就放下了。
-      if (s.width * 0.9 <= room.width) break;
-      text = short;
-      s = _measure(short, style, size);
-    }
-    texts.add(text);
-    width = math.max(width, s.width);
-    height += s.height;
+  for (var i = 0; i <= last; i++) {
+    texts = [for (final f in forms) f[math.min(i, f.length - 1)]];
+    final sizes = [for (final t in texts) _measure(t, style, size)];
+    width = sizes.fold(0, (w, s) => math.max(w, s.width));
+    height = sizes.fold(0, (h, s) => h + s.height);
+    // 只超出一点点的不换，字缩小一点就放下了。
+    if (width * 0.9 <= room.width) break;
   }
   if (width <= room.width && height <= room.height) return (texts, size);
   final fit = size * math.min(room.width / width, room.height / height);

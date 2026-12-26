@@ -371,6 +371,35 @@ void main() {
       }
     });
 
+    test('19.5:9 或更长的屏幕播 16:9：默认号总在黑边里，控件显示时待在同一侧（AC-2）', () {
+      for (final ratio in [19.5 / 9, 20 / 9, 21 / 9]) {
+        for (final short in [360.0, 394.0, 411.0, 432.0]) {
+          for (final safeArea in [EdgeInsets.zero, _holeLeft, _holeRight]) {
+            for (final digitWidth in _digitWidths.values) {
+              BigBoardSpot at(EdgeInsets insets) => _layout(
+                Size(short * ratio, short),
+                16 / 9,
+                safeArea: safeArea,
+                insets: insets,
+                digitWidth: digitWidth,
+              )!.spot;
+              final reason = '$ratio × $short $safeArea 数字宽 $digitWidth';
+              final hidden = at(EdgeInsets.zero);
+              expect(
+                hidden,
+                isIn([
+                  BigBoardSpot.left,
+                  if (safeArea == _holeLeft) BigBoardSpot.right,
+                ]),
+                reason: reason,
+              );
+              expect(at(_realBars), hidden, reason: reason);
+            }
+          }
+        }
+      }
+    });
+
     test('测试用的手机上的特大号：黑边放得下就放，放不下按原来的大小压在画面上，不缩小', () {
       for (final MapEntry(key: skin, value: digitWidth)
           in _digitWidths.entries) {
@@ -708,6 +737,76 @@ void main() {
           }
         }
       }
+    });
+
+    testWidgets('右侧黑边里分解练习的两行小字写法一致，写得完整，不出黑边', (tester) async {
+      final video = videoRectIn(_phone, 16 / 9);
+      final forms = <String>{};
+      for (final skin in [SkinId.stage, SkinId.manga]) {
+        for (final large in [false, true]) {
+          for (final insets in [EdgeInsets.zero, _realBars]) {
+            for (var step = 1; step <= 4; step++) {
+              for (var loop = 1; loop <= 3; loop++) {
+                await _pump(
+                  tester,
+                  size: _phone,
+                  skin: skin,
+                  large: large,
+                  insets: insets,
+                  safeArea: _holeLeft,
+                  content: () => _content(
+                    beat: 5,
+                    drill: '第 $step/4 步 · 第 $loop/3 遍',
+                    speed: 0.75,
+                    skin: skin,
+                  ),
+                );
+                final reason = '$skin 特大 $large $insets 第 $step 步第 $loop 遍';
+                expect(tester.takeException(), isNull, reason: reason);
+                final band = Rect.fromLTRB(
+                  video.right,
+                  insets.top,
+                  853,
+                  394 - insets.bottom,
+                ).inflate(0.01);
+                final notes = [
+                  for (final e in find.byType(RichText).evaluate().skip(1))
+                    if (e.renderObject case final RenderParagraph p)
+                      () {
+                        final rect = MatrixUtils.transformRect(
+                          p.getTransformTo(null),
+                          Offset.zero & p.size,
+                        );
+                        expect(
+                          band.expandToInclude(rect),
+                          band,
+                          reason: reason,
+                        );
+                        return p.text.toPlainText(
+                          includeSemanticsLabels: false,
+                        );
+                      }(),
+                ];
+                expect(notes, hasLength(3), reason: reason);
+                expect(notes[0], contains('$step/4'), reason: reason);
+                expect(notes[1], contains('$loop/3'), reason: reason);
+                expect(notes[2], '0.75×', reason: reason);
+                // 黄油体的 1 很窄，各行自己决定写多短的话，会写成"2/4步""第1/3遍"。
+                String form(String s) =>
+                    s.replaceAll(RegExp(r'\d'), '0').replaceAll('步', '遍');
+                expect(
+                  form(notes[0]),
+                  form(notes[1]),
+                  reason: '$reason $notes',
+                );
+                forms.add(form(notes[0]));
+              }
+            }
+          }
+        }
+      }
+      // 确认长短写法都遇到了。
+      expect(forms.length, greaterThan(1));
     });
 
     testWidgets('特大号比两侧黑边都宽：按原来的大小在画面左上角，不出屏', (tester) async {
