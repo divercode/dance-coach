@@ -154,17 +154,23 @@ class Store {
     await prefs.setString(_stateKey(videoKey), jsonEncode(state.toJson()));
   }
 
-  /// 新视频默认用的练习设置（上次用过的倒计时、休息等；速度总是从 1× 开始）。
+  /// 新视频默认用的练习设置（上次用过的倒计时、休息等）。速度总是从 1× 开始，渐进加速和
+  /// 分解练习是针对某一段开的，不带到新视频（BUG-06 2.6）。
   static Future<PracticeConfig> loadDefaults() async {
+    // 从来没存过的新用户：每遍都倒数太啰嗦，只在第一遍倒。PracticeConfig 自己的默认值不能改，
+    // 旧存档缺这一项时要按"每遍"读。
+    const fresh = PracticeConfig(
+      countdownTrigger: CountdownTrigger.firstLoopOnly,
+    );
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_defaultsKey);
-    if (raw == null) return const PracticeConfig();
+    if (raw == null) return fresh;
     try {
       return PracticeConfig.fromJson(
         (jsonDecode(raw) as Map).cast<String, Object?>(),
-      ).copyWith(speed: 1.0);
+      ).copyWith(speed: 1.0, trainerEnabled: false, drillMode: DrillMode.off);
     } catch (_) {
-      return const PracticeConfig();
+      return fresh;
     }
   }
 
