@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Log
+import android.view.KeyEvent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -74,11 +75,23 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    // ------------------------------------------------------------ 遥控器（FEAT-08）
+
+    private val remoteKeys by lazy { RemoteKeys(applicationContext) }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean = remoteKeys.onKey(event) || super.dispatchKeyEvent(event)
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        remoteKeys.detach()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     // 冷启动时收到的分享文字，等 Dart 端准备好后来取。
     private var pendingShare: String? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        remoteKeys.attach(flutterEngine.dartExecutor.binaryMessenger)
         pendingShare = sharedText(intent)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dance_coach/native")
         channel = ch
