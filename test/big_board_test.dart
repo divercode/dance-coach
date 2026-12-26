@@ -107,10 +107,9 @@ Future<void> _pump(
   await tester.pumpWidget(
     MaterialApp(
       builder: (context, child) => MediaQuery(
-        data: MediaQuery.of(context).copyWith(
-          textScaler: TextScaler.linear(textScale),
-          padding: safeArea,
-        ),
+        data: MediaQuery.of(
+          context,
+        ).copyWith(textScaler: TextScaler.linear(textScale), padding: safeArea),
         child: child!,
       ),
       home: SkinScope(
@@ -400,30 +399,124 @@ void main() {
       }
     });
 
-    test('测试用的手机上的特大号：黑边放得下就放，放不下按原来的大小压在画面上，不缩小', () {
-      for (final MapEntry(key: skin, value: digitWidth)
-          in _digitWidths.entries) {
-        // 126 号的数字：黄油体窄，连留空 72 宽，76 的黑边放得下；Roboto 要 81，放不下。
-        final fits = skin == SkinId.stage || skin == SkinId.manga;
+    test('测试用的手机上的特大号：四套皮肤都在黑边里，差一点就缩到刚好放得下', () {
+      // 126 号的数字：黄油体窄，连留空 72 宽，76 的黑边原样放得下；Roboto 要 81，缩到 118 号。
+      // 经典皮肤在用 Roboto 当系统字体的手机上和糖果一样宽。
+      final roboto = _digitWidths[SkinId.candy]!;
+      final expected = {
+        SkinId.classic: (roboto, 117.93),
+        SkinId.stage: (_digitWidths[SkinId.stage]!, 126.08),
+        SkinId.manga: (_digitWidths[SkinId.manga]!, 126.08),
+        SkinId.candy: (roboto, 117.93),
+      };
+      final video = videoRectIn(_phone, 16 / 9);
+      for (final MapEntry(key: skin, value: (digitWidth, size))
+          in expected.entries) {
         for (final (safeArea, band) in [
           (_holeLeft, BigBoardSpot.right),
           (_holeRight, BigBoardSpot.left),
           (EdgeInsets.zero, BigBoardSpot.left),
         ]) {
-          final l = _layout(
+          BigBoardLayout at(EdgeInsets insets) => _layout(
             _phone,
             16 / 9,
             large: true,
             safeArea: safeArea,
+            insets: insets,
             digitWidth: digitWidth,
           )!;
           final reason = '$skin $safeArea';
-          expect(l.spot, fits ? band : BigBoardSpot.onVideo, reason: reason);
-          expect(l.numberSize, closeTo(394 * 0.32, 1e-9), reason: reason);
-          final free = safeArea.deflateRect(Offset.zero & _phone);
-          expect(free.expandToInclude(l.area), free, reason: reason);
+          final l = at(EdgeInsets.zero);
+          expect((l.spot, l.axis), (band, Axis.vertical), reason: reason);
+          expect(l.numberSize, closeTo(size, 0.01), reason: reason);
+          expect(l.numberSize, greaterThan(394 * 0.27), reason: reason);
+          expect(l.area.overlaps(video), isFalse, reason: reason);
+          expect(
+            l.numberSize * digitWidth + 8,
+            lessThanOrEqualTo(l.area.width + 1e-9),
+            reason: '$reason 数字加留空不比黑边宽',
+          );
+          expect(at(_realBars).spot, band, reason: '$reason 控件显示');
         }
       }
+    });
+
+    test('特大号缩到 0.85 倍刚好放得下就进黑边，再窄一点就按原来的大小压在画面上', () {
+      const full = 394 * 0.32;
+      const digitWidth = 0.579;
+      BigBoardLayout at(double left, double right) => _layout(
+        _phone,
+        16 / 9,
+        large: true,
+        safeArea: EdgeInsets.only(left: left, right: right),
+        digitWidth: digitWidth,
+      )!;
+      // 黑边 76.28 宽，缩到 0.85 倍连留空要 70.05，还能被占掉 6.23。
+      final spare =
+          videoRectIn(_phone, 16 / 9).left - (full * 0.85 * digitWidth + 8);
+      final left = at(spare - 0.01, 0);
+      expect(left.spot, BigBoardSpot.left, reason: '两侧都要缩时先左侧');
+      expect(left.numberSize, closeTo(full * 0.85, 0.05));
+      expect(at(spare + 0.01, 0).spot, BigBoardSpot.right);
+      final right = at(47, spare - 0.01);
+      expect(right.spot, BigBoardSpot.right);
+      expect(right.numberSize, closeTo(full * 0.85, 0.05));
+      final onVideo = at(47, spare + 0.01);
+      expect(onVideo.spot, BigBoardSpot.onVideo);
+      expect(onVideo.numberSize, closeTo(full, 1e-9));
+
+      // 系统字体的数字特别宽（0.75）时要缩到 0.72 倍，仍压在画面上。
+      final wide = _layout(
+        _phone,
+        16 / 9,
+        large: true,
+        safeArea: _holeLeft,
+        digitWidth: _digitWidths[SkinId.classic]!,
+      )!;
+      expect(wide.spot, BigBoardSpot.onVideo);
+      expect(wide.numberSize, closeTo(full, 1e-9));
+    });
+
+    test('左侧要缩、右侧能原样放下的特大号，仍原样放在右侧', () {
+      // 黄油体连留空要 72.2 宽，左侧扣掉 6 剩 70.3。
+      final l = _layout(
+        _phone,
+        16 / 9,
+        large: true,
+        safeArea: const EdgeInsets.only(left: 6),
+        digitWidth: _digitWidths[SkinId.stage]!,
+      )!;
+      expect(l.spot, BigBoardSpot.right);
+      expect(l.numberSize, closeTo(394 * 0.32, 1e-9));
+    });
+
+    test('默认号不为了放进黑边缩小', () {
+      // 连留空要 53.6 宽，右侧剩 50.3，缩到 0.93 倍就放得下。
+      final l = _layout(
+        _phone,
+        16 / 9,
+        safeArea: const EdgeInsets.only(left: 47, right: 26),
+        digitWidth: 0.579,
+      )!;
+      expect(l.spot, BigBoardSpot.onVideo);
+      expect(l.numberSize, closeTo(78.8, 1e-9));
+    });
+
+    test('特大号按宽度缩过以后高度又不够：从缩过的大小算，再缩掉一半以上才换到画面上', () {
+      BigBoardLayout at(double height) => _layout(
+        _phone,
+        16 / 9,
+        large: true,
+        safeArea: _holeLeft,
+        insets: EdgeInsets.only(bottom: 394 - height),
+        digitWidth: 0.579,
+      )!;
+      // 三行小字 68，数字上下留 8，剩下的给数字：按宽度定的是 117.9，一半 59。
+      expect(at(200).spot, BigBoardSpot.right);
+      expect(at(200).numberSize, closeTo(117.93, 0.01));
+      expect(at(136).spot, BigBoardSpot.right);
+      expect(at(136).numberSize, closeTo(60, 1e-9));
+      expect(at(134).spot, BigBoardSpot.onVideo);
     });
 
     test('右侧同样让开右边的安全区和控件；黑边太窄时哪边都不用', () {
@@ -581,13 +674,8 @@ void main() {
         (const Size(800, 360), false),
         (const Size(640, 360), false),
       ]) {
-        BigBoardLayout at(EdgeInsets insets) => _layout(
-          size,
-          4 / 3,
-          large: large,
-          insets: insets,
-          noteRows: 1,
-        )!;
+        BigBoardLayout at(EdgeInsets insets) =>
+            _layout(size, 4 / 3, large: large, insets: insets, noteRows: 1)!;
         expect(
           at(_realBars).numberSize,
           at(EdgeInsets.zero).numberSize,
@@ -649,7 +737,8 @@ void main() {
                     skin: skin,
                     content: () => content,
                   );
-                  final reason = '$size $aspect 特大 $large $insets $skin $content';
+                  final reason =
+                      '$size $aspect 特大 $large $insets $skin $content';
                   expect(tester.takeException(), isNull, reason: reason);
                   final board = _boardRect(tester);
                   // 留一点浮点误差。
@@ -809,7 +898,47 @@ void main() {
       expect(forms.length, greaterThan(1));
     });
 
-    testWidgets('特大号比两侧黑边都宽：按原来的大小在画面左上角，不出屏', (tester) async {
+    testWidgets('特大号比黑边宽一点：缩小后整个在黑边里，不溢出', (tester) async {
+      final video = videoRectIn(_phone, 16 / 9);
+      for (final skin in [SkinId.stage, SkinId.manga]) {
+        for (final insets in [EdgeInsets.zero, _realBars]) {
+          for (final content in [
+            _content(beat: 1, skin: skin),
+            _content(beat: 5, speed: 0.75, drill: _drill, skin: skin),
+          ]) {
+            await _pump(
+              tester,
+              size: _phone,
+              skin: skin,
+              large: true,
+              insets: insets,
+              // 右侧剩 68.3 宽，黄油体的特大号连留空要 72.2。
+              safeArea: const EdgeInsets.only(left: 47, right: 8),
+              content: () => content,
+            );
+            final reason = '$skin $insets $content';
+            expect(tester.takeException(), isNull, reason: reason);
+            final band = Rect.fromLTRB(
+              video.right,
+              insets.top,
+              853 - 8,
+              394 - insets.bottom,
+            ).inflate(0.01);
+            final board = _boardRect(tester);
+            expect(band.expandToInclude(board), band, reason: reason);
+            // 控件显示、又有三行小字时高度也不够，数字再小一点。
+            final tight = insets == _realBars && content!.notes.length > 1;
+            expect(
+              tester.getRect(find.text('${content!.number}')).height,
+              tight ? closeTo(94, 0.6) : closeTo(118.4, 0.6),
+              reason: reason,
+            );
+          }
+        }
+      }
+    });
+
+    testWidgets('特大号比两侧黑边都宽得多：按原来的大小在画面左上角，不出屏', (tester) async {
       // 测试自带的字体数字很宽，正好用来试放不下的情形。
       for (final skin in [SkinId.classic, SkinId.candy]) {
         for (final insets in [EdgeInsets.zero, _realBars]) {
@@ -1018,9 +1147,7 @@ void main() {
               final shown = _boardRect(tester);
               await show(EdgeInsets.zero);
               // 高度紧的时候小字会小一两号，板的大小跟着差几个像素。
-              final path = _boardRect(tester)
-                  .expandToInclude(shown)
-                  .inflate(4);
+              final path = _boardRect(tester).expandToInclude(shown).inflate(4);
               for (final insets in [_realBars, EdgeInsets.zero]) {
                 await show(insets, settle: false);
                 for (var ms = 0; ms <= 240; ms += 16) {
@@ -1138,10 +1265,7 @@ void main() {
         Color? background(String text) {
           final box = tester.widget<Container>(
             find
-                .ancestor(
-                  of: find.text(text),
-                  matching: find.byType(Container),
-                )
+                .ancestor(of: find.text(text), matching: find.byType(Container))
                 .first,
           );
           return (box.decoration! as BoxDecoration).color;
@@ -1189,11 +1313,8 @@ void main() {
       );
       asked = 0;
       final rebuilt = <Type, int>{};
-      debugOnRebuildDirtyWidget = (e, _) => rebuilt.update(
-        e.widget.runtimeType,
-        (n) => n + 1,
-        ifAbsent: () => 1,
-      );
+      debugOnRebuildDirtyWidget = (e, _) =>
+          rebuilt.update(e.widget.runtimeType, (n) => n + 1, ifAbsent: () => 1);
       try {
         // 60 帧走过 30，正好换了 2 次拍。
         for (var i = 1; i <= 60; i++) {

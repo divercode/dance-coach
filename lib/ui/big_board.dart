@@ -17,6 +17,9 @@ import 'view_framing.dart';
 const double kBigBoardScale = 0.2;
 const double kBigBoardLargeScale = 0.32;
 
+/// 特大号为了放进左右黑边最多缩到原来的几倍（约是短边的 0.27 倍）。
+const double kBigBoardMinFit = 0.85;
+
 /// 小字是数字的 0.3 倍，最小 16。
 const double kBigBoardNoteScale = 0.3;
 const double kBigBoardMinNote = 16;
@@ -214,16 +217,27 @@ BigBoardLayout? bigBoardLayout({
   // 挖孔就放不下 79 号的数字了，这时用右侧。
   // 先按宽度定下用哪一侧，再看高度够不够：顶栏、底栏只占高度，两侧一样多，
   // 左侧高度不够时右侧也不够，不再去试，控件显示、隐藏时就不会左右来回跳。
+  //
+  // 特大号常常只比黑边宽几个 dp，压在画面上会挡掉一大块，跳舞的人可能正好在那里。
+  // 两侧都不能原样放下时，缩到不小于 0.85 倍就放得下的，缩到刚好放得下，还是先左后右。
   final left = Rect.fromLTRB(free.left, free.top, video.left, free.bottom);
   final right = Rect.fromLTRB(video.right, free.top, free.right, free.bottom);
-  final (spot, side) = left.width >= width
+  (BigBoardSpot, Rect)? sideFor(double width) => left.width >= width
       ? (BigBoardSpot.left, left)
-      : (BigBoardSpot.right, right);
-  if (side.width >= width) {
-    final layout = place(spot, side, Axis.vertical);
+      : right.width >= width
+      ? (BigBoardSpot.right, right)
+      : null;
+  final side =
+      sideFor(width) ??
+      (large
+          ? sideFor(number * kBigBoardMinFit * digitWidth + 2 * _pad)
+          : null);
+  if (side case (final spot, final area)) {
+    final layout = place(spot, area, Axis.vertical);
     // 控件一显示高度可能就不够了，宁可缩小一点也留在黑边里，不跳到画面上；
-    // 要缩掉一半以上才换地方。
-    if (layout != null && layout.numberSize >= number / 2) return layout;
+    // 比按宽度定好的大小再缩掉一半以上才换地方。
+    final fitted = math.min(number, (area.width - 2 * _pad) / digitWidth);
+    if (layout != null && layout.numberSize >= fitted / 2) return layout;
   }
   final top = Rect.fromLTRB(
     free.left + _margin,
@@ -235,7 +249,7 @@ BigBoardLayout? bigBoardLayout({
   if (top.height >= height && top.width >= width + 4 * kBigBoardMinNote) {
     return place(BigBoardSpot.top, top, Axis.horizontal);
   }
-  // 特大号常常比黑边宽，到这里就按原来的大小压在画面上，不为了塞进黑边缩小：
+  // 特大号到这里还没放下，就按原来的大小压在画面上，不再为了塞进黑边缩得更小：
   // 打开"全屏大字"就是为了站得更远也看得清，挡住一点画面是说好的。
   final area = Rect.fromLTRB(
     free.left + _margin,
