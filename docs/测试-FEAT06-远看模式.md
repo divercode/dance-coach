@@ -3,9 +3,11 @@
 | 项 | 内容 |
 |---|---|
 | 需求 | [需求-FEAT06-远看模式.md](需求-FEAT06-远看模式.md) |
-| 状态 | 待执行 |
+| 状态 | 单元测试和组件测试已写（全部通过），功能测试待真机 |
 
 ## 1. 单元测试和组件测试
+
+UT-01～UT-05 在 `test/big_board_test.dart`，UT-06、UT-07 在 `test/view_framing_test.dart`、`test/framing_store_test.dart`，UT-08～UT-10 和取景接进播放页的用例在 `test/feat06_player_screen_test.dart`。
 
 | 编号 | 内容 |
 |---|---|
