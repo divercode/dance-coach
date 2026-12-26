@@ -29,6 +29,9 @@ const double _margin = 12;
 
 const double _noteHeight = 1.2;
 
+/// 竖排时给一行最小的小字留的高度：16 × 1.2，排版会取整，往大了算。
+const double _noteRow = 20;
+
 /// 分解进度里"第几步"和"第几遍"之间的分隔。
 const String _separator = ' · ';
 
@@ -145,6 +148,7 @@ class BigBoardLayout {
 /// [safeArea] 是刘海、圆角，[insets] 是控件显示时顶栏、底栏、提示条占掉的地方。
 /// 两个都从屏幕边缘量起，同一边取大的。
 /// [digitWidth] 是最宽的数字有几个字号宽，各皮肤字体不同，由界面量出来。
+/// [noteRows] 是竖排时小字有几行，最多三行：第几步、第几遍、速度。
 BigBoardLayout? bigBoardLayout({
   required Size viewport,
   required Rect video,
@@ -152,6 +156,7 @@ BigBoardLayout? bigBoardLayout({
   EdgeInsets safeArea = EdgeInsets.zero,
   EdgeInsets insets = EdgeInsets.zero,
   double digitWidth = 0.6,
+  int noteRows = 3,
 }) {
   final free = Rect.fromLTRB(
     math.max(safeArea.left, insets.left),
@@ -163,9 +168,7 @@ BigBoardLayout? bigBoardLayout({
       viewport.shortestSide * (large ? kBigBoardLargeScale : kBigBoardScale);
   final width = number * digitWidth + 2 * _pad;
   final height = number + 2 * _pad;
-  // 竖排时下面至少要留三行最小的小字：第几步、第几遍、速度。
-  final column = height + 3 * kBigBoardMinNote * _noteHeight + 2 * _pad;
-  final landscape = viewport.width > viewport.height;
+  final notes = noteRows == 0 ? 0.0 : noteRows * _noteRow + 2 * _pad;
 
   BigBoardLayout? place(
     Rect area,
@@ -176,7 +179,7 @@ BigBoardLayout? bigBoardLayout({
     // 分屏之类的小窗口里连数字都放不下，只好缩小。
     final size = [
       number,
-      area.height - 2 * _pad,
+      area.height - 2 * _pad - (axis == Axis.vertical ? notes : 0),
       (area.width - 2 * _pad) / digitWidth,
     ].reduce(math.min);
     if (!(size >= kBigBoardMinNote)) return null;
@@ -190,22 +193,24 @@ BigBoardLayout? bigBoardLayout({
     );
   }
 
-  if (landscape) {
-    final band = Rect.fromLTRB(free.left, free.top, video.left, free.bottom);
-    if (band.width >= width && band.height >= column) {
-      return place(band, Alignment.center, Axis.vertical, onVideo: false);
-    }
-  } else {
-    final band = Rect.fromLTRB(
-      free.left + _margin,
-      free.top,
-      free.right - _margin,
-      video.top,
-    );
-    // 右边还要放得下几个字的小字，不然不如到画面上去。
-    if (band.height >= height && band.width >= width + 4 * kBigBoardMinNote) {
-      return place(band, Alignment.centerLeft, Axis.horizontal, onVideo: false);
-    }
+  // 黑边在哪边只看画面，不看横竖屏：折叠屏展开后接近方形，竖着拿两侧也有黑边。
+  // 视频总会撑满一个方向，左侧、上方最多只有一条。
+  final left = Rect.fromLTRB(free.left, free.top, video.left, free.bottom);
+  if (left.width >= width) {
+    final layout = place(left, Alignment.center, Axis.vertical, onVideo: false);
+    // 控件一显示高度可能就不够了，宁可缩小一点也留在黑边里，不跳到画面上；
+    // 要缩掉一半以上才换地方。
+    if (layout != null && layout.numberSize >= number / 2) return layout;
+  }
+  final top = Rect.fromLTRB(
+    free.left + _margin,
+    free.top,
+    free.right - _margin,
+    video.top,
+  );
+  // 右边还要放得下几个字的小字，不然不如到画面上去。
+  if (top.height >= height && top.width >= width + 4 * kBigBoardMinNote) {
+    return place(top, Alignment.centerLeft, Axis.horizontal, onVideo: false);
   }
   final area = Rect.fromLTRB(
     free.left + _margin,
@@ -217,7 +222,9 @@ BigBoardLayout? bigBoardLayout({
     area,
     Alignment.topLeft,
     // 横屏竖着排，一部分落在左边的黑边里，挡住的画面少；高度不够才横排。
-    landscape && area.height >= column ? Axis.vertical : Axis.horizontal,
+    viewport.width > viewport.height && area.height >= height + notes
+        ? Axis.vertical
+        : Axis.horizontal,
     onVideo: true,
   );
 }
@@ -309,38 +316,48 @@ class _BigBoardState extends State<BigBoard> {
     final digitWidth = _widestDigit(style);
     final safeArea = widget.safeArea ?? MediaQuery.paddingOf(context);
     return IgnorePointer(
-      child: Semantics(
-        container: true,
-        label: content.label.isEmpty ? null : content.label,
-        excludeSemantics: true,
-        child: LayoutBuilder(
-          builder: (context, constraints) {
-            final viewport = constraints.biggest;
-            final layout = bigBoardLayout(
-              viewport: viewport,
-              video: videoRectIn(viewport, widget.videoAspect),
-              large: widget.large,
-              safeArea: safeArea,
-              insets: widget.insets,
-              digitWidth: digitWidth,
-            );
-            if (layout == null) return const SizedBox.shrink();
-            return Stack(
-              children: [
-                AnimatedPositioned.fromRect(
-                  duration: const Duration(milliseconds: 200),
-                  rect: layout.area,
-                  // 正常都放得下，倍数是 1；极端的长文字、小窗口才整体缩小，保证不溢出。
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    alignment: layout.alignment,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final viewport = constraints.biggest;
+          final layout = bigBoardLayout(
+            viewport: viewport,
+            video: videoRectIn(viewport, widget.videoAspect),
+            large: widget.large,
+            safeArea: safeArea,
+            insets: widget.insets,
+            digitWidth: digitWidth,
+            noteRows: _rows(content.notes).length,
+          );
+          if (layout == null) return const SizedBox.shrink();
+          return Stack(
+            children: [
+              AnimatedPositioned.fromRect(
+                // 摆法、大小都没变才滑过去。滑的只有范围，靠哪边、横排竖排、字号都是
+                // 立刻换的，换了摆法还滑，板会先闪到屏幕中间盖住人。
+                key: ValueKey((
+                  viewport,
+                  layout.alignment,
+                  layout.axis,
+                  layout.numberSize,
+                )),
+                duration: const Duration(milliseconds: 200),
+                rect: layout.area,
+                // 正常都放得下，倍数是 1；极端的长文字、小窗口才整体缩小，保证不溢出。
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: layout.alignment,
+                  // 读屏的节点只包住板，铺满屏幕会挡住底下能点的画面。
+                  child: Semantics(
+                    container: true,
+                    label: content.label.isEmpty ? null : content.label,
+                    excludeSemantics: true,
                     child: _board(skin, style, content, layout, digitWidth),
                   ),
                 ),
-              ],
-            );
-          },
-        ),
+              ),
+            ],
+          );
+        },
       ),
     );
   }
@@ -386,10 +403,7 @@ class _BigBoardState extends State<BigBoard> {
       ),
     );
 
-    // 竖排的地方窄，"第几步 · 第几遍"分两行写。
-    final lines = vertical
-        ? [for (final n in content.notes) ...n.split(_separator)]
-        : content.notes;
+    final lines = vertical ? _rows(content.notes) : content.notes;
     final noteStyle = style.copyWith(
       height: _noteHeight,
       fontWeight: FontWeight.w700,
@@ -397,7 +411,7 @@ class _BigBoardState extends State<BigBoard> {
     final room = vertical
         ? Size(area.width - 2 * _pad, area.height - cell.height - 2 * _pad)
         : Size(area.width - cell.width - 4 * _pad, area.height);
-    final (noteSize, wrap) = _fitNotes(
+    final (texts, noteSize) = _fitNotes(
       lines,
       noteStyle,
       layout.noteSize,
@@ -421,28 +435,21 @@ class _BigBoardState extends State<BigBoard> {
               padding: vertical
                   ? const EdgeInsets.all(_pad)
                   : const EdgeInsets.symmetric(horizontal: 2 * _pad),
-              child: ConstrainedBox(
-                constraints: BoxConstraints(
-                  maxWidth: wrap ? math.max(0, room.width) : double.infinity,
-                ),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: vertical
-                      ? CrossAxisAlignment.center
-                      : CrossAxisAlignment.start,
-                  children: [
-                    for (final line in lines)
-                      Text(
-                        line,
-                        softWrap: wrap,
-                        textAlign: vertical
-                            ? TextAlign.center
-                            : TextAlign.start,
-                        textScaler: TextScaler.noScaling,
-                        style: noteStyle.copyWith(fontSize: noteSize),
-                      ),
-                  ],
-                ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: vertical
+                    ? CrossAxisAlignment.center
+                    : CrossAxisAlignment.start,
+                children: [
+                  for (final (i, text) in texts.indexed)
+                    Text.rich(
+                      // 写短了还是同一条小字，留着完整的文案，按文字找得到它。
+                      TextSpan(text: text, semanticsLabel: lines[i]),
+                      softWrap: false,
+                      textScaler: TextScaler.noScaling,
+                      style: noteStyle.copyWith(fontSize: noteSize),
+                    ),
+                ],
               ),
             ),
         ],
@@ -461,25 +468,58 @@ double _widestDigit(TextStyle style) {
   return widest / size;
 }
 
-/// 小字用多大、要不要折行：每行都放得下就用 [size]，放不下先缩小，缩到 16 还不行才折行。
-(double, bool) _fitNotes(
+/// 竖排的地方窄，"第几步 · 第几遍"分两行写。
+List<String> _rows(List<String> notes) => [
+  for (final n in notes) ...n.split(_separator),
+];
+
+/// 每行小字怎么写、用多大：按 [size] 放得下就写全，放不下先换短的写法，再不行才缩小。
+///
+/// 不折行：会从中间断成"第 3 / 10"和孤零零一个"遍"，远处更看不明白。
+/// 缩到 16 还放不下，就由外面的 FittedBox 连数字一起缩小。
+(List<String>, double) _fitNotes(
   List<String> lines,
   TextStyle style,
   double size,
   Size room,
 ) {
+  final texts = <String>[];
   var width = 0.0;
   var height = 0.0;
   for (final line in lines) {
-    final s = _measure(line, style, size);
+    var text = line;
+    var s = _measure(line, style, size);
+    for (final short in _shorter(line)) {
+      // 只超出一点点的不换，字缩小一点就放下了。
+      if (s.width * 0.9 <= room.width) break;
+      text = short;
+      s = _measure(short, style, size);
+    }
+    texts.add(text);
     width = math.max(width, s.width);
     height += s.height;
   }
-  if (width <= room.width && height <= room.height) return (size, false);
+  if (width <= room.width && height <= room.height) return (texts, size);
   final fit = size * math.min(room.width / width, room.height / height);
-  return fit >= kBigBoardMinNote
-      ? (fit.floorToDouble(), false)
-      : (kBigBoardMinNote, true);
+  return (texts, math.max(kBigBoardMinNote, fit.floorToDouble()));
+}
+
+/// 一条小字的短写法，越往后越短："第 3 / 10 遍" → "第3/10遍" → "3/10遍" → "3/10"。
+///
+/// 分解进度（"第 2/4 步"，斜杠两边没有空格）留着"步""遍"，上下两行都带斜杠，省了分不清。
+List<String> _shorter(String note) {
+  final tight = [
+    for (final part in note.split(_separator))
+      part
+          .replaceAll(' / ', '/')
+          .replaceAll(RegExp(r' (?=[^\x00-\x7f])|(?<=[^\x00-\x7f]) '), ''),
+  ].join(_separator);
+  final loop = RegExp(r'(\d+) / (\d+)').firstMatch(note);
+  return [
+    tight,
+    tight.replaceAll(RegExp(r'第(?=\d+/)'), ''),
+    if (loop != null) '${loop[1]}/${loop[2]}',
+  ];
 }
 
 Size _measure(String text, TextStyle style, double size) {

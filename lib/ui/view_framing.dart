@@ -6,6 +6,14 @@
 // 接线时记住一份 Framing：用户缩放、拖动（包括松手后的惯性）让矩阵变了，才用 framingFromMatrix 更新它；
 // 进出全屏、转屏、切镜像、重新打开视频都只用它算新矩阵，不要再从矩阵倒推。
 // 小视口里靠边的位置换到别的视口可能会被边界夹住，倒推一次就把夹过的位置记下来，来回几次画面就漂走了。
+//
+// 换矩阵都放在 LayoutBuilder 里，照着 test/view_framing_test.dart 的 _HostState 接：
+// - 切镜像、恢复原始大小只改状态、立一个"要重算"的标记，builder 里见到标记或者视口变了才换矩阵。
+//   标记立着的时候矩阵变了也不更新 Framing：惯性比重建先跑，还会写一次旧位置。
+// - 换矩阵时给 InteractiveViewer 换一个 key。拖动后的惯性每一帧都写自己算好的位置，不停掉它，
+//   切镜像会跳到另一边的人，恢复了原始大小也会又被写回去。
+// - 外面不能有组件直接监听 TransformationController，在 builder 里换矩阵时会报 setState during build。
+//   要按有没有放大显示按钮，另用一个 ValueNotifier<bool>，等这一帧画完再改它。
 
 import 'dart:math' as math;
 

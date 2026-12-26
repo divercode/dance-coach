@@ -6,6 +6,7 @@ import 'package:dance_coach/practice_engine.dart';
 import 'package:dance_coach/skin/skin.dart';
 import 'package:dance_coach/ui/big_board.dart';
 import 'package:dance_coach/ui/view_framing.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -15,6 +16,9 @@ const _portrait = Size(411, 914);
 
 /// 控件显示时顶栏、底栏大概占这么高。
 const _bars = EdgeInsets.only(top: 58, bottom: 100);
+
+/// 播放页上实际量出来的高度，底栏的按钮排成一行时。
+const _realBars = EdgeInsets.only(top: 86, bottom: 138);
 
 const _drill = '第 2/4 步 · 第 1/3 遍';
 
@@ -44,12 +48,14 @@ BigBoardLayout? _layout(
   bool large = false,
   EdgeInsets insets = EdgeInsets.zero,
   EdgeInsets safeArea = EdgeInsets.zero,
+  int noteRows = 3,
 }) => bigBoardLayout(
   viewport: viewport,
   video: videoRectIn(viewport, aspect),
   large: large,
   insets: insets,
   safeArea: safeArea,
+  noteRows: noteRows,
 );
 
 class _Signal extends ChangeNotifier {
@@ -73,6 +79,7 @@ Future<void> _pump(
   double textScale = 1,
   Listenable? listenable,
   VoidCallback? onTapVideo,
+  bool settle = true,
   required ValueGetter<BigBoardContent?> content,
 }) async {
   tester.view
@@ -114,7 +121,7 @@ Future<void> _pump(
       ),
     ),
   );
-  await tester.pumpAndSettle();
+  if (settle) await tester.pumpAndSettle();
 }
 
 void main() {
@@ -300,6 +307,64 @@ void main() {
       expect(l.area.left, greaterThan(45));
     });
 
+    test('控件显示时仍在左侧黑边里竖着排，高度不够就缩小数字，不跳到画面上', () {
+      for (final (size, aspect, large) in [
+        (_landscape, 16 / 9, true),
+        (const Size(800, 360), 16 / 9, false),
+        (const Size(800, 360), 16 / 9, true),
+        (const Size(800, 360), 4 / 3, false),
+        (const Size(800, 360), 4 / 3, true),
+        (const Size(640, 360), 4 / 3, false),
+        (const Size(640, 360), 4 / 3, true),
+        (const Size(640, 360), 9 / 16, true),
+      ]) {
+        final reason = '$size $aspect 特大 $large';
+        final hidden = _layout(size, aspect, large: large)!;
+        final shown = _layout(size, aspect, large: large, insets: _realBars)!;
+        for (final l in [hidden, shown]) {
+          expect((l.onVideo, l.axis), (false, Axis.vertical), reason: reason);
+        }
+        expect(
+          shown.numberSize,
+          inInclusiveRange(hidden.numberSize / 2, hidden.numberSize),
+          reason: reason,
+        );
+      }
+      // 只写第几遍时，这几种放得下原来的大小。
+      for (final (size, large) in [
+        (_landscape, true),
+        (const Size(800, 360), false),
+        (const Size(640, 360), false),
+      ]) {
+        BigBoardLayout at(EdgeInsets insets) => _layout(
+          size,
+          4 / 3,
+          large: large,
+          insets: insets,
+          noteRows: 1,
+        )!;
+        expect(
+          at(_realBars).numberSize,
+          at(EdgeInsets.zero).numberSize,
+          reason: '$size 特大 $large',
+        );
+      }
+    });
+
+    test('折叠屏展开后接近方形，黑边在哪边就用哪边', () {
+      // 竖着拿播竖视频，黑边在左右。
+      for (final size in const [Size(720, 748), Size(673, 841)]) {
+        final l = _layout(size, 9 / 16)!;
+        expect((l.onVideo, l.axis), (false, Axis.vertical), reason: '$size');
+        expect(l.area.right, videoRectIn(size, 9 / 16).left);
+      }
+      // 横着拿播宽银幕，黑边在上下。
+      const wide = Size(841, 673);
+      final l = _layout(wide, 2.35)!;
+      expect((l.onVideo, l.axis), (false, Axis.horizontal));
+      expect(l.area.bottom, videoRectIn(wide, 2.35).top);
+    });
+
     test('小字最小 16', () {
       expect(_layout(const Size(320, 200), 16 / 9)!.noteSize, 16);
     });
@@ -414,6 +479,133 @@ void main() {
       final shown = await show(_bars);
       expect(shown.top, greaterThan(_bars.top));
       expect(shown.size, hidden.size);
+    });
+
+    testWidgets('左侧黑边里小字放不下就换短的写法，不从中间断开；特大号的小字更大', (tester) async {
+      /// 每行小字实际写的文字和字号。
+      Future<List<(String, double)>> notes(
+        BigBoardContent? content,
+        SkinId skin,
+        bool large,
+      ) async {
+        await _pump(tester, skin: skin, large: large, content: () => content);
+        expect(tester.takeException(), isNull);
+        return [
+          for (final e in find.byType(RichText).evaluate().skip(1))
+            if (e.renderObject case final RenderParagraph p)
+              () {
+                final text = p.text.toPlainText(includeSemanticsLabels: false);
+                final size = p.text.style!.fontSize!;
+                expect(
+                  p.size.height,
+                  lessThan(size * 1.5),
+                  reason: '$skin 特大 $large "$text" 断成了几行',
+                );
+                return (text, size);
+              }(),
+        ];
+      }
+
+      for (final skin in SkinId.values) {
+        double? before;
+        for (final large in [false, true]) {
+          final [(text, size)] = await notes(
+            _content(beat: 5, skin: skin),
+            skin,
+            large,
+          );
+          expect(text, contains(RegExp(r'3 ?/ ?10')), reason: '$skin');
+          expect(size, greaterThan(before ?? 16), reason: '$skin 特大 $large');
+          before = size;
+          // 两行都带斜杠，"步""遍"省了就分不清。
+          final drill = await notes(
+            _content(beat: 5, drill: _drill, speed: 0.8, skin: skin),
+            skin,
+            large,
+          );
+          expect(drill[0].$1, matches(r'2/4 ?步$'));
+          expect(drill[1].$1, matches(r'1/3 ?遍$'));
+          expect(drill[2].$1, '0.80×');
+          // 遍数到了三位也只是缩小。
+          await notes(
+            _content(beat: 5, loopIndex: 123, repeat: 200, skin: skin),
+            skin,
+            large,
+          );
+        }
+      }
+    });
+
+    testWidgets('控件显示时按实际有几行小字留地方，只有一行不用缩小', (tester) async {
+      Future<double> number(EdgeInsets insets, {String? drill}) async {
+        await _pump(
+          tester,
+          aspect: 4 / 3,
+          large: true,
+          skin: SkinId.stage,
+          insets: insets,
+          content: () => _content(
+            beat: 5,
+            drill: drill,
+            speed: drill == null ? 1 : 0.8,
+            skin: SkinId.stage,
+          ),
+        );
+        return tester.widget<Text>(find.text('5')).style!.fontSize!;
+      }
+
+      final full = await number(EdgeInsets.zero);
+      expect(await number(_realBars), full);
+      final three = await number(_realBars, drill: _drill);
+      expect(three, inExclusiveRange(full / 2, full));
+    });
+
+    testWidgets('控件显示、收起时只在新旧位置之间挪，不闪到画面中间', (tester) async {
+      for (final size in const [
+        _landscape,
+        _portrait,
+        Size(800, 360),
+        Size(640, 360),
+        Size(360, 640),
+        Size(720, 748),
+      ]) {
+        for (final aspect in [16 / 9, 4 / 3, 9 / 16]) {
+          for (final large in [false, true]) {
+            for (final skin in [SkinId.classic, SkinId.stage]) {
+              Future<void> show(EdgeInsets insets, {bool settle = true}) =>
+                  _pump(
+                    tester,
+                    size: size,
+                    aspect: aspect,
+                    large: large,
+                    skin: skin,
+                    insets: insets,
+                    settle: settle,
+                    content: () => _content(beat: 5, speed: 0.8, skin: skin),
+                  );
+              await show(_realBars);
+              final shown = _boardRect(tester);
+              await show(EdgeInsets.zero);
+              // 高度紧的时候小字会小一两号，板的大小跟着差几个像素。
+              final path = _boardRect(tester)
+                  .expandToInclude(shown)
+                  .inflate(4);
+              for (final insets in [_realBars, EdgeInsets.zero]) {
+                await show(insets, settle: false);
+                for (var ms = 0; ms <= 240; ms += 16) {
+                  final board = _boardRect(tester);
+                  expect(
+                    path.expandToInclude(board),
+                    path,
+                    reason: '$size $aspect 特大 $large $skin → $insets ${ms}ms',
+                  );
+                  await tester.pump(const Duration(milliseconds: 16));
+                }
+              }
+            }
+          }
+        }
+      }
     });
 
     testWidgets('不传安全区时用系统的', (tester) async {
@@ -538,6 +730,16 @@ void main() {
       await _pump(tester, content: () => _content(beat: 5, speed: 0.8));
       expect(find.bySemanticsLabel('第 3 / 10 遍，0.80×'), findsOneWidget);
       expect(find.bySemanticsLabel(RegExp('5')), findsNothing);
+      handle.dispose();
+    });
+
+    testWidgets('读屏的节点只有大字板那么大，不盖住整个画面', (tester) async {
+      final handle = tester.ensureSemantics();
+      await _pump(tester, onTapVideo: () {}, content: () => _content(beat: 5));
+      final node = tester.getSemantics(find.bySemanticsLabel('第 3 / 10 遍'));
+      final board = _boardRect(tester).size;
+      expect(node.rect.width, closeTo(board.width, 0.01));
+      expect(node.rect.height, closeTo(board.height, 0.01));
       handle.dispose();
     });
   });

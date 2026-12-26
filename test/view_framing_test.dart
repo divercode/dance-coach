@@ -40,7 +40,7 @@ void _expectMatrix(Matrix4 actual, Matrix4 expected, {String? reason}) {
   }
 }
 
-/// 照着播放页的画面搭一个真的 InteractiveViewer，再按建议的写法接上取景。
+/// 照着播放页的画面搭一个真的 InteractiveViewer，再按 view_framing.dart 开头的写法接上取景。
 class _Host extends StatefulWidget {
   const _Host({
     super.key,
@@ -60,19 +60,46 @@ class _Host extends StatefulWidget {
 class _HostState extends State<_Host> {
   final zoom = TransformationController();
   Framing? framing;
+  late bool mirrored = widget.mirrored;
+
+  /// 有没有放大，给外面的按钮看。
+  final zoomed = ValueNotifier(false);
+
   Size _viewport = Size.zero;
   bool _applying = false;
+
+  /// 取景或镜像换了，矩阵还没重算。
+  bool _stale = false;
+
+  /// 换一次就换一个新的 InteractiveViewer，旧的连惯性一起停掉。
+  int _generation = 0;
+
+  /// 点"镜像"按钮。
+  void flip() => setState(() {
+    mirrored = !mirrored;
+    _stale = true;
+  });
+
+  /// 点"恢复原始大小"。
+  void restore() => setState(() {
+    framing = null;
+    _stale = true;
+  });
 
   @override
   void initState() {
     super.initState();
     zoom.addListener(() {
-      if (_applying) return;
+      // 正在换矩阵时也会走到这里，"有没有放大"要等这一帧画完再改。
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) zoomed.value = framing != null;
+      });
+      if (_applying || _stale) return;
       framing = framingFromMatrix(
         zoom.value,
         viewport: _viewport,
         aspect: widget.aspect,
-        mirrored: widget.mirrored,
+        mirrored: mirrored,
       );
     });
   }
@@ -83,7 +110,7 @@ class _HostState extends State<_Host> {
       framing,
       viewport: _viewport,
       aspect: widget.aspect,
-      mirrored: widget.mirrored,
+      mirrored: mirrored,
     );
     _applying = false;
   }
@@ -91,48 +118,60 @@ class _HostState extends State<_Host> {
   @override
   void didUpdateWidget(_Host old) {
     super.didUpdateWidget(old);
-    if (old.mirrored != widget.mirrored) _apply();
+    if (old.mirrored != widget.mirrored) {
+      mirrored = widget.mirrored;
+      _stale = true;
+    }
   }
 
   @override
   void dispose() {
     zoom.dispose();
+    zoomed.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => Directionality(
     textDirection: TextDirection.ltr,
-    child: Align(
-      alignment: Alignment.topLeft,
-      child: SizedBox.fromSize(
-        size: widget.size,
-        child: LayoutBuilder(
-          builder: (context, c) {
-            if (_viewport != c.biggest) {
-              _viewport = c.biggest;
-              _apply();
-            }
-            return InteractiveViewer(
-              transformationController: zoom,
-              minScale: 1,
-              maxScale: kMaxViewScale,
-              child: Center(
-                child: AspectRatio(
-                  aspectRatio: widget.aspect,
-                  child: Transform.flip(
-                    flipX: widget.mirrored,
-                    child: const ColoredBox(
-                      key: ValueKey('视频'),
-                      color: Color(0xFF123456),
+    child: Stack(
+      children: [
+        SizedBox.fromSize(
+          size: widget.size,
+          child: LayoutBuilder(
+            builder: (context, c) {
+              if (_stale || _viewport != c.biggest) {
+                _viewport = c.biggest;
+                _stale = false;
+                _generation++;
+                _apply();
+              }
+              return InteractiveViewer(
+                key: ValueKey(_generation),
+                transformationController: zoom,
+                minScale: 1,
+                maxScale: kMaxViewScale,
+                child: Center(
+                  child: AspectRatio(
+                    aspectRatio: widget.aspect,
+                    child: Transform.flip(
+                      flipX: mirrored,
+                      child: const ColoredBox(
+                        key: ValueKey('视频'),
+                        color: Color(0xFF123456),
+                      ),
                     ),
                   ),
                 ),
-              ),
-            );
-          },
+              );
+            },
+          ),
         ),
-      ),
+        ValueListenableBuilder(
+          valueListenable: zoomed,
+          builder: (context, on, _) => on ? const Text('恢复') : const SizedBox(),
+        ),
+      ],
     ),
   );
 }
@@ -572,6 +611,77 @@ void main() {
       expect(host.zoom.value.storage[12] - x0, closeTo(50, 1e-6));
       await g.up();
       await tester.pumpAndSettle();
+    });
+
+    /// 放大后甩一下，停在惯性还在滑的时候。
+    Future<void> flingAndHold(WidgetTester tester) async {
+      await pinchAndPan(tester, const Offset(330, 180), const Offset(60, 20));
+      await tester.fling(
+        find.byType(InteractiveViewer),
+        const Offset(-60, 10),
+        1200,
+      );
+      await tester.pump(const Duration(milliseconds: 16));
+      final a = _videoAtCenter(tester, landscape);
+      await tester.pump(const Duration(milliseconds: 34));
+      final b = _videoAtCenter(tester, landscape);
+      // 要是已经停了，后面就什么也没测到。
+      expect((b - a).distance, greaterThan(0.001));
+    }
+
+    testWidgets('甩动后惯性没停就切镜像，看的还是同一处，记住的位置也对', (tester) async {
+      final host = await pump(tester, landscape);
+      await flingAndHold(tester);
+      final before = _videoAtCenter(tester, landscape);
+      // 离中线远一点，左右弄反了才看得出来。
+      expect((before.dx - 0.5).abs(), greaterThan(0.05));
+
+      host.flip();
+      // 惯性的动画比重建先跑，这一帧里它会再写一次旧位置。
+      for (var i = 0; i < 40; i++) {
+        await tester.pump(const Duration(milliseconds: 16));
+        final now = _videoAtCenter(tester, landscape);
+        expect(now.dx, closeTo(before.dx, 1e-6), reason: '第 $i 帧');
+        expect(now.dy, closeTo(before.dy, 1e-6), reason: '第 $i 帧');
+      }
+      expect(host.framing!.cx, closeTo(before.dx, 1e-6));
+      expect(host.framing!.cy, closeTo(before.dy, 1e-6));
+    });
+
+    testWidgets('甩动后惯性没停就恢复原始大小，不会又被写回去', (tester) async {
+      final host = await pump(tester, landscape);
+      await flingAndHold(tester);
+      host.restore();
+      await tester.pump(const Duration(milliseconds: 16));
+      expect(host.zoom.value, Matrix4.identity());
+      await tester.pumpAndSettle();
+      expect(host.zoom.value, Matrix4.identity());
+      expect(host.framing, isNull);
+    });
+
+    testWidgets('外面的按钮跟着"有没有放大"变，在 build 里换矩阵也不报错', (tester) async {
+      final host = await pump(tester, landscape);
+      expect(find.text('恢复'), findsNothing);
+      await pinchAndPan(tester, const Offset(380, 180), const Offset(60, 20));
+      expect(find.text('恢复'), findsOneWidget);
+      await change(tester, portrait);
+      await tester.pumpAndSettle();
+      expect(find.text('恢复'), findsOneWidget);
+      host.restore();
+      await tester.pumpAndSettle();
+      expect(find.text('恢复'), findsNothing);
+    });
+
+    testWidgets('甩动后惯性没停就转屏，看的还是同一处', (tester) async {
+      final host = await pump(tester, landscape);
+      await flingAndHold(tester);
+      final before = _videoAtCenter(tester, landscape);
+      await change(tester, portrait);
+      await tester.pumpAndSettle();
+      final now = _videoAtCenter(tester, portrait);
+      expect(now.dx, closeTo(before.dx, 1e-6));
+      expect(now.dy, closeTo(before.dy, 1e-6));
+      expect(host.framing!.cx, closeTo(before.dx, 1e-6));
     });
   });
 }
