@@ -477,6 +477,13 @@ void main() {
       expect((e.a, e.b), (sec(2), sec(6)));
     });
 
+    test('合法的值原样存下，不取整：FEAT-07 靠它认出现在是第几个八拍', () {
+      const a = Duration(microseconds: 20123457);
+      const b = Duration(microseconds: 24123461);
+      final e = engine()..setRange(a, b);
+      expect((e.a, e.b), (a, b));
+    });
+
     test('反着传：换过来', () {
       final e = engine()..setRange(sec(24), sec(20));
       expect((e.a, e.b), (sec(20), sec(24)));

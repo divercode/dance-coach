@@ -55,6 +55,7 @@ const PracticeState kOpenedBefore = PracticeState(beatDetected: 'silent');
 ///   （文件名带"镜面""镜像"时默认不镜像）。
 /// - [state]：这个视频上次保存的练习状态（A、B、节拍网格、设置……）。传 null 就是**第一次打开的新视频**：
 ///   用默认设置，1.5 秒后会自动识别节拍，识别到的声音由 [decodeAudio] 给（默认没有声音轨道）。
+///   测试结束前先 `advance` 2 秒让它跑完，不然会报"还有没到点的 Timer"。
 ///   给了 [state] 又没写 `beatDetected`、`beatGrid` 的，也会自动识别；不想要就从 [kOpenedBefore] 那样写。
 /// - [defaults]：上次用过的练习设置（新视频沿用）；null 表示还没有存过。
 /// - [metronome]：节拍器设置（开着、念数等）。
