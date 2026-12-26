@@ -645,24 +645,31 @@ class SkinPlayButton extends StatelessWidget {
     required this.icon,
     required this.tooltip,
     required this.onPressed,
+    this.compact = false,
   });
 
   final IconData icon;
   final String tooltip;
   final VoidCallback onPressed;
 
+  /// 矮屏上用小一号的（60dp），给其他几行让地方。
+  final bool compact;
+
+  static const double _compactSize = 60;
+
   @override
   Widget build(BuildContext context) {
     final skin = SkinScope.of(context);
     if (skin.id == SkinId.classic) {
       final scheme = Theme.of(context).colorScheme;
+      final size = compact ? _compactSize : 72.0;
       return SizedBox(
-        width: 72,
-        height: 72,
+        width: size,
+        height: size,
         child: IconButton.filled(
           icon: Icon(icon),
           tooltip: tooltip,
-          iconSize: 40,
+          iconSize: compact ? 34 : 40,
           style: IconButton.styleFrom(
             backgroundColor: scheme.primary,
             foregroundColor: scheme.onPrimary,
@@ -671,7 +678,7 @@ class SkinPlayButton extends StatelessWidget {
         ),
       );
     }
-    const size = 76.0;
+    final size = compact ? _compactSize : 76.0;
     final BoxDecoration deco = switch (skin.id) {
       SkinId.classic => const BoxDecoration(), // 上面已经处理
       SkinId.stage => BoxDecoration(
@@ -720,7 +727,7 @@ class SkinPlayButton extends StatelessWidget {
             child: SizedBox(
               width: size,
               height: size,
-              child: Icon(icon, size: 42, color: Colors.white),
+              child: Icon(icon, size: compact ? 34 : 42, color: Colors.white),
             ),
           ),
         ),

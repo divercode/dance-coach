@@ -13,9 +13,13 @@ class SegmentNavRow extends StatelessWidget {
     required this.nav,
     required this.onShift,
     required this.onPracticeHere,
+    this.topPadding = 4,
   });
 
   final SegmentNav nav;
+
+  /// 和上一行隔多远，矮屏上是 0。
+  final double topPadding;
 
   /// 换段：-1 上一段，1 下一段。
   final ValueChanged<int> onShift;
@@ -25,7 +29,7 @@ class SegmentNavRow extends StatelessWidget {
   Widget build(BuildContext context) {
     final here = nav.here;
     return Padding(
-      padding: const EdgeInsets.only(top: 4),
+      padding: EdgeInsets.only(top: topPadding),
       child: SizedBox(
         height: 48,
         child: Row(
