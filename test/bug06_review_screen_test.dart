@@ -260,7 +260,6 @@ void main() {
             for (final tip in ['退出全屏', '打开节拍器', '取消镜像']) find.byTooltip(tip),
             for (final tip in _bottomTips) find.byTooltip(tip),
             find.byType(TimelineBar),
-            find.byType(BeatBadge),
           ]) {
             final r = tester.getRect(f);
             expect(card.overlaps(r), isFalse, reason: '提示条 $card 盖住了 $f $r');
@@ -278,6 +277,17 @@ void main() {
             final r = tester.getRect(find.byTooltip(tip));
             expect(safe.expandToInclude(r), safe, reason: '$tip 出了安全区 $r');
           }
+
+          // 拍号在大字板里（FEAT-06 2.1）。小屏幕被这么长的提示占满时没地方放，先不显示，
+          // 提示收掉再出来。
+          final board = p.boardRect;
+          if (size == PhoneSize.normal) expect(board, isNotNull);
+          if (board != null) {
+            expect(card.overlaps(board), isFalse, reason: '提示条 $card 盖住了拍号 $board');
+          }
+          await p.advance(s(8));
+          expect(_noticeRect(tester), isNull);
+          expect(p.boardRect, isNotNull);
         });
       }
     }
@@ -360,7 +370,10 @@ void main() {
           await p.enterFullscreen();
           await p.tapTooltip('播放');
           await toStep10(p);
-          final label = tester.getRect(find.textContaining(RegExp(r'^第 10/\d+ 步$')));
+          // 练的时候进度写在大字板里，不在顶栏（FEAT-06 2.1）。
+          final label = tester.getRect(
+            find.textContaining(RegExp(r'^第 10/\d+ 步 · 第 1/3 遍$')),
+          );
           expect(label.height, lessThan(30), reason: '换行了');
           for (final tip in ['退出全屏', '上一步', '下一步', '打开节拍器', '取消镜像']) {
             expect(p.canHit(find.byTooltip(tip)), isTrue, reason: tip);

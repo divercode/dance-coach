@@ -31,6 +31,7 @@ import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
 import 'package:dance_coach/skin/skin.dart';
 import 'package:dance_coach/store.dart';
+import 'package:dance_coach/ui/big_board.dart';
 import 'package:dance_coach/ui/player_screen.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -59,6 +60,7 @@ const PracticeState kOpenedBefore = PracticeState(beatDetected: 'silent');
 ///   给了 [state] 又没写 `beatDetected`、`beatGrid` 的，也会自动识别；不想要就从 [kOpenedBefore] 那样写。
 /// - [defaults]：上次用过的练习设置（新视频沿用）；null 表示还没有存过。
 /// - [metronome]：节拍器设置（开着、念数等）。
+/// - [bigBoard]：设置里打开过“全屏大字”。
 /// - [withVideo] 为 false：没有上次的视频，停在"选择一个视频"的空状态。
 Future<PlayerHarness> pumpPlayer(
   WidgetTester tester, {
@@ -72,6 +74,7 @@ Future<PlayerHarness> pumpPlayer(
   PracticeState? state = kOpenedBefore,
   PracticeConfig? defaults,
   MetronomeSettings? metronome,
+  bool bigBoard = false,
   Skin skin = Skin.classic,
   Color videoColor = const Color(0xFF888888),
   bool withVideo = true,
@@ -97,6 +100,7 @@ Future<PlayerHarness> pumpPlayer(
       'state:${p.videoKey}': jsonEncode(state.toJson()),
     if (defaults != null) 'defaultConfig': jsonEncode(defaults.toJson()),
     if (metronome != null) 'metronome': jsonEncode(metronome.toJson()),
+    if (bigBoard) 'bigBoard': true,
   });
 
   p.video = HarnessVideo(
@@ -286,6 +290,15 @@ class PlayerHarness {
 
   /// 全屏的控件（顶栏、底栏）现在是不是显示着。
   bool get chromeVisible => canHit(find.byTooltip('退出全屏'));
+
+  /// 全屏大字板的底块在屏幕上的位置；没有显示时为 null。
+  Rect? get boardRect {
+    final f = find.descendant(
+      of: find.byType(BigBoard),
+      matching: find.byWidgetPredicate((w) => w.runtimeType == Flex),
+    );
+    return f.evaluate().isEmpty ? null : tester.getRect(f);
+  }
 
   /// 点一下全屏画面的正中间。
   Future<void> tapVideo() async {

@@ -6,6 +6,7 @@ import '../beat/metronome.dart';
 import '../models.dart';
 import '../practice_engine.dart';
 import '../skin/skin_widgets.dart';
+import '../store.dart';
 
 /// 练习设置：节拍、循环、倒计时、渐进加速。改动立即生效。
 class SettingsSheet extends StatefulWidget {
@@ -14,6 +15,7 @@ class SettingsSheet extends StatefulWidget {
     required this.engine,
     required this.beat,
     required this.click,
+    required this.bigBoard,
     required this.onStartTapAlong,
     required this.onAutoDetect,
     required this.onCancelDetect,
@@ -24,6 +26,9 @@ class SettingsSheet extends StatefulWidget {
 
   /// 节拍器声音：试听、显示载入状态（BUG-02）。
   final ClickSound click;
+
+  /// 全屏大字板用特大号（FEAT-06 2.4），改了马上生效。
+  final ValueNotifier<bool> bigBoard;
 
   /// 关掉设置面板，开始跟拍。
   final VoidCallback onStartTapAlong;
@@ -58,6 +63,19 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 const _SectionTitle('界面风格'),
                 const SizedBox(height: 4),
                 const SkinPicker(),
+                ValueListenableBuilder<bool>(
+                  valueListenable: widget.bigBoard,
+                  builder: (context, large, _) => SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('全屏大字'),
+                    subtitle: const Text('站得更远时打开，数字会挡住更多画面'),
+                    value: large,
+                    onChanged: (v) {
+                      widget.bigBoard.value = v;
+                      Store.saveBigBoard(v);
+                    },
+                  ),
+                ),
                 const SizedBox(height: 8),
                 const _SectionTitle('节拍'),
                 BeatSettingsSection(
