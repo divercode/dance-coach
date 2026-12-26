@@ -36,7 +36,10 @@ enum _NudgeTarget { a, b }
 enum _NudgeUnit { ms, beat, bar }
 
 class PlayerScreen extends StatefulWidget {
-  const PlayerScreen({super.key});
+  const PlayerScreen({super.key, @visibleForTesting this.stopwatch});
+
+  /// 测试时换成跟着假时钟走的秒表（BUG-06 2.9）；平时不传，用系统时间。
+  final Stopwatch Function()? stopwatch;
 
   @override
   State<PlayerScreen> createState() => _PlayerScreenState();
@@ -47,12 +50,16 @@ class _PlayerScreenState extends State<PlayerScreen>
   final TickSound _sound = TickSound();
   final TransformationController _zoom = TransformationController();
   late final Ticker _ticker;
-  final Stopwatch _clock = Stopwatch()..start();
+  late final Stopwatch _clock;
   Timer? _saveTimer;
   String? _savedSnapshot;
 
   VideoPlayerController? _controller;
   PracticeEngine? _engine;
+
+  /// 给测试底座取引擎用（test/support/player_harness.dart）。
+  @visibleForTesting
+  PracticeEngine? get debugEngine => _engine;
   String? _videoKey;
   String? _videoPath;
   List<Segment> _segments = [];
@@ -150,6 +157,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   @override
   void initState() {
     super.initState();
+    _clock = (widget.stopwatch?.call() ?? Stopwatch())..start();
     WidgetsBinding.instance.addObserver(this);
     // 只在倒计时、休息、播放时逐帧驱动引擎，空闲时停掉省电。
     _ticker = createTicker((_) => _onFrame());

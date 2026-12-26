@@ -48,6 +48,9 @@ dev_dependencies:
   flutter_test:
     sdk: flutter
   fake_async: any
+  clock: any
+  camera_platform_interface: any
+  video_player_platform_interface: any
 
   # The "flutter_lints" package below contains a set of recommended lints to
   # encourage good coding practices. The lint set provided by the package is
