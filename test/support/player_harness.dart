@@ -436,6 +436,16 @@ class HarnessVideo extends VideoPlayerPlatform {
   /// 播放中跳转后过多久才接着走。
   Duration seekLatency = const Duration(milliseconds: 60);
 
+  /// 播放、暂停、跳转的命令过多久才做完，默认马上。真机上要几十毫秒，做完之前报的还是旧位置。
+  Duration commandLatency = Duration.zero;
+
+  Future<void> _command(void Function() run) async {
+    if (commandLatency > Duration.zero) {
+      await Future<void>.delayed(commandLatency);
+    }
+    run();
+  }
+
   final Map<int, HarnessPlayer> _players = {};
   int _nextId = 1;
 
@@ -488,12 +498,14 @@ class HarnessVideo extends VideoPlayerPlatform {
   Future<void> setPlaybackSpeed(int playerId, double speed) async =>
       _players[playerId]?._setSpeed(speed);
   @override
-  Future<void> seekTo(int playerId, Duration position) async =>
-      _players[playerId]?._seek(position);
+  Future<void> seekTo(int playerId, Duration position) =>
+      _command(() => _players[playerId]?._seek(position));
   @override
-  Future<void> play(int playerId) async => _players[playerId]?._play();
+  Future<void> play(int playerId) =>
+      _command(() => _players[playerId]?._play());
   @override
-  Future<void> pause(int playerId) async => _players[playerId]?._pause();
+  Future<void> pause(int playerId) =>
+      _command(() => _players[playerId]?._pause());
   @override
   Future<Duration> getPosition(int playerId) async =>
       _players[playerId]?.position ?? Duration.zero;

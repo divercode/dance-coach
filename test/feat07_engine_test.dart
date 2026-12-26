@@ -122,11 +122,7 @@ void main() {
     });
 
     test('休息完还要倒计时：先重新歇，再重新数', () async {
-      final h = Harness(
-        config: counting.copyWith(
-          restSeconds: 2,
-        ),
-      );
+      final h = Harness(config: counting.copyWith(restSeconds: 2));
       h.engine.setRange(sec(4), sec(8));
       await h.engine.togglePlay();
       await h.run(sec(8.5));
@@ -146,10 +142,7 @@ void main() {
 
     test('分解练习第 2 步的倒计时中：还是这一步，停在这一步的起点', () async {
       final h = Harness(
-        config: counting.copyWith(
-          drillMode: DrillMode.each,
-          repeatCount: 1,
-        ),
+        config: counting.copyWith(drillMode: DrillMode.each, repeatCount: 1),
       );
       h.engine.setGrid(grid120);
       h.engine.setRange(sec(4), sec(12));
@@ -292,9 +285,7 @@ void main() {
     final left = s.heard.where((h) => h.$1 >= from).toList();
     final heard = [...left];
     for (final (t, n) in s.crossings.where((c) => c.$1 >= from)) {
-      final i = left.indexWhere(
-        (h) => h.$2 == n && (h.$1 - t).abs() <= ms(60),
-      );
+      final i = left.indexWhere((h) => h.$2 == n && (h.$1 - t).abs() <= ms(60));
       // 收尾时最后一拍可能还没念到
       if (i == -1 && s.now - t < ms(60)) continue;
       expect(i, isNot(-1), reason: '视频在 $t 播到"$n"，没有念。听到的：$heard');
