@@ -30,6 +30,7 @@ import 'bili_download_page.dart';
 import 'notice_bar.dart';
 import 'settings_sheet.dart';
 import 'timeline_bar.dart';
+import 'view_framing.dart';
 
 enum _NudgeTarget { a, b }
 
@@ -54,6 +55,23 @@ class _PlayerScreenState extends State<PlayerScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final TickSound _sound = TickSound();
   final TransformationController _zoom = TransformationController();
+
+  /// 画面放大到哪里（FEAT-06 2.3），null 是没放大。只有手指让 [_zoom] 变了才更新它，
+  /// 其他时候都由它算 [_zoom]，写法见 view_framing.dart 开头。
+  Framing? _framing;
+
+  /// 画面区域的大小，[_zoom] 是按它算的。
+  Size _viewport = Size.zero;
+
+  /// 取景、镜像、视频换了，[_zoom] 等下一次排版重算。
+  bool _zoomStale = false;
+  bool _applyingZoom = false;
+
+  /// 重算一次就换一个 InteractiveViewer，手指甩出去的惯性跟着旧的一起停掉。
+  int _zoomGeneration = 0;
+
+  /// 上面换 InteractiveViewer、进出全屏、转屏时，视频组件整个挪过去，不重建，画面不会闪。
+  final GlobalKey _videoViewKey = GlobalKey();
   late final Ticker _ticker;
   late final Stopwatch _clock;
   Timer? _saveTimer;
@@ -188,6 +206,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _ticker = createTicker((_) => _onFrame());
     WakelockPlus.enable().catchError((Object _) {});
     _sound.init();
+    _zoom.addListener(_onZoomChanged);
     Store.loadMetronome().then((s) {
       _savedMetronome = s;
       // 按保存的"兼容发声"开关载入节拍器声音（BUG-02）。
@@ -529,7 +548,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         _videoKey = key;
         _videoPath = path;
         _segments = segments;
-        _zoom.value = Matrix4.identity();
+        _framing = saved?.framing;
+        _zoomStale = true;
         _mirrored = saved?.mirrored ?? !preMirrored;
         _savedSnapshot = _snapshot();
       });
@@ -985,6 +1005,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         beatAuto: _beat.autoConfidence,
         beatReviewPrompted: _beat.reviewPrompted,
         beatDetectErrors: _beat.detectErrors,
+        framing: _framing,
       ).toJson(),
     );
   }
@@ -1011,8 +1032,53 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   void _toggleMirror() {
-    setState(() => _mirrored = !_mirrored);
+    setState(() {
+      _mirrored = !_mirrored;
+      _zoomStale = true; // 还看着同一个人（FEAT-06 2.3）
+    });
     _scheduleSave();
+  }
+
+  // ------------------------------------------------------------ 放大的位置（FEAT-06 2.3）
+
+  /// 手指缩放、拖动（包括松手后的惯性）了画面：记住现在看着哪里。
+  void _onZoomChanged() {
+    final controller = _controller;
+    if (_applyingZoom || _zoomStale || controller == null) return;
+    final next = framingFromMatrix(
+      _zoom.value,
+      viewport: _viewport,
+      aspect: controller.value.aspectRatio,
+      mirrored: _mirrored,
+    );
+    if (next == _framing) return;
+    _framing = next;
+    _scheduleSave();
+  }
+
+  /// 画面区域有多大、取景有没有换，排版时才知道，在 LayoutBuilder 里调用。
+  void _syncZoom(Size viewport, double aspect) {
+    if (!_zoomStale && _viewport == viewport) return;
+    _viewport = viewport;
+    _zoomStale = false;
+    _zoomGeneration++;
+    _applyingZoom = true;
+    _zoom.value = matrixFromFraming(
+      _framing,
+      viewport: viewport,
+      aspect: aspect,
+      mirrored: _mirrored,
+    );
+    _applyingZoom = false;
+  }
+
+  /// "恢复原始大小"：记住的位置也不要了，马上存一次，这时退出 App 下次也不会又放大。
+  void _resetZoom() {
+    setState(() {
+      _framing = null;
+      _zoomStale = true;
+    });
+    _flushSave();
   }
 
   /// 提示一句，显示在画面上部（BUG-06 2.3）。普通的 4 秒后消失，带按钮的 8 秒。
@@ -1219,7 +1285,6 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _enterFullscreen() async {
     final aspect = _controller?.value.aspectRatio ?? 16 / 9;
-    _zoom.value = Matrix4.identity();
     setState(() {
       _fullscreen = true;
       _chromeVisible = true;
@@ -1239,7 +1304,6 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _exitFullscreen() async {
     _hideTimer?.cancel();
-    _zoom.value = Matrix4.identity();
     setState(() => _fullscreen = false);
     await _restoreSystemUi();
   }
@@ -1827,7 +1891,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                       SkinOverlayButton(
                         icon: Icons.zoom_in_map,
                         tooltip: '恢复原始大小',
-                        onPressed: () => _zoom.value = Matrix4.identity(),
+                        onPressed: _resetZoom,
                       ),
                     ],
                   ),
@@ -1882,23 +1946,29 @@ class _PlayerScreenState extends State<PlayerScreen>
     required VoidCallback onTap,
   }) {
     final aspect = controller.value.aspectRatio;
-    return InteractiveViewer(
-      transformationController: _zoom,
-      minScale: 1,
-      maxScale: 4,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Center(
-          child: AspectRatio(
-            aspectRatio: aspect > 0 ? aspect : 16 / 9,
-            child: Transform.flip(
-              flipX: _mirrored,
-              child: VideoPlayer(controller),
+    return LayoutBuilder(
+      builder: (context, box) {
+        _syncZoom(box.biggest, aspect);
+        return InteractiveViewer(
+          key: ValueKey(_zoomGeneration),
+          transformationController: _zoom,
+          minScale: 1,
+          maxScale: kMaxViewScale,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: Center(
+              child: AspectRatio(
+                aspectRatio: aspect > 0 ? aspect : 16 / 9,
+                child: Transform.flip(
+                  flipX: _mirrored,
+                  child: VideoPlayer(controller, key: _videoViewKey),
+                ),
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
