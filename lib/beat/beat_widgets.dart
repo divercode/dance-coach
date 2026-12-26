@@ -668,41 +668,51 @@ class BeatSettingsSection extends StatelessWidget {
 
   Future<void> _editBpm(BuildContext context, BeatGrid grid) async {
     final controller = TextEditingController(text: grid.bpm.toStringAsFixed(1));
-    final value = await showDialog<double>(
+    String? error;
+    final next = await showDialog<BeatGrid>(
       context: context,
       animationStyle: AnimationStyle.noAnimation, // OPT-06：同"重新自动识别？"
-      builder: (context) => AlertDialog(
-        title: const Text('输入 BPM'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(helperText: '40～240'),
-          onSubmitted: (v) => Navigator.pop(context, double.tryParse(v)),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.pop(context, double.tryParse(controller.text)),
-            child: const Text('确定'),
-          ),
-        ],
+      builder: (context) => StatefulBuilder(
+        builder: (context, setState) {
+          // 输错了就在输入框下面说，对话框不关：关掉再提示会被设置面板挡住（BUG-06 2.3）。
+          void submit() {
+            final value = double.tryParse(controller.text.trim());
+            final next = value == null || !value.isFinite
+                ? null
+                : grid.withBpm(value);
+            if (next != null) {
+              Navigator.pop(context, next);
+            } else {
+              setState(() => error = 'BPM 要在 40～240 之间');
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('输入 BPM'),
+            content: TextField(
+              controller: controller,
+              autofocus: true,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: InputDecoration(
+                helperText: '40～240',
+                errorText: error,
+              ),
+              onSubmitted: (_) => submit(),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消'),
+              ),
+              FilledButton(onPressed: submit, child: const Text('确定')),
+            ],
+          );
+        },
       ),
     );
-    if (value == null) return;
-    final next = grid.withBpm(value);
-    if (next == null) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('BPM 要在 40～240 之间')));
-      }
-      return;
-    }
-    beat.setGrid(next);
+    if (next != null) beat.setGrid(next);
   }
 
   static Widget _hint(String text, Color color, ThemeData theme) => Padding(

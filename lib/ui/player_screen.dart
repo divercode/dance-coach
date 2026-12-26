@@ -110,10 +110,13 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 第一次用某种输出方式开节拍器、这种方式还没校准过：提示一次"自动校准一次"（FEAT-05 2.4；
   /// OPT-07 3.2 时只提示蓝牙）。每种输出方式、每个蓝牙设备（OPT-08 2.4）只提示一次，关掉就不再提示。
+  ///
+  /// 设置面板、别的页面盖着播放页时看不到提示，先不出，回来再看要不要出（[didChangeDependencies]）。
   void _maybePromptCalibrate() {
     final s = _beat.settings;
     final output = _latency.output;
     if (!mounted ||
+        !_onTop ||
         !_beat.active ||
         s.promptedOutputs.contains(output) ||
         s.isCalibrated(_click.engine, output)) {
@@ -158,6 +161,23 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 正在跟拍：下方控件换成敲击面板。
   bool _tapAlong = false;
+
+  /// 播放页在最上面，没有被面板、对话框、别的页面盖着。
+  bool _onTop = true;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final onTop = ModalRoute.of(context)?.isCurrent ?? true;
+    if (onTop == _onTop) return;
+    _onTop = onTop;
+    if (onTop) {
+      // 现在正在重建，提示要等这一帧画完再出。
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _maybePromptCalibrate(),
+      );
+    }
+  }
 
   @override
   void initState() {
@@ -339,6 +359,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     final starting =
         engine.phase == PracticePhase.idle ||
         engine.phase == PracticePhase.finished;
+    // 小屏、横屏上提示条会压在倒计时的大数字上：没有按钮的先收起来。
+    if (starting &&
+        engine.practiceMode &&
+        engine.config.countdownType != CountdownType.off) {
+      _notice.hidePlain();
+    }
     if (starting &&
         engine.practiceMode &&
         engine.config.drillMode != DrillMode.off) {
@@ -710,9 +736,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     } else if (!s.enabled && _beat.needsReviewPrompt) {
       // FEAT-04 2.3：可信度中的网格，第一次打开节拍器时提示核对。
       _beat.markReviewPrompted();
+      // 小屏上只放得下两行；怎么改，设置里写着。
       _toast(
-        '节拍是自动识别的，建议核对：听报数，该念"一"的地方不是"一"，'
-        '就在设置里点"\'1\'不对？"改',
+        '节拍是自动识别的，建议核对：报数的"一"不对就去改',
         actionLabel: '去设置',
         onAction: _showSettings,
         long: true,
@@ -1761,36 +1787,52 @@ class _PlayerScreenState extends State<PlayerScreen>
             top: 8,
             left: 8,
             right: 8,
-            child: Row(
-              children: [
-                SkinOverlayButton(
-                  icon: Icons.video_library_outlined,
-                  tooltip: '换一个视频',
-                  onPressed: _pickVideo,
+            // 四个按钮要 208dp。横屏的小手机上画面没这么宽，一起缩小一点，最右边的还点得到。
+            child: LayoutBuilder(
+              builder: (context, box) => FittedBox(
+                child: SizedBox(
+                  width: box.maxWidth.clamp(208, double.infinity),
+                  child: Row(
+                    children: [
+                      SkinOverlayButton(
+                        icon: Icons.video_library_outlined,
+                        tooltip: '换一个视频',
+                        onPressed: _pickVideo,
+                      ),
+                      const SizedBox(width: 8),
+                      SkinOverlayButton(
+                        icon: Icons.download,
+                        tooltip: '从 B 站下载',
+                        onPressed: _openBili,
+                      ),
+                      // 分解练习的进度很长，窄屏上放不下就缩小，不把右边的按钮挤出去。
+                      Expanded(
+                        child: Center(
+                          child: switch (_loopLabel(engine, skin)) {
+                            final label? => FittedBox(
+                              fit: BoxFit.scaleDown,
+                              child: SkinBadge(label),
+                            ),
+                            null => null,
+                          },
+                        ),
+                      ),
+                      SkinOverlayButton(
+                        icon: Icons.flip,
+                        tooltip: _mirrored ? '取消镜像' : '镜像',
+                        active: _mirrored,
+                        onPressed: _toggleMirror,
+                      ),
+                      const SizedBox(width: 8),
+                      SkinOverlayButton(
+                        icon: Icons.zoom_in_map,
+                        tooltip: '恢复原始大小',
+                        onPressed: () => _zoom.value = Matrix4.identity(),
+                      ),
+                    ],
+                  ),
                 ),
-                const SizedBox(width: 8),
-                SkinOverlayButton(
-                  icon: Icons.download,
-                  tooltip: '从 B 站下载',
-                  onPressed: _openBili,
-                ),
-                const Spacer(),
-                if (_loopLabel(engine, skin) case final label?)
-                  SkinBadge(label),
-                const Spacer(),
-                SkinOverlayButton(
-                  icon: Icons.flip,
-                  tooltip: _mirrored ? '取消镜像' : '镜像',
-                  active: _mirrored,
-                  onPressed: _toggleMirror,
-                ),
-                const SizedBox(width: 8),
-                SkinOverlayButton(
-                  icon: Icons.zoom_in_map,
-                  tooltip: '恢复原始大小',
-                  onPressed: () => _zoom.value = Matrix4.identity(),
-                ),
-              ],
+              ),
             ),
           ),
           if (_mirrored)

@@ -65,6 +65,11 @@ class NoticeController extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 收起没有按钮的提示；有按钮的留着，还要点它。
+  void hidePlain() {
+    if (_current?.actionLabel == null) hide();
+  }
+
   /// 排版完才知道多高；这时提示可能已经没了，不能再把 0 改回去。
   void _measured(double value) {
     if (_current != null) _extent.value = value;
