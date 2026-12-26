@@ -139,6 +139,10 @@ class PracticeEngine extends ChangeNotifier {
   /// 设了 A 或 B 且开着循环时，按"练习"方式播放；否则就是普通播放。
   bool get practiceMode => _loopEnabled && (_a != null || _b != null);
 
+  /// 到了 B 点真的会折返或停下（FEAT-07）。练完设成"继续往后播"、已经过了 B 以后，A、B 和循环开关
+  /// 都还在，但已经是自由播放，这时是 false。
+  bool get looping => practiceMode && !_freeRun;
+
   Duration _lastTick = Duration.zero;
   Duration get _now => clock?.call() ?? _lastTick;
 
@@ -248,6 +252,10 @@ class PracticeEngine extends ChangeNotifier {
     return s < Duration.zero ? Duration.zero : s;
   }
 
+  /// 倒计时、休息完从哪里开始播。这时去掉了 A、B 的话（[_leaveLoop]），视频还停在原来的起点，
+  /// 不能按"没有 A 就是片头"算。
+  Duration get _waitPoint => _freeRun ? position.value : startPoint;
+
   // ---------------------------------------------------------------- 给节拍器的"开始计划"（OPT-03）
 
   /// 每次开始播放（点播放、倒计时 / 休息结束、AB 直接跳回）加一。
@@ -330,7 +338,7 @@ class PracticeEngine extends ChangeNotifier {
     switch (_phase) {
       case PracticePhase.countdown:
         return PlannedStart(
-          from: startPoint,
+          from: _waitPoint,
           at: countdownPlayAt,
           speed: _currentSpeed,
           serial: _startSerial + 1,
@@ -338,7 +346,7 @@ class PracticeEngine extends ChangeNotifier {
       case PracticePhase.resting:
         if (_countdownActiveFor(_loopIndex)) return null;
         return PlannedStart(
-          from: startPoint,
+          from: _waitPoint,
           at: _deadline,
           speed: _currentSpeed,
           serial: _startSerial + 1,
@@ -551,6 +559,9 @@ class PracticeEngine extends ChangeNotifier {
     final (pos, exact) = await _playingPosition(end);
     if (_phase != PracticePhase.playing) return;
     position.value = pos > player.duration ? player.duration : pos;
+    // 循环练习中关掉循环、已经播过 B 点：这次练习到此为止，算自由播放。
+    // 之后再打开循环或另选一段，遍数从头算（BUG-06 2.1）。
+    if (!_freeRun && !practiceMode && _b != null && pos >= _b!) _freeRun = true;
     // 终点判定只用精确位置。
     if (!exact) return;
 
@@ -640,7 +651,7 @@ class PracticeEngine extends ChangeNotifier {
           ? Duration.zero
           : Duration(
               microseconds:
-                  (gapToFirstBeat(g, startPoint).inMicroseconds / _currentSpeed)
+                  (gapToFirstBeat(g, _waitPoint).inMicroseconds / _currentSpeed)
                       .round(),
             );
       if (_countLastGap >= _countInterval) _countLastGap = Duration.zero;
@@ -657,7 +668,7 @@ class PracticeEngine extends ChangeNotifier {
     _countNumbers = !byBeats
         ? const []
         : grid != null
-        ? countdownNumbersBefore(grid, startPoint, _countdownTotal)
+        ? countdownNumbersBefore(grid, _waitPoint, _countdownTotal)
         : countdownNumbers(_countdownTotal);
     _phase = PracticePhase.countdown;
     _launched = false;
@@ -859,7 +870,7 @@ class PracticeEngine extends ChangeNotifier {
     _cancelJump();
     await player.pause();
     if (launched) {
-      final start = startPoint;
+      final start = _waitPoint;
       await player.seekTo(start);
       _markSeek(start);
     }
@@ -901,12 +912,42 @@ class PracticeEngine extends ChangeNotifier {
     if (practiceMode) {
       await _startPractice();
     } else {
+      _freeRun = true; // 先记下：下面还没做完就打开循环，也要转成循环练习（BUG-06 2.1）
       await player.pause();
       await player.seekTo(Duration.zero);
       _markSeek(Duration.zero);
       await _startFree();
     }
     _notify();
+  });
+
+  /// 倒计时、休息中重新等当前这一遍（FEAT-07 2.1 的"退"）：回到这一遍的起点，从头倒计时（从头休息）。
+  /// 第几遍、分解练习第几步都不变。别的状态什么都不做。
+  Future<void> rewait() => _serial(() async {
+    final waiting = _phase;
+    if (waiting != PracticePhase.countdown &&
+        waiting != PracticePhase.resting) {
+      return;
+    }
+    final start = _waitPoint;
+    _phase = PracticePhase.paused; // 停好之前不给节拍器旧的开始时刻（[plannedStart]）
+    _launched = false; // 视频可能已经提前起播了（OPT-05）
+    await player.pause();
+    await player.seekTo(start);
+    _markSeek(start);
+    // 第一拍的字可能已经提前念了。换个编号，节拍器才会给重新等完的这一次再排一遍。
+    _startSerial++;
+    if (waiting == PracticePhase.resting && _config.restSeconds > 0) {
+      _phase = PracticePhase.resting;
+      _restRemaining = _config.restSeconds;
+      _deadline = _now + Duration(seconds: _config.restSeconds);
+      _notify();
+    } else if (waiting == PracticePhase.countdown ||
+        _countdownActiveFor(_loopIndex)) {
+      _beginCountdown();
+    } else {
+      await _play(fresh: true); // 休息中把休息改成了 0 秒
+    }
   });
 
   /// 从当前位置直接播放，不倒计时、不循环（跟拍设置节拍时用）。
@@ -986,7 +1027,40 @@ class PracticeEngine extends ChangeNotifier {
 
   void setLoopEnabled(bool value) {
     _loopEnabled = value;
+    if (value) _loopIfReady();
     _notify();
+  }
+
+  /// 自由播放中用户设好了 A、B（循环开着）：转成循环练习，画面不停（BUG-06 2.1）。
+  /// 只由用户动 A、B 和循环开关的方法调用，所以跟拍、"播完继续播"不会自己变成循环。
+  ///
+  /// 遍数记成 0：到 B 点（或已经过了 B 点）时走和平时一样的段尾流程，回到 A 正好是第 1 遍，
+  /// 休息、倒计时、渐进加速的档位、节拍器的跳转计划都不用另外处理。
+  void _loopIfReady() {
+    bool ready() => _freeRun && _loopEnabled && _a != null && _b != null;
+    if (!ready()) return;
+    // 排队：点播放、暂停可能还没执行完，等它做完再看是在播还是停着。
+    _serial(() async {
+      if (!ready()) return;
+      _freeRun = false;
+      _loopIndex = 0;
+      _resetDrill();
+      // 停着：留在原处，再点播放就从 A 点开始练。
+      if (_phase == PracticePhase.paused) _phase = PracticePhase.idle;
+      _notify();
+    });
+  }
+
+  /// 去掉了点、凑不成一段了，或者关着循环时改了点：这次练习到此为止，改成自由播放
+  /// （倒计时、休息照样数完）。不然只剩一个 A 点时播到视频末尾还会跳回来，
+  /// 重新框好一段时遍数接着旧的算（BUG-06 2.1）。
+  void _leaveLoop() {
+    if (_loopEnabled && _a != null && _b != null) return;
+    if (_phase == PracticePhase.idle || _phase == PracticePhase.finished) {
+      return;
+    }
+    _freeRun = true;
+    _loopIndex = 0;
   }
 
   void setA(Duration value) {
@@ -994,6 +1068,8 @@ class PracticeEngine extends ChangeNotifier {
     _resetDrill();
     _a = _clamp(value);
     _normalizeAB();
+    if (!_loopEnabled) _leaveLoop();
+    _loopIfReady();
     _notify();
   }
 
@@ -1002,6 +1078,21 @@ class PracticeEngine extends ChangeNotifier {
     _resetDrill();
     _b = _clamp(value);
     _normalizeAB();
+    if (!_loopEnabled) _leaveLoop();
+    _loopIfReady();
+    _notify();
+  }
+
+  /// 整段换掉：A、B 一次设好，不经过中间状态（分两次设会被 [_normalizeAB] 交换或压短，BUG-06 2.2）。
+  /// 传 null 就是没有这个点。
+  void setRange(Duration? a, Duration? b) {
+    _cancelJump();
+    _resetDrill();
+    _a = a == null ? null : _clamp(a);
+    _b = b == null ? null : _clamp(b);
+    _normalizeAB();
+    _leaveLoop();
+    _loopIfReady();
     _notify();
   }
 
@@ -1017,6 +1108,7 @@ class PracticeEngine extends ChangeNotifier {
     _resetDrill();
     _a = null;
     _b = null;
+    _leaveLoop();
     _notify();
   }
 
