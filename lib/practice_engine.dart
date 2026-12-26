@@ -139,6 +139,10 @@ class PracticeEngine extends ChangeNotifier {
   /// 设了 A 或 B 且开着循环时，按"练习"方式播放；否则就是普通播放。
   bool get practiceMode => _loopEnabled && (_a != null || _b != null);
 
+  /// 到了 B 点真的会折返或停下（FEAT-07）。练完设成"继续往后播"、已经过了 B 以后，A、B 和循环开关
+  /// 都还在，但已经是自由播放，这时是 false。
+  bool get looping => practiceMode && !_freeRun;
+
   Duration _lastTick = Duration.zero;
   Duration get _now => clock?.call() ?? _lastTick;
 
@@ -915,6 +919,35 @@ class PracticeEngine extends ChangeNotifier {
       await _startFree();
     }
     _notify();
+  });
+
+  /// 倒计时、休息中重新等当前这一遍（FEAT-07 2.1 的"退"）：回到这一遍的起点，从头倒计时（从头休息）。
+  /// 第几遍、分解练习第几步都不变。别的状态什么都不做。
+  Future<void> rewait() => _serial(() async {
+    final waiting = _phase;
+    if (waiting != PracticePhase.countdown &&
+        waiting != PracticePhase.resting) {
+      return;
+    }
+    final start = _waitPoint;
+    _phase = PracticePhase.paused; // 停好之前不给节拍器旧的开始时刻（[plannedStart]）
+    _launched = false; // 视频可能已经提前起播了（OPT-05）
+    await player.pause();
+    await player.seekTo(start);
+    _markSeek(start);
+    // 第一拍的字可能已经提前念了。换个编号，节拍器才会给重新等完的这一次再排一遍。
+    _startSerial++;
+    if (waiting == PracticePhase.resting && _config.restSeconds > 0) {
+      _phase = PracticePhase.resting;
+      _restRemaining = _config.restSeconds;
+      _deadline = _now + Duration(seconds: _config.restSeconds);
+      _notify();
+    } else if (waiting == PracticePhase.countdown ||
+        _countdownActiveFor(_loopIndex)) {
+      _beginCountdown();
+    } else {
+      await _play(fresh: true); // 休息中把休息改成了 0 秒
+    }
   });
 
   /// 从当前位置直接播放，不倒计时、不循环（跟拍设置节拍时用）。
