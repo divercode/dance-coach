@@ -219,24 +219,20 @@ BigBoardLayout? bigBoardLayout({
   // 左侧高度不够时右侧也不够，不再去试，控件显示、隐藏时就不会左右来回跳。
   //
   // 特大号常常只比黑边宽几个 dp，压在画面上会挡掉一大块，跳舞的人可能正好在那里。
-  // 两侧都不能原样放下时，缩到不小于 0.85 倍就放得下的，缩到刚好放得下，还是先左后右。
+  // 所以缩到 0.85 倍或以上就放得下的也算放得下，place 里缩到刚好放得下。
+  // 两侧各看一次就定，左侧要缩一点、右侧能原样放下时也用左侧：要是先找能原样放下的，
+  // 左侧稍窄几个 dp 时，黑边一点点变窄会左、右、左、右来回换。
+  final needed = number * (large ? kBigBoardMinFit : 1) * digitWidth + 2 * _pad;
   final left = Rect.fromLTRB(free.left, free.top, video.left, free.bottom);
   final right = Rect.fromLTRB(video.right, free.top, free.right, free.bottom);
-  (BigBoardSpot, Rect)? sideFor(double width) => left.width >= width
+  final (spot, side) = left.width >= needed
       ? (BigBoardSpot.left, left)
-      : right.width >= width
-      ? (BigBoardSpot.right, right)
-      : null;
-  final side =
-      sideFor(width) ??
-      (large
-          ? sideFor(number * kBigBoardMinFit * digitWidth + 2 * _pad)
-          : null);
-  if (side case (final spot, final area)) {
-    final layout = place(spot, area, Axis.vertical);
+      : (BigBoardSpot.right, right);
+  if (side.width >= needed) {
+    final layout = place(spot, side, Axis.vertical);
     // 控件一显示高度可能就不够了，宁可缩小一点也留在黑边里，不跳到画面上；
     // 比按宽度定好的大小再缩掉一半以上才换地方。
-    final fitted = math.min(number, (area.width - 2 * _pad) / digitWidth);
+    final fitted = math.min(number, (side.width - 2 * _pad) / digitWidth);
     if (layout != null && layout.numberSize >= fitted / 2) return layout;
   }
   final top = Rect.fromLTRB(

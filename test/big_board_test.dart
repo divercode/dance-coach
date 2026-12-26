@@ -477,17 +477,89 @@ void main() {
       expect(wide.numberSize, closeTo(full, 1e-9));
     });
 
-    test('左侧要缩、右侧能原样放下的特大号，仍原样放在右侧', () {
-      // 黄油体连留空要 72.2 宽，左侧扣掉 6 剩 70.3。
-      final l = _layout(
+    test('左侧要缩一点、右侧能原样放下的特大号，仍先用左侧', () {
+      BigBoardLayout at(double left) => _layout(
         _phone,
         16 / 9,
         large: true,
-        safeArea: const EdgeInsets.only(left: 6),
+        safeArea: EdgeInsets.only(left: left),
         digitWidth: _digitWidths[SkinId.stage]!,
       )!;
-      expect(l.spot, BigBoardSpot.right);
-      expect(l.numberSize, closeTo(394 * 0.32, 1e-9));
+      // 黄油体连留空要 72.2 宽，左侧扣掉 6 剩 70.3，缩到 0.97 倍；扣掉 14 要缩到 0.85 倍以下。
+      expect(at(6).spot, BigBoardSpot.left);
+      expect(at(6).numberSize, closeTo(122.4, 0.1));
+      expect(at(14).spot, BigBoardSpot.right);
+      expect(at(14).numberSize, closeTo(394 * 0.32, 1e-9));
+    });
+
+    test('黑边一点点变窄：只会从左侧换到右侧、再换到画面上，不来回换', () {
+      // 差一点点时最容易来回换：挖孔、圆角只占左侧几个 dp，两侧一个要缩、一个不用缩。
+      const insets = [0.0, 3.0, 5.0, 8.0, 11.0, 24.0, 47.0];
+      final seen = <BigBoardSpot>{};
+      for (final size in [_phone, _landscape, const Size(1280, 800)]) {
+        for (final digitWidth in _digitWidths.values.toSet()) {
+          for (final large in [false, true]) {
+            void check(
+              String what,
+              Iterable<double> values,
+              (double, EdgeInsets) Function(double) at,
+            ) {
+              var last = BigBoardSpot.left;
+              for (final value in values) {
+                final (aspect, safeArea) = at(value);
+                final spot = _layout(
+                  size,
+                  aspect,
+                  large: large,
+                  safeArea: safeArea,
+                  digitWidth: digitWidth,
+                )!.spot;
+                if (spot == last) continue;
+                expect(
+                  spot == BigBoardSpot.onVideo ||
+                      (last == BigBoardSpot.left && spot == BigBoardSpot.right),
+                  isTrue,
+                  reason:
+                      '$size 数字宽 $digitWidth 特大 $large $what '
+                      '到 $value 时从 $last 换到 $spot',
+                );
+                seen.add(last = spot);
+              }
+            }
+
+            final aspects = [
+              for (var a = 1.0; a < size.aspectRatio; a += 0.001) a,
+            ];
+            final widths = [for (var w = 0.0; w <= 60; w += 0.1) w];
+            for (final other in insets) {
+              check(
+                '左边占掉 $other，宽高比',
+                aspects,
+                (a) => (a, EdgeInsets.only(left: other)),
+              );
+              check(
+                '右边占掉 $other，宽高比',
+                aspects,
+                (a) => (a, EdgeInsets.only(right: other)),
+              );
+              for (final aspect in [1.3, 1.5, 1.7, 16 / 9]) {
+                if (aspect > size.aspectRatio) continue;
+                check(
+                  '宽高比 $aspect，右边占掉 $other，左边占掉',
+                  widths,
+                  (w) => (aspect, EdgeInsets.only(left: w, right: other)),
+                );
+                check(
+                  '宽高比 $aspect，左边占掉 $other，右边占掉',
+                  widths,
+                  (w) => (aspect, EdgeInsets.only(left: other, right: w)),
+                );
+              }
+            }
+          }
+        }
+      }
+      expect(seen, {BigBoardSpot.right, BigBoardSpot.onVideo});
     });
 
     test('默认号不为了放进黑边缩小', () {
