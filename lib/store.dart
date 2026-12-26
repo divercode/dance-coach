@@ -5,6 +5,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'beat/beat_grid.dart';
 import 'beat/start_latency.dart';
 import 'models.dart';
+import 'ui/view_framing.dart';
 
 /// 离开一个视频时的练习状态，下次打开同一个视频时恢复。
 class PracticeState {
@@ -21,6 +22,7 @@ class PracticeState {
     this.beatAuto,
     this.beatReviewPrompted = false,
     this.beatDetectErrors = 0,
+    this.framing,
   });
 
   /// FEAT-04：这个视频自动识别过的结果（`high` / `medium` / `silent` / `noBeat` /
@@ -52,6 +54,9 @@ class PracticeState {
   /// 网格是从只保存了 BPM 的旧数据推出来的，起拍点不可信，建议重新跟拍。
   final bool beatGridLegacy;
 
+  /// 画面放大到哪里（FEAT-06），null 表示没有放大。
+  final Framing? framing;
+
   Map<String, Object?> toJson() => {
     if (a != null) 'aMs': a!.inMilliseconds,
     if (b != null) 'bMs': b!.inMilliseconds,
@@ -65,6 +70,7 @@ class PracticeState {
     if (beatAuto != null) 'beatAuto': beatAuto,
     if (beatReviewPrompted) 'beatReviewPrompted': true,
     if (beatDetectErrors > 0) 'beatDetectErrors': beatDetectErrors,
+    if (framing != null) 'framing': framing!.toJson(),
   };
 
   factory PracticeState.fromJson(Map<String, Object?> j) {
@@ -94,6 +100,7 @@ class PracticeState {
       loopEnabled: j['loop'] as bool? ?? true,
       mirrored: j['mirrored'] as bool?,
       bpm: bpm,
+      framing: Framing.fromJson(j['framing']),
     );
   }
 }
@@ -223,6 +230,19 @@ class Store {
   static Future<void> saveExportLabels(bool value) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_exportLabelsKey, value);
+  }
+
+  static const _bigBoardKey = 'bigBoard';
+
+  /// 全屏大字板是否用特大号（FEAT-06），所有视频共用，默认关。
+  static Future<bool> loadBigBoard() async {
+    final prefs = await SharedPreferences.getInstance();
+    return prefs.getBool(_bigBoardKey) ?? false;
+  }
+
+  static Future<void> saveBigBoard(bool value) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_bigBoardKey, value);
   }
 
   /// 记下文件路径对应的视频标识，删除文件时用来清理它的数据。

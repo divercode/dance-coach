@@ -1,0 +1,497 @@
+// 全屏大字板（FEAT-06 2.1）：站在两三米外也看得清的拍号、遍数。
+//
+// 分三层：bigBoardContent 决定写什么，bigBoardLayout 决定多大、放哪里，BigBoard 负责画。
+// 前两个是纯函数，状态和尺寸的组合都在单元测试里过。
+
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../models.dart';
+import '../practice_engine.dart';
+import '../skin/skin.dart';
+import 'view_framing.dart';
+
+/// 数字字号占屏幕短边的比例：默认，和打开"全屏大字"以后。
+const double kBigBoardScale = 0.2;
+const double kBigBoardLargeScale = 0.32;
+
+/// 小字是数字的 0.3 倍，最小 16。
+const double kBigBoardNoteScale = 0.3;
+const double kBigBoardMinNote = 16;
+
+/// 数字四周留的空。故意留得少：20:9 的屏幕播 16:9，左边黑边只有 92 宽，要放得下 82 号的数字。
+const double _pad = 4;
+
+/// 离屏幕边（或顶栏）的距离，和竖屏的拍号徽章一致。
+const double _margin = 12;
+
+const double _noteHeight = 1.2;
+
+/// 分解进度里"第几步"和"第几遍"之间的分隔。
+const String _separator = ' · ';
+
+/// 大字板上写什么；整个不显示时用 null。
+@immutable
+class BigBoardContent {
+  const BigBoardContent({
+    required this.number,
+    this.isOne = false,
+    this.notes = const [],
+    this.label = '',
+  });
+
+  /// 大数字：拍号，或者没有节拍网格时的遍数。
+  final int number;
+
+  /// 是不是第 1 拍，要换颜色。
+  final bool isOne;
+
+  /// 旁边的小字，一项一行。
+  final List<String> notes;
+
+  /// 给读屏念的文字。不含拍号：一秒变两三次，念不过来。
+  final String label;
+
+  @override
+  bool operator ==(Object other) =>
+      other is BigBoardContent &&
+      other.number == number &&
+      other.isOne == isOne &&
+      other.label == label &&
+      listEquals(other.notes, notes);
+
+  @override
+  int get hashCode => Object.hash(number, isOne, label, Object.hashAll(notes));
+
+  @override
+  String toString() => 'BigBoardContent($number, 第一拍 $isOne, $notes)';
+}
+
+/// 按练习状态决定大字板写什么，返回 null 就是不显示。
+///
+/// [beat] 是当前拍号，没有节拍网格（或者用户关了"画面上显示当前拍"）时传 null。
+/// [practiceMode]、[loopIndex] 照搬引擎的同名属性。
+/// [loopLabel] 是皮肤的遍数文案，没在循环时传什么都不会用到；
+/// [drillProgress] 是分解练习的进度（"第 2/4 步 · 第 1/3 遍"），有它就不再写 [loopLabel]。
+BigBoardContent? bigBoardContent({
+  required PracticePhase phase,
+  required int? beat,
+  required bool practiceMode,
+  required int loopIndex,
+  String? loopLabel,
+  String? drillProgress,
+  double speed = 1.0,
+}) {
+  // 倒计时、休息已经有居中的大数字了。
+  if (phase == PracticePhase.countdown || phase == PracticePhase.resting) {
+    return null;
+  }
+  final looping = practiceMode && loopIndex > 0;
+  final progress = drillProgress ?? (looping ? loopLabel : null);
+  // 差得比显示的两位小数还少，就是原速。
+  final speedNote = (speed - 1).abs() < 0.005 ? null : formatSpeed(speed);
+  final label = [?progress, ?speedNote].join('，');
+  if (beat != null) {
+    return BigBoardContent(
+      number: beat,
+      isOne: beat == 1,
+      notes: [?progress, ?speedNote],
+      label: label,
+    );
+  }
+  if (!looping) return null;
+  return BigBoardContent(
+    number: loopIndex,
+    // 大数字就是遍数，小字里不再写；分解练习只留前半截"第几步"。
+    notes: [?drillProgress?.split(_separator).first, ?speedNote],
+    label: label,
+  );
+}
+
+/// 大字板多大、放哪里。
+@immutable
+class BigBoardLayout {
+  const BigBoardLayout({
+    required this.area,
+    required this.alignment,
+    required this.axis,
+    required this.numberSize,
+    required this.noteSize,
+    required this.onVideo,
+  });
+
+  /// 大字板可以用的范围，已经让开安全区、顶栏、底栏和提示条。
+  final Rect area;
+
+  /// 在 [area] 里靠哪边。
+  final Alignment alignment;
+
+  /// 竖排：小字在数字下面；横排：小字在数字右边。
+  final Axis axis;
+
+  final double numberSize;
+  final double noteSize;
+
+  /// 黑边放不下，压在画面上。
+  final bool onVideo;
+}
+
+/// 算大字板的字号和位置；剩下的地方小得没法显示时返回 null。
+///
+/// [video] 是没放大时视频占的矩形（[videoRectIn]）。双指放大后画面会铺到黑边上，
+/// 大字板仍待在原处，不跟着手指跳来跳去。
+/// [safeArea] 是刘海、圆角，[insets] 是控件显示时顶栏、底栏、提示条占掉的地方。
+/// 两个都从屏幕边缘量起，同一边取大的。
+/// [digitWidth] 是最宽的数字有几个字号宽，各皮肤字体不同，由界面量出来。
+BigBoardLayout? bigBoardLayout({
+  required Size viewport,
+  required Rect video,
+  bool large = false,
+  EdgeInsets safeArea = EdgeInsets.zero,
+  EdgeInsets insets = EdgeInsets.zero,
+  double digitWidth = 0.6,
+}) {
+  final free = Rect.fromLTRB(
+    math.max(safeArea.left, insets.left),
+    math.max(safeArea.top, insets.top),
+    viewport.width - math.max(safeArea.right, insets.right),
+    viewport.height - math.max(safeArea.bottom, insets.bottom),
+  );
+  final number =
+      viewport.shortestSide * (large ? kBigBoardLargeScale : kBigBoardScale);
+  final width = number * digitWidth + 2 * _pad;
+  final height = number + 2 * _pad;
+  // 竖排时下面至少要留三行最小的小字：第几步、第几遍、速度。
+  final column = height + 3 * kBigBoardMinNote * _noteHeight + 2 * _pad;
+  final landscape = viewport.width > viewport.height;
+
+  BigBoardLayout? place(
+    Rect area,
+    Alignment alignment,
+    Axis axis, {
+    required bool onVideo,
+  }) {
+    // 分屏之类的小窗口里连数字都放不下，只好缩小。
+    final size = [
+      number,
+      area.height - 2 * _pad,
+      (area.width - 2 * _pad) / digitWidth,
+    ].reduce(math.min);
+    if (!(size >= kBigBoardMinNote)) return null;
+    return BigBoardLayout(
+      area: area,
+      alignment: alignment,
+      axis: axis,
+      numberSize: size,
+      noteSize: math.max(kBigBoardMinNote, size * kBigBoardNoteScale),
+      onVideo: onVideo,
+    );
+  }
+
+  if (landscape) {
+    final band = Rect.fromLTRB(free.left, free.top, video.left, free.bottom);
+    if (band.width >= width && band.height >= column) {
+      return place(band, Alignment.center, Axis.vertical, onVideo: false);
+    }
+  } else {
+    final band = Rect.fromLTRB(
+      free.left + _margin,
+      free.top,
+      free.right - _margin,
+      video.top,
+    );
+    // 右边还要放得下几个字的小字，不然不如到画面上去。
+    if (band.height >= height && band.width >= width + 4 * kBigBoardMinNote) {
+      return place(band, Alignment.centerLeft, Axis.horizontal, onVideo: false);
+    }
+  }
+  final area = Rect.fromLTRB(
+    free.left + _margin,
+    free.top + _margin,
+    free.right - _margin,
+    free.bottom - _margin,
+  );
+  return place(
+    area,
+    Alignment.topLeft,
+    // 横屏竖着排，一部分落在左边的黑边里，挡住的画面少；高度不够才横排。
+    landscape && area.height >= column ? Axis.vertical : Axis.horizontal,
+    onVideo: true,
+  );
+}
+
+/// 全屏大字板，铺满整个画面（放在 Stack 里用 Positioned.fill），不拦截点击。
+///
+/// 自己监听 [listenable]：每次通知重新取一遍 [content]，内容变了才重建，
+/// 所以可以直接监听每帧都变的播放位置，不用播放页跟着重建。
+class BigBoard extends StatefulWidget {
+  const BigBoard({
+    super.key,
+    required this.listenable,
+    required this.content,
+    required this.videoAspect,
+    this.large = false,
+    this.insets = EdgeInsets.zero,
+    this.safeArea,
+  });
+
+  final Listenable listenable;
+
+  /// 现在该写什么，一般就是调用 [bigBoardContent]。
+  final ValueGetter<BigBoardContent?> content;
+
+  /// 视频宽高比。
+  final double videoAspect;
+
+  /// 设置里的"全屏大字"。
+  final bool large;
+
+  /// 控件显示时顶栏、底栏、提示条占掉的地方，从屏幕边缘量起；控件隐藏时传零。
+  final EdgeInsets insets;
+
+  /// 刘海、圆角，不传就用 MediaQuery 的。
+  final EdgeInsets? safeArea;
+
+  @override
+  State<BigBoard> createState() => _BigBoardState();
+}
+
+class _BigBoardState extends State<BigBoard> {
+  BigBoardContent? _content;
+
+  @override
+  void initState() {
+    super.initState();
+    _content = widget.content();
+    widget.listenable.addListener(_update);
+  }
+
+  @override
+  void didUpdateWidget(BigBoard old) {
+    super.didUpdateWidget(old);
+    if (old.listenable != widget.listenable) {
+      old.listenable.removeListener(_update);
+      widget.listenable.addListener(_update);
+    }
+    _content = widget.content();
+  }
+
+  @override
+  void dispose() {
+    widget.listenable.removeListener(_update);
+    super.dispose();
+  }
+
+  void _update() {
+    final next = widget.content();
+    if (next != _content) setState(() => _content = next);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final content = _content;
+    if (content == null) return const SizedBox.shrink();
+    final skin = SkinScope.of(context);
+    final style = DefaultTextStyle.of(context).style.merge(
+      TextStyle(
+        color: Colors.white,
+        height: 1,
+        letterSpacing: 0,
+        fontWeight: FontWeight.w900,
+        fontFamily: skin.displayFont,
+        fontFamilyFallback: skin.displayFallback,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      ),
+    );
+    // 皮肤字体的数字不一定等宽（黄油体的 1 只有别的一半宽），按最宽的留位置。
+    final digitWidth = _widestDigit(style);
+    final safeArea = widget.safeArea ?? MediaQuery.paddingOf(context);
+    return IgnorePointer(
+      child: Semantics(
+        container: true,
+        label: content.label.isEmpty ? null : content.label,
+        excludeSemantics: true,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final viewport = constraints.biggest;
+            final layout = bigBoardLayout(
+              viewport: viewport,
+              video: videoRectIn(viewport, widget.videoAspect),
+              large: widget.large,
+              safeArea: safeArea,
+              insets: widget.insets,
+              digitWidth: digitWidth,
+            );
+            if (layout == null) return const SizedBox.shrink();
+            return Stack(
+              children: [
+                AnimatedPositioned.fromRect(
+                  duration: const Duration(milliseconds: 200),
+                  rect: layout.area,
+                  // 正常都放得下，倍数是 1；极端的长文字、小窗口才整体缩小，保证不溢出。
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    alignment: layout.alignment,
+                    child: _board(skin, style, content, layout, digitWidth),
+                  ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+
+  Widget _board(
+    Skin skin,
+    TextStyle style,
+    BigBoardContent content,
+    BigBoardLayout layout,
+    double digitWidth,
+  ) {
+    final vertical = layout.axis == Axis.vertical;
+    final area = layout.area.size;
+    // 遍数可能有两三位，黑边里放不下就只缩小数字，不换地方。
+    final digits = '${content.number}';
+    final numberWidth = math.min(
+      digits.length * digitWidth * layout.numberSize,
+      area.width - 2 * _pad,
+    );
+    final cell = Size(numberWidth + 2 * _pad, layout.numberSize + 2 * _pad);
+    final number = Container(
+      width: cell.width,
+      height: cell.height,
+      padding: const EdgeInsets.all(_pad),
+      decoration: BoxDecoration(
+        // 第 1 拍的颜色和拍号徽章一致。
+        color: content.isOne ? skin.colorB : null,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          digits,
+          maxLines: 1,
+          softWrap: false,
+          // 已经够大了，不跟系统字体再放大，不然会挡住画面、溢出。
+          textScaler: TextScaler.noScaling,
+          style: style.copyWith(
+            fontSize: layout.numberSize,
+            color: content.isOne ? Colors.black : null,
+          ),
+        ),
+      ),
+    );
+
+    // 竖排的地方窄，"第几步 · 第几遍"分两行写。
+    final lines = vertical
+        ? [for (final n in content.notes) ...n.split(_separator)]
+        : content.notes;
+    final noteStyle = style.copyWith(
+      height: _noteHeight,
+      fontWeight: FontWeight.w700,
+    );
+    final room = vertical
+        ? Size(area.width - 2 * _pad, area.height - cell.height - 2 * _pad)
+        : Size(area.width - cell.width - 4 * _pad, area.height);
+    final (noteSize, wrap) = _fitNotes(
+      lines,
+      noteStyle,
+      layout.noteSize,
+      room,
+    );
+
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        // 和黑边同色：在黑边里看不出底，压在亮画面上字也看得清。
+        color: skin.videoBackground.withValues(alpha: 0.6),
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: Flex(
+        direction: layout.axis,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          number,
+          if (lines.isNotEmpty)
+            Padding(
+              // 第 1 拍的色块和小字之间留一点空，不然连成一片。
+              padding: vertical
+                  ? const EdgeInsets.all(_pad)
+                  : const EdgeInsets.symmetric(horizontal: 2 * _pad),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxWidth: wrap ? math.max(0, room.width) : double.infinity,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: vertical
+                      ? CrossAxisAlignment.center
+                      : CrossAxisAlignment.start,
+                  children: [
+                    for (final line in lines)
+                      Text(
+                        line,
+                        softWrap: wrap,
+                        textAlign: vertical
+                            ? TextAlign.center
+                            : TextAlign.start,
+                        textScaler: TextScaler.noScaling,
+                        style: noteStyle.copyWith(fontSize: noteSize),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// 最宽的数字有几个字号宽。
+double _widestDigit(TextStyle style) {
+  const size = 100.0;
+  var widest = 0.0;
+  for (var d = 0; d <= 9; d++) {
+    widest = math.max(widest, _measure('$d', style, size).width);
+  }
+  return widest / size;
+}
+
+/// 小字用多大、要不要折行：每行都放得下就用 [size]，放不下先缩小，缩到 16 还不行才折行。
+(double, bool) _fitNotes(
+  List<String> lines,
+  TextStyle style,
+  double size,
+  Size room,
+) {
+  var width = 0.0;
+  var height = 0.0;
+  for (final line in lines) {
+    final s = _measure(line, style, size);
+    width = math.max(width, s.width);
+    height += s.height;
+  }
+  if (width <= room.width && height <= room.height) return (size, false);
+  final fit = size * math.min(room.width / width, room.height / height);
+  return fit >= kBigBoardMinNote
+      ? (fit.floorToDouble(), false)
+      : (kBigBoardMinNote, true);
+}
+
+Size _measure(String text, TextStyle style, double size) {
+  final painter = TextPainter(
+    text: TextSpan(
+      text: text,
+      style: style.copyWith(fontSize: size),
+    ),
+    textDirection: TextDirection.ltr,
+    maxLines: 1,
+  )..layout();
+  final s = painter.size;
+  painter.dispose();
+  return s;
+}
