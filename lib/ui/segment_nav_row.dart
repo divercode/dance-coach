@@ -23,10 +23,7 @@ class SegmentNavRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (!nav.visible) return const SizedBox.shrink();
-    final prev = nav.prev;
     final here = nav.here;
-    final next = nav.next;
     return Padding(
       padding: const EdgeInsets.only(top: 4),
       child: SizedBox(
@@ -34,14 +31,13 @@ class SegmentNavRow extends StatelessWidget {
         child: Row(
           spacing: 6,
           children: [
-            if (prev != null)
-              Expanded(
-                child: _NavItem(
-                  button: prev,
-                  leading: Icons.chevron_left,
-                  onPressed: () => onShift(-1),
-                ),
+            Expanded(
+              child: _NavItem(
+                button: nav.prev,
+                leading: Icons.chevron_left,
+                onPressed: () => onShift(-1),
               ),
+            ),
             if (here != null)
               Expanded(
                 child: _NavItem(
@@ -50,14 +46,13 @@ class SegmentNavRow extends StatelessWidget {
                   onPressed: onPracticeHere,
                 ),
               ),
-            if (next != null)
-              Expanded(
-                child: _NavItem(
-                  button: next,
-                  trailing: Icons.chevron_right,
-                  onPressed: () => onShift(1),
-                ),
+            Expanded(
+              child: _NavItem(
+                button: nav.next,
+                trailing: Icons.chevron_right,
+                onPressed: () => onShift(1),
               ),
+            ),
           ],
         ),
       ),

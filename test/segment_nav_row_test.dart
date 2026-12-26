@@ -73,15 +73,8 @@ void main() {
             await tester.pumpWidget(host(nav, skin: skin, textScale: scale));
             await tester.pumpAndSettle();
             expect(tester.takeException(), isNull, reason: why);
-            if (!nav.visible) {
-              expect(
-                tester.getSize(find.byType(SegmentNavRow)).height,
-                0,
-                reason: why,
-              );
-              continue;
-            }
-            // 分解练习进度那一行也是这么高（上边距 4 加 48 的图标按钮）。
+            // 什么情况都是这么高，设好 A、B 或识别出节拍时上面的按钮不会跳。
+            // 分解练习进度那一行也是（上边距 4 加 48 的图标按钮）。
             expect(
               tester.getSize(find.byType(SegmentNavRow)).height,
               52,
@@ -186,8 +179,19 @@ void main() {
       expect(buttons, findsNWidgets(2));
       expect(find.text('上一段'), findsOneWidget);
       expect(find.text('下一段'), findsOneWidget);
+      await tester.tap(find.text('上一段'));
+      expect(calls, [-1]);
+    });
+
+    testWidgets('没有网格也没设齐：两个按钮都在，点不动', (tester) async {
       await tester.pumpWidget(host(cases['没有网格，没设齐']!));
-      expect(buttons, findsNothing);
+      expect(buttons, findsNWidgets(2));
+      await tester.tap(find.text('上一段'));
+      await tester.tap(find.text('下一段'));
+      expect(calls, isEmpty);
+      await tester.longPress(find.text('下一段'));
+      await tester.pumpAndSettle();
+      expect(find.text('先设好 A、B 才能换'), findsOneWidget);
     });
 
     testWidgets('读屏软件能读到名字、说明和能不能点', (tester) async {

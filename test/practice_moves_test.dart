@@ -1,4 +1,4 @@
-// 退、进一个八拍和换段的纯计算（FEAT-07）。编号对应测试文档 UT-01～UT-05、UT-08 的数据部分。
+// 退、进一个八拍和换段的纯计算（FEAT-07）。编号对应测试文档 UT-01～UT-05、UT-08、UT-11、UT-12 的数据部分。
 import 'dart:math' as math;
 
 import 'package:dance_coach/beat/beat_grid.dart';
@@ -247,15 +247,20 @@ void main() {
     late EightMover mover;
     setUp(() => mover = EightMover());
 
-    Duration? move(num at, int direction, int nowMs, {LoopBounds? loop}) =>
-        mover.move(
-          position: sec(at),
-          direction: direction,
-          duration: sec(30),
-          grid: grid,
-          loop: loop,
-          now: ms(nowMs),
-        );
+    Duration? move(
+      num at,
+      int direction,
+      int nowMs, {
+      LoopBounds? loop,
+      BeatGrid? g = grid,
+    }) => mover.move(
+      position: sec(at),
+      direction: direction,
+      duration: sec(30),
+      grid: g,
+      loop: loop,
+      now: ms(nowMs),
+    );
 
     test('第二下时播放器还没跳完，位置是旧的，也能退到上一个', () {
       expect(move(11, -1, 0), sec(9));
@@ -286,6 +291,12 @@ void main() {
       expect(move(20, -1, 100), sec(17));
       final loop = LoopBounds(start: sec(21), a: sec(21), b: sec(29));
       expect(move(27, -1, 200, loop: loop), sec(25));
+    });
+
+    test('刚改过网格：不用记住的位置', () {
+      expect(move(11, -1, 0), sec(9));
+      expect(move(11, -1, 200, g: grid.nudge(ms(500))), sec(9.5));
+      expect(move(11, -1, 400, g: null), sec(8));
     });
   });
 
@@ -527,7 +538,22 @@ void main() {
       );
     });
 
-    test('正好超出 1 拍还可以，再多就不动', () {
+    test('不是一个八拍的段：正好超出 1 拍还可以，再多就不动', () {
+      // 12 拍，下一段是 15～21 秒。
+      SegmentRange? go(num duration) => shiftRange(
+        sec(9),
+        sec(15),
+        1,
+        duration: sec(duration),
+        grid: grid,
+      );
+      expect(go(21)!.trimmed, isFalse);
+      expect(go(20.5)!.b, sec(20.5));
+      expect(go(20.4), isNull);
+      expect(go(19), isNull);
+    });
+
+    test('正好一个八拍：末尾剩下至少 2 拍就能去，截到视频末尾', () {
       SegmentRange? go(num duration) => shiftRange(
         sec(9),
         sec(13),
@@ -536,9 +562,119 @@ void main() {
         grid: grid,
       );
       expect(go(17)!.trimmed, isFalse);
-      expect(go(16.5)!.b, sec(16.5));
-      expect(go(16.4), isNull);
-      expect(go(15), isNull);
+      expect((go(15)!.a, go(15)!.b), (sec(13), sec(15)));
+      expect((go(14)!.a, go(14)!.b), (sec(13), sec(14)));
+      expect(go(13.95), isNull);
+    });
+
+    test('从末尾不完整的八拍退一段，再进一段能回来', () {
+      for (final d in [62.1, 62.5, 63.4, 64.4, 64.8]) {
+        final tail = eightAt(grid, sec(62), sec(d));
+        expect((tail.a, tail.b), (sec(61), sec(d)));
+        final back = shiftRange(
+          tail.a,
+          tail.b,
+          -1,
+          duration: sec(d),
+          grid: grid,
+          last: tail,
+        )!;
+        expect(back, SegmentRange(sec(57), sec(61)));
+        for (final last in [back, null]) {
+          expect(
+            shiftRange(
+              back.a,
+              back.b,
+              1,
+              duration: sec(d),
+              grid: grid,
+              last: last,
+            ),
+            tail,
+            reason: '视频 $d 秒',
+          );
+        }
+      }
+    });
+
+    test('从第一个八拍一直往后，正好走到"练这个八拍"给的最后一个，再原路回来', () {
+      final rnd = math.Random(11);
+      for (var i = 0; i < 1000; i++) {
+        final g = BeatGrid(
+          bpm: 40 + rnd.nextInt(2001) / 10,
+          downbeat: ms(rnd.nextInt(8000)),
+          beatsPerBar: rnd.nextBool() ? 8 : 4,
+        );
+        final duration = ms(30000 + rnd.nextInt(60000));
+        final end = eightAt(g, duration, duration);
+        final path = [eightAt(g, Duration.zero, duration)];
+        for (;;) {
+          final r = path.last;
+          final next = shiftRange(
+            r.a,
+            r.b,
+            1,
+            duration: duration,
+            grid: g,
+            last: r,
+          );
+          if (next == null) break;
+          path.add(next);
+        }
+        final why = '$g 视频 $duration';
+        expect(path.last, end, reason: why);
+        var r = end;
+        for (final want in path.reversed.skip(1)) {
+          r = shiftRange(r.a, r.b, -1, duration: duration, grid: g, last: r)!;
+          expect(r, want, reason: why);
+        }
+      }
+    });
+
+    test('重新打开 App 后不记得上一次的结果：末尾不完整的八拍还按一个八拍算', () {
+      const g = BeatGrid(bpm: 120);
+      // 61.5、62.5 时 B 正好落在拍子上，也不能当成 3 拍、5 拍的段。
+      for (final d in [61.5, 62.2, 62.5, 63.5, 63.75]) {
+        final r = eightAt(g, sec(61), sec(d));
+        expect((r.a, r.b), (sec(60), sec(d)));
+        expect(
+          shiftRange(r.a, r.b, -1, duration: sec(d), grid: g),
+          SegmentRange(sec(56), sec(60)),
+          reason: '视频 $d 秒',
+        );
+        final nav = segmentNav(a: r.a, b: r.b, grid: g, duration: sec(d));
+        expect(nav.prev.label, '上一个八拍', reason: '视频 $d 秒');
+      }
+    });
+
+    test('B 手工设在视频末尾、不在拍子上：按最像的拍数算', () {
+      const g = BeatGrid(bpm: 120);
+      SegmentRange? back(num a, num d) =>
+          shiftRange(sec(a), sec(d), -1, duration: sec(d), grid: g);
+      // 两个八拍多 60ms，不是 17 拍。
+      expect(back(40, 48.06), SegmentRange(sec(32), sec(40)));
+      // 两个八拍少 0.7 拍，截短的。
+      expect(back(40, 47.65), SegmentRange(sec(32), sec(40)));
+      // 半个八拍少 0.6 拍。
+      expect(back(42, 43.7), SegmentRange(sec(40), sec(42)));
+      // 都不像的取近的：2.2 拍算 2 拍，2.7 拍算 3 拍。
+      expect(back(41, 42.1), SegmentRange(sec(40), sec(41)));
+      expect(back(41, 42.35), SegmentRange(sec(39.5), sec(41)));
+    });
+
+    test('末尾截短过的 4 拍：记得上一次的结果时不当成八拍', () {
+      const g = BeatGrid(bpm: 120);
+      final d = sec(57.8);
+      final r = shiftRange(sec(54), sec(56), 1, duration: d, grid: g)!;
+      expect((r.a, r.b), (sec(56), d));
+      expect(
+        shiftRange(r.a, r.b, -1, duration: d, grid: g, last: r),
+        SegmentRange(sec(54), sec(56)),
+      );
+      expect(
+        segmentNav(a: r.a, b: r.b, grid: g, duration: d, last: r).prev.label,
+        '上一段',
+      );
     });
 
     test('没有网格：最多超出 500ms，截短后往前也还原', () {
@@ -580,9 +716,9 @@ void main() {
 
   group('UT-05 换段行显示什么', () {
     List<String?> labels(SegmentNav n) => [
-      n.prev?.toString(),
+      n.prev.toString(),
       n.here?.toString(),
-      n.next?.toString(),
+      n.next.toString(),
     ];
     SegmentNav nav(num? a, num? b, {BeatGrid? g = grid, num duration = 60}) =>
         segmentNav(
@@ -614,12 +750,12 @@ void main() {
       expect(labels(nav(7, 11)), want);
     });
 
-    test('没有网格：都有时没有中间的按钮，没设齐时整行不显示', () {
+    test('没有网格：没有中间的按钮，没设齐时两个都不能点', () {
       expect(labels(nav(5, 9, g: null)), ['上一段', null, '下一段']);
-      expect(nav(5, 9, g: null).visible, isTrue);
-      expect(nav(5, null, g: null).visible, isFalse);
-      expect(nav(null, null, g: null).visible, isFalse);
-      expect(nav(null, null).visible, isTrue);
+      const off = ['上一段（不可点）', null, '下一段（不可点）'];
+      expect(labels(nav(5, null, g: null)), off);
+      expect(labels(nav(null, 5, g: null)), off);
+      expect(labels(nav(null, null, g: null)), off);
     });
 
     test('四拍网格写"四拍"', () {
@@ -634,7 +770,7 @@ void main() {
     });
   });
 
-  group('练这个八拍', () {
+  group('UT-11 练这个八拍', () {
     SegmentRange at(num p, {BeatGrid g = grid, num duration = 60}) =>
         eightAt(g, sec(p), sec(duration));
 
@@ -673,6 +809,78 @@ void main() {
       expect(at(17.8, duration: 17.8), SegmentRange(sec(13), sec(17)));
     });
 
+    test('提前进入、倒计时、休息时连着点：一直是 A 所在的八拍', () {
+      for (final lead in [0, 1, 2, 4]) {
+        var r = SegmentRange(sec(21), sec(25));
+        for (var i = 0; i < 3; i++) {
+          final loop = LoopBounds(start: r.a - sec(lead), a: r.a, b: r.b);
+          for (final p in [loop.start, loop.start - ms(60), r.a - ms(60)]) {
+            r = eightAt(grid, p, sec(60), loop: loop);
+            expect((r.a, r.b), (sec(21), sec(25)), reason: '提前 $lead 秒');
+          }
+        }
+      }
+    });
+
+    test('练完停在 B，或者正好在 B 前后点：还是刚练的那个八拍', () {
+      final loop = LoopBounds(start: sec(19), a: sec(21), b: sec(25));
+      for (final p in [24.9, 24.95, 25, 25.06]) {
+        expect(
+          eightAt(grid, sec(p), sec(60), loop: loop),
+          SegmentRange(sec(21), sec(25)),
+          reason: '$p 秒',
+        );
+      }
+      // 自由播放时不传，按位置算。
+      expect(at(25), SegmentRange(sec(25), sec(29)));
+      // 末尾不完整的八拍：引擎停在离视频末尾 120ms 的地方。
+      final tail = LoopBounds(start: sec(61), a: sec(61), b: sec(62.38));
+      final r = eightAt(grid, sec(62.38), sec(62.5), loop: tail);
+      expect((r.a, r.b), (sec(61), sec(62.5)));
+    });
+
+    test('循环好几个八拍：按现在的位置；拖到段外面也按位置', () {
+      final loop = LoopBounds(start: sec(15), a: sec(17), b: sec(29));
+      SegmentRange here(num p) => eightAt(grid, sec(p), sec(60), loop: loop);
+      expect(here(15), SegmentRange(sec(17), sec(21)));
+      expect(here(18), SegmentRange(sec(17), sec(21)));
+      expect(here(22), SegmentRange(sec(21), sec(25)));
+      expect(here(29), SegmentRange(sec(25), sec(29)));
+      expect(here(11), SegmentRange(sec(9), sec(13)));
+      expect(here(35), SegmentRange(sec(33), sec(37)));
+    });
+
+    test('随便哪个八拍、提前多少、停在哪里：连着点都不变', () {
+      final rnd = math.Random(5);
+      for (var i = 0; i < 3000; i++) {
+        final g = BeatGrid(
+          bpm: 40 + rnd.nextInt(2001) / 10,
+          downbeat: ms(rnd.nextInt(8000)),
+          beatsPerBar: rnd.nextBool() ? 8 : 4,
+        );
+        final duration = ms(20000 + rnd.nextInt(60000));
+        final r = eightAt(
+          g,
+          ms(rnd.nextInt(duration.inMilliseconds)),
+          duration,
+        );
+        final lead = ms(rnd.nextInt(4000));
+        final loop = LoopBounds(
+          start: r.a > lead ? r.a - lead : Duration.zero,
+          a: r.a,
+          b: r.b,
+        );
+        final p =
+            loop.start +
+            ms(rnd.nextInt((r.b - loop.start).inMilliseconds + 80));
+        expect(
+          eightAt(g, p, duration, loop: loop),
+          r,
+          reason: '$g 视频 $duration，$loop，位置 $p',
+        );
+      }
+    });
+
     test('视频比一个八拍还短：整个都练', () {
       const g = BeatGrid(bpm: 60, downbeat: Duration(seconds: 3));
       expect(at(1, g: g, duration: 4), SegmentRange(Duration.zero, sec(4)));
@@ -706,6 +914,161 @@ void main() {
     });
   });
 
+  group('UT-12 改了网格以后重新对齐', () {
+    const old = BeatGrid(bpm: 120);
+    SegmentRange? go(
+      num a,
+      num b,
+      BeatGrid to, {
+      BeatGrid from = old,
+      num duration = 60,
+      SegmentRange? last,
+    }) => realignRange(
+      sec(a),
+      sec(b),
+      from: from,
+      to: to,
+      duration: sec(duration),
+      last: last,
+    );
+    SegmentRange beats(BeatGrid g, int from, int to) =>
+        SegmentRange(g.beatTime(from), g.beatTime(to));
+
+    test('改 BPM：一个八拍对到最近的八拍，之后换段每次都在网格上', () {
+      for (final bpm in [119.0, 120.5, 121.0, 128.0]) {
+        final g = old.withBpm(bpm)!;
+        var r = go(20, 24, g)!;
+        final k = g.nearest(r.a).index;
+        expect(k % 8, 0, reason: '$bpm BPM');
+        expect(r, beats(g, k, k + 8), reason: '$bpm BPM');
+        expect((r.a - sec(20)).abs() <= g.beatLength * 4, isTrue);
+        final nav = segmentNav(
+          a: r.a,
+          b: r.b,
+          grid: g,
+          duration: sec(60),
+          last: r,
+        );
+        expect(nav.next.label, '下一个八拍');
+        for (var i = 1; i <= 5; i++) {
+          r = shiftRange(r.a, r.b, 1, duration: sec(60), grid: g, last: r)!;
+          expect(r, beats(g, k + i * 8, k + i * 8 + 8), reason: '$bpm BPM');
+        }
+      }
+    });
+
+    test('起拍点挪 40ms 跟着挪；挪 20ms 还算在拍子上，不动', () {
+      expect(
+        go(20, 24, old.nudge(ms(40))),
+        SegmentRange(sec(20.04), sec(24.04)),
+      );
+      expect(go(20, 24, old.nudge(ms(20))), isNull);
+      expect(go(20, 24, old), isNull);
+    });
+
+    test('只挪"1"、BPM 翻倍减半：拍子位置还在，不动', () {
+      expect(go(20, 24, old.downbeatAt(sec(21.5))), isNull);
+      expect(go(20, 24, old.shiftOne(-3)), isNull);
+      expect(go(20, 24, old.withBpm(240)!), isNull);
+      expect(go(20, 24, old.withBpm(60)!), isNull);
+      // 拍子也变了时，八拍对到新的"1"，不是对到最近的一拍。
+      final g = old.downbeatAt(sec(21)).nudge(ms(50));
+      expect(go(20, 24, g), SegmentRange(sec(21.05), sec(25.05)));
+    });
+
+    test('几个八拍、不到一个八拍：拍数不变', () {
+      final g = old.withBpm(121)!;
+      expect(go(16, 24, g), beats(g, 32, 48));
+      expect(go(22, 24, g), beats(g, 44, 48));
+      expect(go(21, 22, g), beats(g, 42, 44));
+      // 1 拍在 121 BPM 里不到 500ms，引擎不收，不动。
+      expect(go(21, 21.5, g), isNull);
+    });
+
+    test('改得多的时候，不到一个八拍的按时间长度取整数拍', () {
+      final g = old.withBpm(90)!;
+      // 2 秒在 90 BPM 里是 3 拍。
+      expect(go(20.5, 22.5, g), beats(g, 31, 34));
+      // 两点正好都在新的拍子上，不动。
+      expect(go(22, 24, g), isNull);
+    });
+
+    test('原来就不在拍子上的是用户自己定的，不动', () {
+      final g = old.withBpm(121)!;
+      expect(go(20.2, 23.9, g), isNull);
+      expect(go(20, 23.9, g), isNull);
+      // 按时间换段换到拍子附近的也不动。
+      final r = SegmentRange(sec(20), sec(24), grid: old, byTime: true);
+      expect(go(20, 24, g, last: r), isNull);
+    });
+
+    test('末尾截短过的八拍：按原来的长度对齐，再截到视频末尾', () {
+      final g = old.withBpm(121)!;
+      final tail = eightAt(old, sec(61), sec(62.5));
+      for (final last in [tail, null]) {
+        final r = go(60, 62.5, g, duration: 62.5, last: last)!;
+        expect((r.a, r.b), (g.beatTime(120), sec(62.5)));
+        expect(r.fullB, g.beatTime(128));
+      }
+    });
+
+    test('视频开头：不会对到 0 之前', () {
+      final g = BeatGrid(bpm: 120, downbeat: ms(3800));
+      expect(go(0, 4, g), SegmentRange(sec(3.8), sec(7.8)));
+      expect(go(0, 2, g), SegmentRange(sec(0.3), sec(2.3)));
+    });
+
+    test('随便怎么改：结果在视频里、两点都在新网格的拍子上，再对一次不再动', () {
+      final rnd = math.Random(8);
+      var moved = 0;
+      for (var i = 0; i < 3000; i++) {
+        BeatGrid any() => BeatGrid(
+          bpm: 40 + rnd.nextInt(2001) / 10,
+          downbeat: ms(rnd.nextInt(8000)),
+          beatsPerBar: rnd.nextInt(4) == 0 ? 4 : 8,
+        );
+        final from = any();
+        final to = rnd.nextBool()
+            ? any()
+            : from.nudge(ms(rnd.nextInt(400) - 200));
+        final duration = ms(30000 + rnd.nextInt(60000));
+        final eight = eightAt(
+          from,
+          ms(rnd.nextInt(duration.inMilliseconds)),
+          duration,
+        );
+        final r = realignRange(
+          eight.a,
+          eight.b,
+          from: from,
+          to: to,
+          duration: duration,
+          last: eight,
+        );
+        if (r == null) continue;
+        moved++;
+        final why = '$from 改成 $to，视频 $duration，$eight 变成 $r';
+        expect(r.a >= Duration.zero && r.b <= duration, isTrue, reason: why);
+        expect(r.b - r.a >= kMinSegment, isTrue, reason: why);
+        expect(r.fullA, to.nearest(r.fullA).time, reason: why);
+        expect(r.fullB, to.nearest(r.fullB).time, reason: why);
+        expect(
+          realignRange(
+            r.a,
+            r.b,
+            from: to,
+            to: to,
+            duration: duration,
+            last: r,
+          ),
+          isNull,
+          reason: why,
+        );
+      }
+      expect(moved, greaterThan(2000));
+    });
+  });
+
   group('换段后的提示', () {
     test('一个八拍、几个八拍', () {
       expect(segmentLabel(sec(17), sec(21), grid), '第 5 个八拍');
@@ -719,8 +1082,31 @@ void main() {
       expect(segmentLabel(sec(17), sec(19), grid), '第 5 个八拍的 1～4 拍');
       expect(segmentLabel(sec(19), sec(21), grid), '第 5 个八拍的 5～8 拍');
       expect(segmentLabel(sec(19), sec(19.5), grid), '第 5 个八拍的第 5 拍');
-      // 不在拍子上，只能说在哪个八拍。
-      expect(segmentLabel(sec(17.2), sec(19.3), grid), '第 5 个八拍');
+    });
+
+    test('不在拍子上、不到一个八拍：带上时间，连着换段看得出动了', () {
+      expect(
+        segmentLabel(sec(17.2), sec(19.3), grid),
+        '第 5 个八拍 0:17.2～0:19.3',
+      );
+      // 只差一点点的还是一个八拍。
+      expect(segmentLabel(sec(17.05), sec(21), grid), '第 5 个八拍');
+      const g = BeatGrid(bpm: 70);
+      var r = SegmentRange(sec(3.1), sec(3.7), grid: g);
+      final seen = [r.label];
+      for (var i = 0; i < 7; i++) {
+        r = shiftRange(r.a, r.b, 1, duration: sec(60), grid: g, last: r)!;
+        seen.add(r.label);
+      }
+      expect(seen.first, '第 1 个八拍 0:03.1～0:03.7');
+      expect(seen.toSet().length, seen.length, reason: '$seen');
+    });
+
+    test('末尾截短过的八拍：换段的结果记得原来多长，仍然叫第几个八拍', () {
+      for (final d in [62.5, 62.7]) {
+        expect(eightAt(grid, sec(62), sec(d)).label, '第 16 个八拍');
+      }
+      expect(segmentLabel(sec(61), sec(62.5), grid), '第 16 个八拍的 1～3 拍');
     });
 
     test('没有网格、在起拍点之前：写时间', () {
@@ -741,21 +1127,74 @@ void main() {
           config: c,
         );
 
+    /// 从 [from] 变成 [to] 要不要能撤销。
+    bool need(UndoableAction x, (num?, num?) from, (num?, num?) to) {
+      Duration? at(num? v) => v == null ? null : sec(v);
+      return needsUndo(
+        x,
+        at(from.$1),
+        at(from.$2),
+        newA: at(to.$1),
+        newB: at(to.$2),
+      );
+    }
+
     test('哪些动作要能撤销', () {
-      final a = sec(1);
-      final b = sec(5);
-      expect(needsUndo(UndoableAction.clear, a, b), isTrue);
-      expect(needsUndo(UndoableAction.clear, a, null), isTrue);
-      expect(needsUndo(UndoableAction.clear, null, null), isFalse);
-      expect(needsUndo(UndoableAction.loadSegment, null, null), isTrue);
+      const none = (null, null);
+      expect(need(UndoableAction.clear, (1, 5), none), isTrue);
+      expect(need(UndoableAction.clear, (1, null), none), isTrue);
+      expect(need(UndoableAction.clear, none, none), isFalse);
+      expect(need(UndoableAction.loadSegment, none, (1, 5)), isTrue);
+      expect(need(UndoableAction.loadSegment, (1, 5), (1, 5)), isTrue);
       for (final x in [
         UndoableAction.setPoint,
         UndoableAction.practiceHere,
       ]) {
-        expect(needsUndo(x, a, b), isTrue);
-        expect(needsUndo(x, a, null), isFalse);
-        expect(needsUndo(x, null, null), isFalse);
+        expect(need(x, (1, 5), (9, 13)), isTrue);
+        expect(need(x, (1, null), (1, 5)), isFalse);
+        expect(need(x, none, (1, 5)), isFalse);
       }
+    });
+
+    test('A、B 没有变：不算一次', () {
+      for (final x in [
+        UndoableAction.setPoint,
+        UndoableAction.practiceHere,
+      ]) {
+        expect(need(x, (1, 5), (1, 5)), isFalse);
+        // 重新打开 App 后读出来的只到毫秒。
+        expect(need(x, (1.983, 5.95), (1.983471, 5.950413)), isFalse);
+        expect(need(x, (1, 5), (1.001, 5)), isTrue);
+        expect(need(x, (1, 5), (1, 5.001)), isTrue);
+        // 在 B 之后重新设 A，B 会被去掉。
+        expect(need(x, (1, 5), (1, null)), isTrue);
+      }
+    });
+
+    test('"练这个八拍"连点两下再撤销：回到用户原来的 A、B', () {
+      final slot = UndoSlot();
+      var now = (sec(10.3), sec(37.7));
+      for (final p in [22, 21]) {
+        final r = eightAt(
+          grid,
+          sec(p),
+          sec(60),
+          loop: LoopBounds(start: now.$1, a: now.$1, b: now.$2),
+        );
+        if (needsUndo(
+          UndoableAction.practiceHere,
+          now.$1,
+          now.$2,
+          newA: r.a,
+          newB: r.b,
+        )) {
+          slot.put('v1', SegmentUndo(a: now.$1, b: now.$2, loopEnabled: true));
+        }
+        now = (r.a, r.b);
+      }
+      expect(now, (sec(21), sec(25)));
+      final v = slot.take('v1')!;
+      expect((v.a, v.b), (sec(10.3), sec(37.7)));
     });
 
     test('取出来的是原来的 A、B、循环开关和练习设置，取一次就没了', () {
