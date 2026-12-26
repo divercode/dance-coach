@@ -27,10 +27,15 @@ import '../tick_sound.dart';
 import '../video_library.dart';
 import '../video_port.dart';
 import 'bili_download_page.dart';
+import 'notice_bar.dart';
 import 'settings_sheet.dart';
 import 'timeline_bar.dart';
 
 enum _NudgeTarget { a, b }
+
+/// 拍号（[BeatBadge]）的高度：平时、全屏控件藏起来时。字体放大也不变，提示条照着往下让。
+const double _kBadgeHeight = 58;
+const double _kBadgeHeightCompact = 40;
 
 /// 微调一次移动多少：毫秒档、一拍、一组（FEAT-03 2.3）。
 enum _NudgeUnit { ms, beat, bar }
@@ -77,6 +82,12 @@ class _PlayerScreenState extends State<PlayerScreen>
   bool _chromeVisible = true;
   Timer? _hideTimer;
 
+  /// 全屏时按在屏幕上的手指；按着的时候不藏控件（拖进度条、双指缩放）。
+  final Set<int> _fingers = {};
+
+  /// 画面上部的提示条（BUG-06 2.3）。
+  final NoticeController _notice = NoticeController();
+
   /// 节拍网格、节拍器（FEAT-01）。
   final BeatController _beat = BeatController();
   final ClickSound _click = ClickSound();
@@ -111,18 +122,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     _beat.updateSettings(
       s.copyWith(promptedOutputs: {...s.promptedOutputs, output}),
     );
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(
-            '${_promptPrefix(output)}'
-            '自动校准一次，报数会更准（约 10 秒）',
-          ),
-          duration: const Duration(seconds: 8),
-          action: SnackBarAction(label: '校准', onPressed: _openCalibrate),
-        ),
-      );
+    _toast(
+      '${_promptPrefix(output)}自动校准一次，报数会更准（约 10 秒）',
+      actionLabel: '校准',
+      onAction: _openCalibrate,
+      long: true,
+    );
   }
 
   /// 提示开头：蓝牙说明有延迟，知道设备名时点名哪个设备没校准过（OPT-08 2.4）。
@@ -202,6 +207,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _latency.removeListener(_maybePromptCalibrate);
     _beat.dispose();
     _hideTimer?.cancel();
+    _notice.dispose();
     _cancelCountdown();
     if (_fullscreen) _restoreSystemUi();
     WakelockPlus.disable().catchError((Object _) {});
@@ -306,17 +312,26 @@ class _PlayerScreenState extends State<PlayerScreen>
         ? null
         : snapPoint(grid, t, engine.config.snapMode, engine.player.duration);
     if (snap != null) t = snap.time;
-    if (target == _NudgeTarget.a) {
+    // 在 B 或 B 之后设 A：开始选新的一段，旧的 B 不要了（BUG-06 2.2）。照旧交换的话，
+    // 得到的是一段没想要的。
+    final b = engine.b;
+    final reselect =
+        target == _NudgeTarget.a && engine.a != null && b != null && t >= b;
+    if (reselect) {
+      engine.setRange(t, null);
+    } else if (target == _NudgeTarget.a) {
       engine.setA(t);
     } else {
       engine.setB(t);
     }
     setState(() => _nudgeTarget = target);
-    if (snap != null) {
+    if (reselect) {
+      _toast('A 已设好，听到结尾再点设 B');
+    } else if (snap != null) {
       _toast(snapMessage(snap, grid!));
-      // 没在播放时跳到对齐后的位置，能看到那一帧。
-      if (engine.phase != PracticePhase.playing) engine.seek(t);
     }
+    // 没在播放时跳到对齐后的位置，能看到那一帧。
+    if (snap != null && engine.phase != PracticePhase.playing) engine.seek(t);
   }
 
   /// 主播放键。从头开始练时，分解练习用不了就说明原因（第 4 节）。
@@ -597,6 +612,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (engine.phase != _lastPhase) {
       _lastPhase = engine.phase;
       _latency.refreshOutput();
+      // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
+      if (_fullscreen) _scheduleHide();
       // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
       if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
       if (!_practicing) {
@@ -683,8 +700,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     final s = _beat.settings;
     _beat.updateSettings(s.copyWith(enabled: !s.enabled));
+    // 刚好出了校准提示（只出一次）：别的提示不急，别马上把它换掉。
+    final calibratePrompted =
+        _beat.settings.promptedOutputs.length > s.promptedOutputs.length;
     if (!s.enabled && _click.status == ClickStatus.failed) {
       _toast(ClickSound.failedMessage);
+    } else if (calibratePrompted) {
+      return;
     } else if (!s.enabled && _beat.needsReviewPrompt) {
       // FEAT-04 2.3：可信度中的网格，第一次打开节拍器时提示核对。
       _beat.markReviewPrompted();
@@ -967,6 +989,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _scheduleSave();
   }
 
+  /// 提示一句，显示在画面上部（BUG-06 2.3）。普通的 4 秒后消失，带按钮的 8 秒。
   void _toast(
     String message, {
     String? actionLabel,
@@ -974,17 +997,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     bool long = false,
   }) {
     if (!mounted) return;
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(message),
-          duration: Duration(seconds: long ? 6 : 4),
-          action: actionLabel == null || onAction == null
-              ? null
-              : SnackBarAction(label: actionLabel, onPressed: onAction),
-        ),
-      );
+    _notice.show(
+      message,
+      actionLabel: actionLabel,
+      onAction: onAction,
+      long: long,
+    );
   }
 
   // ------------------------------------------------------------ 段落
@@ -1180,6 +1198,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _fullscreen = true;
       _chromeVisible = true;
     });
+    _fingers.clear();
     _scheduleHide();
     await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
     await SystemChrome.setPreferredOrientations(
@@ -1204,14 +1223,24 @@ class _PlayerScreenState extends State<PlayerScreen>
     await SystemChrome.setPreferredOrientations(const []);
   }
 
-  /// 播放中 3 秒没操作就把控件藏起来；暂停时一直显示。
+  /// 播放中连续 3 秒没有触摸就把控件藏起来；暂停、倒计时、休息时一直显示。
+  /// 进入播放、手指离开屏幕、控件点出来时都从头计时。
   void _scheduleHide() {
     _hideTimer?.cancel();
+    if (_engine?.phase != PracticePhase.playing || _fingers.isNotEmpty) return;
     _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted || !_fullscreen) return;
-      if (_engine?.phase != PracticePhase.playing) return;
+      if (!mounted || !_fullscreen || !_chromeVisible) return;
       setState(() => _chromeVisible = false);
     });
+  }
+
+  void _onFullscreenTouch(PointerEvent e) {
+    if (e is PointerDownEvent) {
+      _fingers.add(e.pointer);
+    } else {
+      _fingers.remove(e.pointer);
+    }
+    if (_fullscreen) _scheduleHide();
   }
 
   void _toggleChrome() {
@@ -1229,6 +1258,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     final speed = engine.currentSpeed;
     final trainer = engine.config.trainerEnabled;
     final duration = engine.player.duration;
+    final screen = MediaQuery.sizeOf(context);
+    final insets = MediaQuery.paddingOf(context);
+    // 底栏一行放不下时分两行（BUG-06 2.4）。
+    final narrow = screen.width < 600;
+    // 一行也不宽裕（小手机横屏）：按钮收窄一点，给时间留地方。
+    final tight = screen.width - insets.horizontal < 720;
     final labelStyle = TextStyle(
       color: white,
       fontSize: 15,
@@ -1250,15 +1285,32 @@ class _PlayerScreenState extends State<PlayerScreen>
           backgroundColor: value != null ? color.withValues(alpha: 0.22) : null,
           side: BorderSide(color: color.withValues(alpha: 0.8)),
           shape: const StadiumBorder(),
-          padding: const EdgeInsets.symmetric(horizontal: 14),
-          minimumSize: const Size(0, 36),
+          padding: EdgeInsets.symmetric(horizontal: tight ? 6 : 14),
+          minimumSize: const Size(48, 36),
         ),
-        child: Text(
-          value == null ? '设 $letter' : '$letter ${formatTime(value)}',
-          style: labelStyle.copyWith(color: color, fontWeight: FontWeight.w700),
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            value == null ? '设 $letter' : '$letter ${formatTime(value)}',
+            style: labelStyle.copyWith(
+              color: color,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
         ),
       );
     }
+
+    // 不宽裕时图标按钮宽 44（高还是 48），图标大小不变。
+    Widget slim(Widget button) =>
+        tight ? SizedBox(width: 44, height: 48, child: button) : button;
+
+    // 渐进加速时点了不改速度，说一声为什么（BUG-06 2.7）：全屏没地方写说明，灰掉又看不懂。
+    void explainTrainer() => _toast(
+      trainerSummary(engine.config),
+      actionLabel: '去设置',
+      onAction: _showSettings,
+    );
 
     final top = Container(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 28),
@@ -1277,22 +1329,35 @@ class _PlayerScreenState extends State<PlayerScreen>
             onPressed: _exitFullscreen,
           ),
           const SizedBox(width: 12),
-          if (_loopLabel(engine, skin) case final label?) SkinBadge(label),
-          if (engine.drilling) ...[
-            const SizedBox(width: 8),
-            SkinOverlayButton(
-              icon: Icons.chevron_left,
-              tooltip: '上一步',
-              onPressed: () => engine.jumpStep(-1),
+          Expanded(
+            child: Row(
+              children: [
+                // 窄屏分解练习时只剩几十 dp：放不下就缩小，不挤出去。
+                if (_loopLabel(engine, skin, brief: narrow) case final label?)
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: SkinBadge(label),
+                    ),
+                  ),
+                if (engine.drilling) ...[
+                  const SizedBox(width: 8),
+                  SkinOverlayButton(
+                    icon: Icons.chevron_left,
+                    tooltip: '上一步',
+                    onPressed: () => engine.jumpStep(-1),
+                  ),
+                  const SizedBox(width: 8),
+                  SkinOverlayButton(
+                    icon: Icons.chevron_right,
+                    tooltip: '下一步',
+                    onPressed: () => engine.jumpStep(1),
+                  ),
+                ],
+              ],
             ),
-            const SizedBox(width: 8),
-            SkinOverlayButton(
-              icon: Icons.chevron_right,
-              tooltip: '下一步',
-              onPressed: () => engine.jumpStep(1),
-            ),
-          ],
-          const Spacer(),
+          ),
+          const SizedBox(width: 8),
           _metronomeButton(),
           const SizedBox(width: 8),
           SkinOverlayButton(
@@ -1305,8 +1370,110 @@ class _PlayerScreenState extends State<PlayerScreen>
       ),
     );
 
+    // 播放、重来、时间。时间放在 Expanded 里，旁边再加按钮时它自己缩小。
+    final transport = [
+      IconButton(
+        icon: Icon(playIcon),
+        tooltip: playTip,
+        iconSize: 36,
+        color: white,
+        onPressed: () => _onPlayPressed(engine),
+      ),
+      slim(
+        IconButton(
+          icon: const Icon(Icons.replay),
+          tooltip: engine.practiceMode ? '从 A 点重来' : '从头播放',
+          color: white,
+          onPressed: engine.restart,
+        ),
+      ),
+      const SizedBox(width: 4),
+      Expanded(
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          alignment: Alignment.centerLeft,
+          child: ValueListenableBuilder<Duration>(
+            valueListenable: engine.position,
+            builder: (context, pos, _) => Text(
+              '${formatTime(pos)} / ${formatTime(duration)}',
+              style: labelStyle,
+            ),
+          ),
+        ),
+      ),
+    ];
+
+    // 窄屏上 A、B 平分剩下的宽度；一行时最多这么宽，字体再大也留得下时间。
+    Widget pointSlot(Widget button) => narrow
+        ? Expanded(child: button)
+        : ConstrainedBox(
+            constraints: BoxConstraints(maxWidth: tight ? 84 : 140),
+            child: button,
+          );
+    final adjust = [
+      pointSlot(
+        pointButton('A', engine.a, skin.colorA, () {
+          _setPoint(engine, _NudgeTarget.a);
+        }),
+      ),
+      const SizedBox(width: 6),
+      pointSlot(
+        pointButton('B', engine.b, skin.colorB, () {
+          _setPoint(engine, _NudgeTarget.b);
+        }),
+      ),
+      slim(
+        IconButton(
+          icon: Icon(engine.loopEnabled ? Icons.repeat_on : Icons.repeat),
+          tooltip: engine.loopEnabled ? '关闭循环' : '开启循环',
+          color: engine.loopEnabled ? skin.colorA : white,
+          onPressed: () => engine.setLoopEnabled(!engine.loopEnabled),
+        ),
+      ),
+      if (!tight) const SizedBox(width: 8),
+      slim(
+        IconButton(
+          icon: const Icon(Icons.remove),
+          tooltip: '慢一点',
+          color: white,
+          onPressed: trainer
+              ? explainTrainer
+              : speed <= kMinSpeed
+              ? null
+              : () => engine.setSpeed(speed - kSpeedStep),
+        ),
+      ),
+      SizedBox(
+        width: tight ? 50 : 56,
+        child: FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            formatSpeed(speed),
+            style: labelStyle.copyWith(
+              fontSize: 17,
+              fontWeight: FontWeight.w800,
+            ),
+          ),
+        ),
+      ),
+      slim(
+        IconButton(
+          icon: const Icon(Icons.add),
+          tooltip: '快一点',
+          color: white,
+          onPressed: trainer
+              ? explainTrainer
+              : speed >= kMaxSpeed
+              ? null
+              : () => engine.setSpeed(speed + kSpeedStep),
+        ),
+      ),
+    ];
+
     final bottom = Container(
-      padding: const EdgeInsets.fromLTRB(12, 28, 12, 8),
+      padding: narrow
+          ? const EdgeInsets.fromLTRB(8, 28, 8, 8)
+          : const EdgeInsets.fromLTRB(12, 28, 12, 8),
       decoration: const BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
@@ -1314,116 +1481,61 @@ class _PlayerScreenState extends State<PlayerScreen>
           colors: [Color(0x00000000), Color(0xCC000000)],
         ),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TimelineBar(
-            duration: duration,
-            position: engine.position,
-            a: engine.a,
-            b: engine.b,
-            grid: _beat.grid,
-            highlight: engine.drillRange,
-            onSeek: engine.seek,
-          ),
-          Row(
-            children: [
-              IconButton(
-                icon: Icon(playIcon),
-                tooltip: playTip,
-                iconSize: 36,
-                color: white,
-                onPressed: () => _onPlayPressed(engine),
-              ),
-              IconButton(
-                icon: const Icon(Icons.replay),
-                tooltip: engine.practiceMode ? '从 A 点重来' : '从头播放',
-                color: white,
-                onPressed: engine.restart,
-              ),
-              const SizedBox(width: 4),
-              ValueListenableBuilder<Duration>(
-                valueListenable: engine.position,
-                builder: (context, pos, _) => Text(
-                  '${formatTime(pos)} / ${formatTime(duration)}',
-                  style: labelStyle,
-                ),
-              ),
-              const Spacer(),
-              pointButton('A', engine.a, skin.colorA, () {
-                _setPoint(engine, _NudgeTarget.a);
-              }),
-              const SizedBox(width: 6),
-              pointButton('B', engine.b, skin.colorB, () {
-                _setPoint(engine, _NudgeTarget.b);
-              }),
-              IconButton(
-                icon: Icon(engine.loopEnabled ? Icons.repeat_on : Icons.repeat),
-                tooltip: engine.loopEnabled ? '关闭循环' : '开启循环',
-                color: engine.loopEnabled ? skin.colorA : white,
-                onPressed: () => engine.setLoopEnabled(!engine.loopEnabled),
-              ),
-              const SizedBox(width: 8),
-              IconButton(
-                icon: const Icon(Icons.remove),
-                tooltip: '慢一点',
-                color: white,
-                onPressed: trainer || speed <= kMinSpeed
-                    ? null
-                    : () => engine.setSpeed(speed - kSpeedStep),
-              ),
-              SizedBox(
-                width: 56,
-                child: Text(
-                  formatSpeed(speed),
-                  textAlign: TextAlign.center,
-                  style: labelStyle.copyWith(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w800,
-                  ),
-                ),
-              ),
-              IconButton(
-                icon: const Icon(Icons.add),
-                tooltip: '快一点',
-                color: white,
-                onPressed: trainer || speed >= kMaxSpeed
-                    ? null
-                    : () => engine.setSpeed(speed + kSpeedStep),
-              ),
-            ],
-          ),
-        ],
+      // 按钮的大小不跟着字体变，字再大也只会被缩回来。
+      child: MediaQuery.withClampedTextScaling(
+        maxScaleFactor: 1.3,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TimelineBar(
+              duration: duration,
+              position: engine.position,
+              a: engine.a,
+              b: engine.b,
+              grid: _beat.grid,
+              highlight: engine.drillRange,
+              onSeek: engine.seek,
+            ),
+            if (narrow) ...[
+              Row(children: transport),
+              Row(children: adjust),
+            ] else
+              Row(children: [...transport, ...adjust]),
+          ],
+        ),
       ),
     );
 
+    final badge = _beatBadge(engine, compact: !_chromeVisible);
+    // 控件显示时让到顶栏下面，隐藏后贴到角上。
+    final badgeTop = _chromeVisible ? 72.0 : 12.0;
+    final badgeHeight = _chromeVisible ? _kBadgeHeight : _kBadgeHeightCompact;
+
     return ColoredBox(
       color: Colors.black,
-      child: Stack(
-        fit: StackFit.expand,
-        children: [
-          _videoSurface(controller, onTap: _toggleChrome),
-          ..._phaseOverlays(engine, skin),
-          if (_beatBadge(engine, compact: !_chromeVisible) case final badge?)
-            SafeArea(
-              child: AnimatedPadding(
-                duration: const Duration(milliseconds: 200),
-                // 控件显示时让到顶栏下面，隐藏后贴到角上。
-                padding: EdgeInsets.only(
-                  left: 16,
-                  top: _chromeVisible ? 72 : 12,
+      // 碰到屏幕任何地方都重新计时；手指按着时不计时（BUG-06 2.5）。
+      child: Listener(
+        onPointerDown: _onFullscreenTouch,
+        onPointerUp: _onFullscreenTouch,
+        onPointerCancel: _onFullscreenTouch,
+        child: Stack(
+          fit: StackFit.expand,
+          children: [
+            _videoSurface(controller, onTap: _toggleChrome),
+            ..._phaseOverlays(engine, skin),
+            if (badge != null)
+              SafeArea(
+                child: AnimatedPadding(
+                  duration: const Duration(milliseconds: 200),
+                  padding: EdgeInsets.only(left: 16, top: badgeTop),
+                  child: Align(alignment: Alignment.topLeft, child: badge),
                 ),
-                child: Align(alignment: Alignment.topLeft, child: badge),
               ),
-            ),
-          IgnorePointer(
-            ignoring: !_chromeVisible,
-            child: AnimatedOpacity(
-              opacity: _chromeVisible ? 1 : 0,
-              duration: const Duration(milliseconds: 200),
-              // 点控件时重新计时，免得刚点完就消失。
-              child: Listener(
-                onPointerDown: (_) => _scheduleHide(),
+            IgnorePointer(
+              ignoring: !_chromeVisible,
+              child: AnimatedOpacity(
+                opacity: _chromeVisible ? 1 : 0,
+                duration: const Duration(milliseconds: 200),
                 child: SafeArea(
                   child: Stack(
                     children: [
@@ -1434,8 +1546,17 @@ class _PlayerScreenState extends State<PlayerScreen>
                 ),
               ),
             ),
-          ),
-        ],
+            // 从屏幕边量起：上面让开顶栏和拍号，下面让开进度条和按钮。
+            NoticeBar(
+              controller: _notice,
+              top:
+                  insets.top +
+                  (badge == null ? badgeTop : badgeTop + badgeHeight + 4),
+              bottom:
+                  insets.bottom + (!_chromeVisible ? 12 : (narrow ? 158 : 110)),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -1473,7 +1594,17 @@ class _PlayerScreenState extends State<PlayerScreen>
     final controller = _controller;
     if (engine == null || controller == null) {
       return Scaffold(
-        body: SkinBackdrop(child: SafeArea(child: _emptyState())),
+        body: SkinBackdrop(
+          child: SafeArea(
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                _emptyState(),
+                NoticeBar(controller: _notice),
+              ],
+            ),
+          ),
+        ),
       );
     }
     if (_fullscreen) {
@@ -1692,6 +1823,12 @@ class _PlayerScreenState extends State<PlayerScreen>
             ),
           ),
           if (_loading) const Center(child: CircularProgressIndicator()),
+          // 上面让开一排按钮和拍号，下面让开右下角那排按钮。
+          NoticeBar(
+            controller: _notice,
+            top: _beatBadge(engine) == null ? 60 : 60 + _kBadgeHeight + 4,
+            bottom: 60,
+          ),
         ],
       ),
     );
@@ -1738,8 +1875,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       ),
   ];
 
-  String? _loopLabel(PracticeEngine engine, Skin skin) {
-    if (_drillProgress(engine, short: true) case final p?) return p;
+  String? _loopLabel(PracticeEngine engine, Skin skin, {bool brief = false}) {
+    if (_drillProgress(engine, short: true) case final p?) {
+      // 窄屏全屏只写第几步：全写会缩得看不清。
+      return brief ? p.split(' · ').first : p;
+    }
     if (!engine.practiceMode || engine.loopIndex == 0) return null;
     return skin.loopLabel(engine.loopIndex, engine.config.repeatCount);
   }
@@ -2049,13 +2189,6 @@ class _PlayerScreenState extends State<PlayerScreen>
                   fontWeight: FontWeight.w800,
                 ),
               ),
-              if (trainer)
-                Text(
-                  '渐进加速',
-                  style: theme.textTheme.labelSmall?.copyWith(
-                    color: theme.colorScheme.primary,
-                  ),
-                ),
             ],
           ),
         ),
@@ -2067,29 +2200,41 @@ class _PlayerScreenState extends State<PlayerScreen>
               : () => engine.setSpeed(speed + kSpeedStep),
         ),
         const SizedBox(width: 6),
-        Expanded(
-          child: SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            child: Row(
-              children: [
-                for (final preset in const [0.5, 0.75, 0.9, 1.0])
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: ChoiceChip(
-                      label: Text(
-                        preset.toStringAsFixed(preset == 1.0 ? 1 : 2),
+        // 渐进加速时速度按钮都是灰的：在档位的位置写明原因，点一下去设置里改（BUG-06 2.7）。
+        if (trainer)
+          Expanded(
+            child: TextButton(
+              onPressed: _showSettings,
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(horizontal: 8),
+                alignment: Alignment.centerLeft,
+                textStyle: theme.textTheme.labelMedium,
+              ),
+              child: Text(trainerSummary(engine.config)),
+            ),
+          )
+        else
+          Expanded(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final preset in const [0.5, 0.75, 0.9, 1.0])
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: ChoiceChip(
+                        label: Text(
+                          preset.toStringAsFixed(preset == 1.0 ? 1 : 2),
+                        ),
+                        selected: (speed - preset).abs() < 0.001,
+                        onSelected: (_) => engine.setSpeed(preset),
+                        visualDensity: VisualDensity.compact,
                       ),
-                      selected: !trainer && (speed - preset).abs() < 0.001,
-                      onSelected: trainer
-                          ? null
-                          : (_) => engine.setSpeed(preset),
-                      visualDensity: VisualDensity.compact,
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
-        ),
       ],
     );
   }

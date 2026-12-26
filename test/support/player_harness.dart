@@ -129,7 +129,7 @@ Future<PlayerHarness> pumpPlayer(
       controller: SkinController()..value = skin,
       child: MaterialApp(
         debugShowCheckedModeBanner: false,
-        theme: skin.toTheme(),
+        theme: realFonts ? _withHanzi(skin.toTheme()) : skin.toTheme(),
         home: PlayerScreen(stopwatch: tester.binding.clock.stopwatch),
       ),
     ),
@@ -281,6 +281,15 @@ class PlayerHarness {
   Future<void> exitFullscreen() async {
     await tapTooltip('退出全屏');
     await tester.pump(const Duration(milliseconds: 300));
+  }
+
+  /// 全屏的控件（顶栏、底栏）现在是不是显示着。
+  bool get chromeVisible => canHit(find.byTooltip('退出全屏'));
+
+  /// 点一下全屏画面的正中间。
+  Future<void> tapVideo() async {
+    await tester.tapAt(tester.getCenter(find.byType(PlayerScreen)));
+    await tester.pump();
   }
 
   /// 换屏幕大小（转屏）。之后要 `pump` 一次才会重新排版。
@@ -540,7 +549,7 @@ bool _fontsLoaded = false;
 
 /// 载入真字体，量出来的字宽才和手机上接近（测试默认的字体每个字母、数字都是一个方块，宽得多）。
 /// 西文用 Flutter 自带的 Roboto，两套皮肤字体用 assets 里的；系统中文字体没有，
-/// 汉字还是一个方块——正好和真字体一样宽。
+/// 用宽度接近（0.92 个字）的站酷快乐体代替（见 [_withHanzi]）。
 ///
 /// 想换别的字体（例如把界面画成图片自己看），先自己用 [FontLoader] 载入，再传 `realFonts: false`。
 Future<void> loadAppFonts() async {
@@ -571,6 +580,12 @@ Future<void> loadAppFonts() async {
     File('assets/fonts/ZCOOLQingKeHuangYou-Regular.ttf'),
   ]);
 }
+
+/// 手机上 Roboto 没有的汉字由系统字体补，测试里没有系统字体，会画成半个字宽的缺字框，
+/// 量出来窄一半，换行、溢出就测不出来。
+ThemeData _withHanzi(ThemeData theme) => theme.copyWith(
+  textTheme: theme.textTheme.apply(fontFamilyFallback: const [kFontKuaiLe]),
+);
 
 /// Flutter 自带的字体目录：从正在跑的 flutter_tester 往上找。
 String? _materialFonts() {
