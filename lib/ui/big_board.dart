@@ -113,23 +113,36 @@ BigBoardContent? bigBoardContent({
   );
 }
 
+/// 大字板放在哪里。
+enum BigBoardSpot {
+  /// 左侧黑边，竖排。
+  left,
+
+  /// 右侧黑边，竖排。挖孔、刘海占掉左侧时用。
+  right,
+
+  /// 上方黑边，横排。
+  top,
+
+  /// 黑边都放不下，压在画面左上角。
+  onVideo,
+}
+
 /// 大字板多大、放哪里。
 @immutable
 class BigBoardLayout {
   const BigBoardLayout({
+    required this.spot,
     required this.area,
-    required this.alignment,
     required this.axis,
     required this.numberSize,
     required this.noteSize,
-    required this.onVideo,
   });
+
+  final BigBoardSpot spot;
 
   /// 大字板可以用的范围，已经让开安全区、顶栏、底栏和提示条。
   final Rect area;
-
-  /// 在 [area] 里靠哪边。
-  final Alignment alignment;
 
   /// 竖排：小字在数字下面；横排：小字在数字右边。
   final Axis axis;
@@ -137,8 +150,15 @@ class BigBoardLayout {
   final double numberSize;
   final double noteSize;
 
+  /// 在 [area] 里靠哪边。
+  Alignment get alignment => switch (spot) {
+    BigBoardSpot.left || BigBoardSpot.right => Alignment.center,
+    BigBoardSpot.top => Alignment.centerLeft,
+    BigBoardSpot.onVideo => Alignment.topLeft,
+  };
+
   /// 黑边放不下，压在画面上。
-  final bool onVideo;
+  bool get onVideo => spot == BigBoardSpot.onVideo;
 }
 
 /// 算大字板的字号和位置；剩下的地方小得没法显示时返回 null。
@@ -170,12 +190,7 @@ BigBoardLayout? bigBoardLayout({
   final height = number + 2 * _pad;
   final notes = noteRows == 0 ? 0.0 : noteRows * _noteRow + 2 * _pad;
 
-  BigBoardLayout? place(
-    Rect area,
-    Alignment alignment,
-    Axis axis, {
-    required bool onVideo,
-  }) {
+  BigBoardLayout? place(BigBoardSpot spot, Rect area, Axis axis) {
     // 分屏之类的小窗口里连数字都放不下，只好缩小。
     final size = [
       number,
@@ -184,20 +199,28 @@ BigBoardLayout? bigBoardLayout({
     ].reduce(math.min);
     if (!(size >= kBigBoardMinNote)) return null;
     return BigBoardLayout(
+      spot: spot,
       area: area,
-      alignment: alignment,
       axis: axis,
       numberSize: size,
       noteSize: math.max(kBigBoardMinNote, size * kBigBoardNoteScale),
-      onVideo: onVideo,
     );
   }
 
   // 黑边在哪边只看画面，不看横竖屏：折叠屏展开后接近方形，竖着拿两侧也有黑边。
-  // 视频总会撑满一个方向，左侧、上方最多只有一条。
+  // 视频总会撑满一个方向，左右两侧和上方不会同时有。
+  //
+  // 左侧优先。横着拿时挖孔会占掉一侧：394 短边的手机播 16:9 两侧各 76 宽，左侧扣掉 47 的
+  // 挖孔就放不下 79 号的数字了，这时用右侧。
+  // 先按宽度定下用哪一侧，再看高度够不够：顶栏、底栏只占高度，两侧一样多，
+  // 左侧高度不够时右侧也不够，不再去试，控件显示、隐藏时就不会左右来回跳。
   final left = Rect.fromLTRB(free.left, free.top, video.left, free.bottom);
-  if (left.width >= width) {
-    final layout = place(left, Alignment.center, Axis.vertical, onVideo: false);
+  final right = Rect.fromLTRB(video.right, free.top, free.right, free.bottom);
+  final (spot, side) = left.width >= width
+      ? (BigBoardSpot.left, left)
+      : (BigBoardSpot.right, right);
+  if (side.width >= width) {
+    final layout = place(spot, side, Axis.vertical);
     // 控件一显示高度可能就不够了，宁可缩小一点也留在黑边里，不跳到画面上；
     // 要缩掉一半以上才换地方。
     if (layout != null && layout.numberSize >= number / 2) return layout;
@@ -210,8 +233,10 @@ BigBoardLayout? bigBoardLayout({
   );
   // 右边还要放得下几个字的小字，不然不如到画面上去。
   if (top.height >= height && top.width >= width + 4 * kBigBoardMinNote) {
-    return place(top, Alignment.centerLeft, Axis.horizontal, onVideo: false);
+    return place(BigBoardSpot.top, top, Axis.horizontal);
   }
+  // 特大号常常比黑边宽，到这里就按原来的大小压在画面上，不为了塞进黑边缩小：
+  // 打开"全屏大字"就是为了站得更远也看得清，挡住一点画面是说好的。
   final area = Rect.fromLTRB(
     free.left + _margin,
     free.top + _margin,
@@ -219,13 +244,12 @@ BigBoardLayout? bigBoardLayout({
     free.bottom - _margin,
   );
   return place(
+    BigBoardSpot.onVideo,
     area,
-    Alignment.topLeft,
     // 横屏竖着排，一部分落在左边的黑边里，挡住的画面少；高度不够才横排。
     viewport.width > viewport.height && area.height >= height + notes
         ? Axis.vertical
         : Axis.horizontal,
-    onVideo: true,
   );
 }
 
@@ -332,11 +356,12 @@ class _BigBoardState extends State<BigBoard> {
           return Stack(
             children: [
               AnimatedPositioned.fromRect(
-                // 摆法、大小都没变才滑过去。滑的只有范围，靠哪边、横排竖排、字号都是
-                // 立刻换的，换了摆法还滑，板会先闪到屏幕中间盖住人。
+                // 摆法、大小都没变才滑过去。滑的只有范围，放哪里、横排竖排、字号都是
+                // 立刻换的，换了摆法还滑，板会先闪到屏幕中间盖住人。左侧、右侧算两种摆法：
+                // 手机横着掉个头，挖孔换边，板直接出现在另一侧，不从画面上滑过去。
                 key: ValueKey((
                   viewport,
-                  layout.alignment,
+                  layout.spot,
                   layout.axis,
                   layout.numberSize,
                 )),

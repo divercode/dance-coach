@@ -14,6 +14,21 @@ import 'package:material_ui/material_ui.dart';
 const _landscape = Size(914, 411);
 const _portrait = Size(411, 914);
 
+/// 测试用的手机横着拿：1280×2772 像素、520dpi，挖孔那一侧的安全区 152 像素。
+/// 播 16:9 时左右黑边各 76 宽，扣掉挖孔只剩 29。
+const _phone = Size(853, 394);
+const _holeLeft = EdgeInsets.only(left: 47);
+const _holeRight = EdgeInsets.only(right: 47);
+
+/// 各皮肤最宽的数字有几个字号宽，从字体文件里量的。舞台、漫画是黄油体；糖果是 Roboto 900。
+/// 经典用系统字体，各家手机不一样：Roboto 是 0.58，按宽的 0.75 算。
+const _digitWidths = {
+  SkinId.classic: 0.75,
+  SkinId.stage: 0.509,
+  SkinId.manga: 0.509,
+  SkinId.candy: 0.579,
+};
+
 /// 控件显示时顶栏、底栏大概占这么高。
 const _bars = EdgeInsets.only(top: 58, bottom: 100);
 
@@ -48,6 +63,7 @@ BigBoardLayout? _layout(
   bool large = false,
   EdgeInsets insets = EdgeInsets.zero,
   EdgeInsets safeArea = EdgeInsets.zero,
+  double digitWidth = 0.6,
   int noteRows = 3,
 }) => bigBoardLayout(
   viewport: viewport,
@@ -55,6 +71,7 @@ BigBoardLayout? _layout(
   large: large,
   insets: insets,
   safeArea: safeArea,
+  digitWidth: digitWidth,
   noteRows: noteRows,
 );
 
@@ -297,14 +314,213 @@ void main() {
       expect(notch.area.top, bar.area.top - 28);
     });
 
-    test('刘海把左侧黑边占得放不下了，就压在画面上并让开刘海', () {
-      final l = _layout(
+    test('刘海把左侧黑边占得放不下了就用右侧；两侧都占了才压在画面上，并让开刘海', () {
+      final one = _layout(
         _landscape,
         16 / 9,
         safeArea: const EdgeInsets.only(left: 45),
       )!;
-      expect(l.onVideo, isTrue);
-      expect(l.area.left, greaterThan(45));
+      expect((one.spot, one.axis), (BigBoardSpot.right, Axis.vertical));
+      final both = _layout(
+        _landscape,
+        16 / 9,
+        safeArea: const EdgeInsets.symmetric(horizontal: 45),
+      )!;
+      expect(both.onVideo, isTrue);
+      expect(both.area.left, greaterThan(45));
+    });
+
+    test('测试用的手机横着播 16:9：四套皮肤的默认号都放在没有挖孔的那侧黑边里', () {
+      final video = videoRectIn(_phone, 16 / 9);
+      final leftBand = Rect.fromLTRB(0, 0, video.left, 394);
+      final rightBand = Rect.fromLTRB(video.right, 0, 853, 394);
+      for (final MapEntry(key: skin, value: digitWidth)
+          in _digitWidths.entries) {
+        for (final (safeArea, spot, band) in [
+          (_holeLeft, BigBoardSpot.right, rightBand),
+          // 转到另一个横屏方向，挖孔在右。
+          (_holeRight, BigBoardSpot.left, leftBand),
+          (EdgeInsets.zero, BigBoardSpot.left, leftBand),
+        ]) {
+          final l = _layout(
+            _phone,
+            16 / 9,
+            safeArea: safeArea,
+            digitWidth: digitWidth,
+          )!;
+          final reason = '$skin $safeArea';
+          expect((l.spot, l.axis), (spot, Axis.vertical), reason: reason);
+          expect(l.alignment, Alignment.center, reason: reason);
+          expect(l.area, band, reason: reason);
+          expect(l.numberSize, closeTo(78.8, 1e-9), reason: reason);
+          expect(
+            l.numberSize * digitWidth,
+            lessThan(band.width),
+            reason: reason,
+          );
+        }
+        final both = _layout(
+          _phone,
+          16 / 9,
+          safeArea: const EdgeInsets.symmetric(horizontal: 47),
+          digitWidth: digitWidth,
+        )!;
+        expect(both.spot, BigBoardSpot.onVideo, reason: '$skin 两侧都有挖孔');
+        expect(both.area.left, 47 + 12);
+        expect(both.numberSize, closeTo(78.8, 1e-9));
+      }
+    });
+
+    test('测试用的手机上的特大号：黑边放得下就放，放不下按原来的大小压在画面上，不缩小', () {
+      for (final MapEntry(key: skin, value: digitWidth)
+          in _digitWidths.entries) {
+        // 126 号的数字：黄油体窄，连留空 72 宽，76 的黑边放得下；Roboto 要 81，放不下。
+        final fits = skin == SkinId.stage || skin == SkinId.manga;
+        for (final (safeArea, band) in [
+          (_holeLeft, BigBoardSpot.right),
+          (_holeRight, BigBoardSpot.left),
+          (EdgeInsets.zero, BigBoardSpot.left),
+        ]) {
+          final l = _layout(
+            _phone,
+            16 / 9,
+            large: true,
+            safeArea: safeArea,
+            digitWidth: digitWidth,
+          )!;
+          final reason = '$skin $safeArea';
+          expect(l.spot, fits ? band : BigBoardSpot.onVideo, reason: reason);
+          expect(l.numberSize, closeTo(394 * 0.32, 1e-9), reason: reason);
+          final free = safeArea.deflateRect(Offset.zero & _phone);
+          expect(free.expandToInclude(l.area), free, reason: reason);
+        }
+      }
+    });
+
+    test('右侧同样让开右边的安全区和控件；黑边太窄时哪边都不用', () {
+      // 默认的数字连留空 55.3 宽，右侧黑边 76.3。
+      for (final (right, spot) in [
+        (20.0, BigBoardSpot.right),
+        (22.0, BigBoardSpot.onVideo),
+      ]) {
+        for (final l in [
+          _layout(
+            _phone,
+            16 / 9,
+            safeArea: EdgeInsets.only(left: 47, right: right),
+          )!,
+          _layout(
+            _phone,
+            16 / 9,
+            safeArea: _holeLeft,
+            insets: EdgeInsets.only(right: right),
+          )!,
+        ]) {
+          expect(l.spot, spot, reason: '右边占掉 $right');
+          expect(l.area.right, lessThanOrEqualTo(853 - right));
+        }
+      }
+      // 18:9 的屏幕播 16:9，两侧各 44，没有挖孔也放不下。
+      for (final safeArea in [EdgeInsets.zero, _holeLeft, _holeRight]) {
+        final l = _layout(const Size(788, 394), 16 / 9, safeArea: safeArea)!;
+        expect(l.spot, BigBoardSpot.onVideo, reason: '$safeArea');
+      }
+    });
+
+    test('控件显示、隐藏时待在同一侧，高度再怎么不够也不会左右来回跳', () {
+      const bands = {BigBoardSpot.left, BigBoardSpot.right};
+      final gaveUp = <BigBoardSpot>{};
+      for (final size in [_phone, _landscape, const Size(800, 360)]) {
+        for (final aspect in [16 / 9, 4 / 3, 9 / 16]) {
+          for (final safeArea in [EdgeInsets.zero, _holeLeft, _holeRight]) {
+            for (final digitWidth in {..._digitWidths.values, 0.6}) {
+              for (final large in [false, true]) {
+                for (var noteRows = 0; noteRows <= 3; noteRows++) {
+                  BigBoardSpot? at(EdgeInsets insets) => _layout(
+                    size,
+                    aspect,
+                    large: large,
+                    safeArea: safeArea,
+                    insets: insets,
+                    digitWidth: digitWidth,
+                    noteRows: noteRows,
+                  )?.spot;
+                  final reason =
+                      '$size $aspect $safeArea 数字宽 $digitWidth '
+                      '特大 $large 小字 $noteRows 行';
+                  final hidden = at(EdgeInsets.zero)!;
+                  expect(at(_bars), hidden, reason: reason);
+                  expect(at(_realBars), hidden, reason: reason);
+                  // 控件占的高度从 0 加到占满：要么待在原来那一侧，要么到画面上，
+                  // 到了画面上就不再回黑边。
+                  var leftBand = false;
+                  for (var used = 0.0; used <= size.height; used += 4) {
+                    final spot = at(EdgeInsets.only(bottom: used));
+                    if (bands.contains(spot)) {
+                      expect(spot, hidden, reason: '$reason 占掉 $used');
+                      expect(leftBand, isFalse, reason: '$reason 占掉 $used');
+                    } else {
+                      leftBand = true;
+                      if (bands.contains(hidden)) gaveUp.add(hidden);
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      // 确认两侧都试到了高度不够、离开黑边的情况，不然上面等于没测。
+      expect(gaveUp, bands);
+    });
+
+    test('右侧高度不够也只缩小数字，要缩掉一半以上才换到画面上', () {
+      BigBoardLayout at(double height) => _layout(
+        _phone,
+        16 / 9,
+        safeArea: _holeLeft,
+        insets: EdgeInsets.only(bottom: 394 - height),
+      )!;
+      // 三行小字 68，数字上下留 8，剩下的给数字：原来的大小 78.8，一半 39.4。
+      expect(at(155).spot, BigBoardSpot.right);
+      expect(at(155).numberSize, closeTo(78.8, 1e-9));
+      expect(at(116).spot, BigBoardSpot.right);
+      expect(at(116).numberSize, closeTo(40, 1e-9));
+      expect(at(115).spot, BigBoardSpot.onVideo);
+    });
+
+    test('左右没有挖孔时一直不用右侧，和原来一样', () {
+      for (final size in const [
+        _phone,
+        _landscape,
+        _portrait,
+        Size(360, 640),
+        Size(640, 360),
+        Size(720, 748),
+        Size(673, 841),
+        Size(841, 673),
+      ]) {
+        for (final aspect in [2.35, 16 / 9, 4 / 3, 1.0, 9 / 16]) {
+          for (final large in [false, true]) {
+            for (final insets in [EdgeInsets.zero, _bars, _realBars]) {
+              for (final top in [0.0, 47.0]) {
+                final l = _layout(
+                  size,
+                  aspect,
+                  large: large,
+                  insets: insets,
+                  safeArea: EdgeInsets.only(top: top),
+                )!;
+                expect(
+                  l.spot,
+                  isNot(BigBoardSpot.right),
+                  reason: '$size $aspect 特大 $large $insets 上安全区 $top',
+                );
+              }
+            }
+          }
+        }
+      }
     });
 
     test('控件显示时仍在左侧黑边里竖着排，高度不够就缩小数字，不跳到画面上', () {
@@ -451,6 +667,122 @@ void main() {
           final rect = tester.getRect(find.text(line));
           expect(rect.top, greaterThan(tester.getRect(find.text('5')).bottom));
           expect(rect.height, greaterThanOrEqualTo(16));
+        }
+      }
+    });
+
+    testWidgets('挖孔在左时整个在右侧黑边里，挖孔在右时在左侧，文字没被压小', (tester) async {
+      final video = videoRectIn(_phone, 16 / 9);
+      for (final skin in [SkinId.stage, SkinId.manga]) {
+        for (final large in [false, true]) {
+          for (final insets in [EdgeInsets.zero, _realBars]) {
+            for (final safeArea in [_holeLeft, _holeRight]) {
+              await _pump(
+                tester,
+                size: _phone,
+                skin: skin,
+                large: large,
+                insets: insets,
+                safeArea: safeArea,
+                content: () => _content(beat: 5, skin: skin),
+              );
+              final reason = '$skin 特大 $large $insets $safeArea';
+              expect(tester.takeException(), isNull, reason: reason);
+              final board = _boardRect(tester);
+              final free = insets.deflateRect(Offset.zero & _phone);
+              final band = safeArea == _holeLeft
+                  ? Rect.fromLTRB(video.right, free.top, 853, free.bottom)
+                  : Rect.fromLTRB(0, free.top, video.left, free.bottom);
+              expect(band.expandToInclude(board), band, reason: reason);
+              expect(
+                board.center,
+                within(distance: 0.01, from: band.center),
+                reason: reason,
+              );
+              expect(
+                tester.getRect(find.text('5')).height,
+                closeTo(394 * (large ? 0.32 : 0.2), 0.6),
+                reason: reason,
+              );
+            }
+          }
+        }
+      }
+    });
+
+    testWidgets('特大号比两侧黑边都宽：按原来的大小在画面左上角，不出屏', (tester) async {
+      // 测试自带的字体数字很宽，正好用来试放不下的情形。
+      for (final skin in [SkinId.classic, SkinId.candy]) {
+        for (final insets in [EdgeInsets.zero, _realBars]) {
+          for (final content in [
+            _content(beat: 5, skin: skin),
+            _content(beat: 5, speed: 0.8, drill: _drill, skin: skin),
+          ]) {
+            await _pump(
+              tester,
+              size: _phone,
+              skin: skin,
+              large: true,
+              insets: insets,
+              safeArea: _holeLeft,
+              content: () => content,
+            );
+            final reason = '$skin $insets $content';
+            expect(tester.takeException(), isNull, reason: reason);
+            final board = _boardRect(tester);
+            expect(
+              board.topLeft,
+              within(distance: 0.1, from: Offset(47 + 12, insets.top + 12)),
+              reason: reason,
+            );
+            final free = insets.deflateRect(Offset.zero & _phone);
+            expect(free.expandToInclude(board), free, reason: reason);
+            expect(
+              tester.getRect(find.text('5')).height,
+              closeTo(394 * 0.32, 0.6),
+              reason: reason,
+            );
+          }
+        }
+      }
+    });
+
+    testWidgets('手机横着掉个头、控件显示收起时，板不从画面上滑过去', (tester) async {
+      final video = videoRectIn(_phone, 16 / 9).deflate(0.01);
+      for (final large in [false, true]) {
+        Future<void> show(
+          EdgeInsets safeArea,
+          EdgeInsets insets, {
+          bool settle = true,
+        }) => _pump(
+          tester,
+          size: _phone,
+          skin: SkinId.stage,
+          large: large,
+          safeArea: safeArea,
+          insets: insets,
+          settle: settle,
+          content: () => _content(beat: 5, speed: 0.8, skin: SkinId.stage),
+        );
+        await show(_holeLeft, EdgeInsets.zero);
+        for (final (safeArea, insets) in [
+          (_holeRight, EdgeInsets.zero),
+          (_holeRight, _realBars),
+          (_holeLeft, _realBars),
+          (_holeLeft, EdgeInsets.zero),
+        ]) {
+          await show(safeArea, insets, settle: false);
+          for (var ms = 0; ms <= 240; ms += 16) {
+            final board = _boardRect(tester);
+            final reason = '特大 $large → $safeArea $insets ${ms}ms $board';
+            expect(board.overlaps(video), isFalse, reason: reason);
+            expect(
+              board.left > video.right,
+              safeArea == _holeLeft,
+              reason: reason,
+            );
+            await tester.pump(const Duration(milliseconds: 16));
+          }
         }
       }
     });
