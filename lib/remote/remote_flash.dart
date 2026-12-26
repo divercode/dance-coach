@@ -125,8 +125,9 @@ class _FlashCard extends StatelessWidget {
   }
 
   BoxDecoration _decoration(Skin skin, double side) => switch (skin.id) {
+    // 快到不透明：倒计时的大数字也是白的，透出来就和动作名混在一起。
     SkinId.classic => BoxDecoration(
-      color: Colors.black.withValues(alpha: 0.72),
+      color: Colors.black.withValues(alpha: 0.92),
       borderRadius: BorderRadius.circular(side * 0.06),
     ),
     SkinId.stage => BoxDecoration(

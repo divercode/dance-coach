@@ -22,6 +22,9 @@ import '../models.dart';
 import '../native_bridge.dart';
 import '../practice_engine.dart';
 import '../practice_moves.dart';
+import '../remote/remote_controller.dart';
+import '../remote/remote_flash.dart';
+import '../remote/remote_keys.dart';
 import '../skin/skin.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
@@ -175,6 +178,30 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 设置面板开着时，A、B 是照哪个网格设的。
   BeatGrid? _settingsGrid;
 
+  /// 自拍器、翻页笔、键盘（FEAT-08）。跟拍面板开着、被别的页面盖着时不响应；
+  /// 正在输入文字由它自己判断。这几样变了要调 [RemoteController.sync]。
+  late final RemoteController _remote = RemoteController(
+    canRespond: () =>
+        mounted &&
+        _engine != null &&
+        !_tapAlong &&
+        ModalRoute.of(context)?.isCurrent == true,
+    onAction: _onRemote,
+    onFirstKey: () {
+      _remoteHintDue = true;
+      _maybeRemoteHint();
+    },
+  );
+
+  /// 画面中间闪一下遥控的动作。
+  final RemoteFlashController _flash = RemoteFlashController();
+
+  /// 第一次收到遥控器的按键了，“遥控器已连上”还没说，见 [_maybeRemoteHint]。
+  bool _remoteHintDue = false;
+
+  /// 全屏的控件是遥控器按了暂停才出来的，没有用手碰过。
+  bool _chromeByRemote = false;
+
   /// 当前发声方式、当前输出方式（外放 / 有线 / 蓝牙）的声音提前量（OPT-07 3.2）。
   /// 每帧现取：插拔耳机、连上蓝牙后，下一拍起就用新方式的值。
   int get _leadMs => _latency.leadFor(_beat.settings, _click.engine);
@@ -242,11 +269,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     final onTop = ModalRoute.of(context)?.isCurrent ?? true;
     if (onTop == _onTop) return;
     _onTop = onTop;
+    _remote.sync();
     if (onTop) {
       // 现在正在重建，提示要等这一帧画完再出。
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _maybePromptCalibrate(),
-      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _maybePromptCalibrate();
+        _maybeRemoteHint();
+      });
     }
   }
 
@@ -283,11 +312,16 @@ class _PlayerScreenState extends State<PlayerScreen>
     NativeBridge.takeSharedText().then((text) {
       if (text != null) _openBili(text);
     });
+    _notice.addListener(_maybeRemoteHint);
+    _flash.addListener(_maybeRemoteHint);
+    _remote.attach();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _remote.detach();
+    _flash.dispose();
     _flushSave();
     _ticker.dispose();
     _engine?.removeListener(_onEngineChanged);
@@ -654,6 +688,80 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
+  // ------------------------------------------------------------ 免手遥控（FEAT-08）
+
+  /// 遥控器、键盘按了一下：做的事和点屏幕上的按钮完全一样，画面中间闪一下做了什么。
+  ///
+  /// 人在远处用不着控件，全屏时不把它们带出来；只有停下来时例外，和点画面停下一样（FEAT-06 2.2）。
+  void _onRemote(RemoteAction action) {
+    final engine = _engine;
+    if (engine == null) return;
+    switch (action) {
+      case RemoteAction.playPause:
+        // 命令要过一会儿才做完，做之前先看清是暂停、取消还是播放。
+        final (IconData icon, String label) = _playIcon(engine);
+        final stopping = _practicing;
+        _onPlayPressed(engine);
+        if (stopping && _fullscreen && !_chromeVisible) {
+          _chromeByRemote = true;
+          setState(() => _chromeVisible = true);
+        }
+        _flash.show(action, label: label, icon: icon);
+      case RemoteAction.restart:
+        _restart(engine);
+        // 只有一个键的自拍器：第一下是暂停，把控件带出来了，第二下从头再来要收回去。
+        if (_chromeByRemote && _fullscreen && _chromeVisible) {
+          setState(() => _chromeVisible = false);
+        }
+        _flash.show(action);
+      case RemoteAction.next || RemoteAction.previous:
+        final direction = action == RemoteAction.next ? 1 : -1;
+        final (String label, IconData? icon) = _remoteMoveLabel(
+          engine,
+          direction,
+        );
+        _remoteNext(direction);
+        _flash.show(action, label: label, icon: icon);
+    }
+  }
+
+  /// [_remoteNext] 这时做的是什么，用词和图标跟屏幕上的按钮一样。
+  (String, IconData?) _remoteMoveLabel(PracticeEngine engine, int direction) {
+    if (_multiStep(engine)) return (direction < 0 ? '上一步' : '下一步', null);
+    if (engine.a != null && engine.b != null) {
+      return (direction < 0 ? '上一段' : '下一段', null);
+    }
+    final side = sideButton(
+      direction: direction,
+      phase: engine.phase,
+      grid: _beat.grid,
+      fullscreen: true,
+    );
+    return (side.tooltip, side.icon);
+  }
+
+  /// 第一次收到遥控器的按键后说一次“遥控器已连上”（2.5）。
+  ///
+  /// 等画面空下来再说：别的提示（声音载入失败、撤销……）更要紧，不能顶掉；动作名、
+  /// 倒计时和休息的大数字正显示着时，小屏上会叠在一起。这几样没了都会再来问一次。
+  void _maybeRemoteHint() {
+    if (!_remoteHintDue) return;
+    // 收起一条提示后往往马上接着出下一条，等手头的事做完再看。
+    scheduleMicrotask(() {
+      if (!mounted ||
+          !_remoteHintDue ||
+          !_onTop ||
+          _flash.visible ||
+          _notice.current != null ||
+          _engine?.phase == PracticePhase.countdown ||
+          _engine?.phase == PracticePhase.resting) {
+        return;
+      }
+      _remoteHintDue = false;
+      _toast(remoteFirstHint);
+    });
+  }
+
   SegmentUndo _segmentNow(PracticeEngine engine, {bool withConfig = false}) =>
       SegmentUndo(
         a: engine.a,
@@ -878,6 +986,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         _mirrored = saved?.mirrored ?? !preMirrored;
         _savedSnapshot = _snapshot();
       });
+      _remote.sync();
       _applyMusicVolume();
       // FEAT-04：没有网格、也没识别过的视频，后台自动识别一次。
       // 修订 V6：旧版本只存了 BPM 的网格（起拍点不可信）也识别，识别出来先问再替换。
@@ -1009,6 +1118,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _checkPendingDetect();
     _updateClickActive();
     _scheduleSave();
+    _maybeRemoteHint();
   }
 
   /// 节拍网格或节拍器设置变了：同步给按拍倒计时，保存。
@@ -1308,12 +1418,17 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_engine == null) return;
     if (_fullscreen) await _exitFullscreen();
     if (!mounted) return;
-    setState(() => _tapAlong = true);
+    _setTapAlong(true);
+  }
+
+  void _setTapAlong(bool open) {
+    setState(() => _tapAlong = open);
+    _remote.sync();
   }
 
   void _finishTapAlong(BeatGrid grid) {
     _beat.setGrid(grid);
-    setState(() => _tapAlong = false);
+    _setTapAlong(false);
     _toast('节拍已设置：BPM ${grid.bpm.toStringAsFixed(1)}');
   }
 
@@ -1583,6 +1698,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             beat: _beat,
             click: _click,
             bigBoard: _bigBoard,
+            remote: _remote,
             onStartTapAlong: () {
               Navigator.pop(context);
               _startTapAlong();
@@ -1636,6 +1752,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _enterFullscreen() async {
     final aspect = _controller?.value.aspectRatio ?? 16 / 9;
+    _chromeByRemote = false;
     setState(() {
       _fullscreen = true;
       _chromeVisible = true;
@@ -1677,6 +1794,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _onFullscreenTouch(PointerEvent e) {
     if (e is PointerDownEvent) {
+      _chromeByRemote = false;
       if (_fingers.isEmpty) _pinched = false;
       _fingers.add(e.pointer);
       if (_fingers.length > 1) _pinched = true;
@@ -2084,6 +2202,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               bottom:
                   insets.bottom + (!_chromeVisible ? 12 : (narrow ? 158 : 110)),
             ),
+            Positioned.fill(child: RemoteFlash(controller: _flash)),
           ],
         ),
       ),
@@ -2168,7 +2287,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                         engine: engine,
                         beatsPerBar: _beat.grid?.beatsPerBar ?? 8,
                         onDone: _finishTapAlong,
-                        onCancel: () => setState(() => _tapAlong = false),
+                        onCancel: () => _setTapAlong(false),
                       )
                     : _controls(engine, dense: dense);
                 if (orientation == Orientation.landscape) {
@@ -2389,6 +2508,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             top: _beatBadge(engine) == null ? 60 : 60 + _kBadgeHeight + 4,
             bottom: dense ? 12 : 60,
           ),
+          Positioned.fill(child: RemoteFlash(controller: _flash)),
         ],
       ),
     );
