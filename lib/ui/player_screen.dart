@@ -44,11 +44,14 @@ enum _NudgeTarget { a, b }
 /// 拍号（[BeatBadge]）的高度。字体放大也不变，提示条照着往下让。
 const double _kBadgeHeight = 58;
 
-/// 比这矮的竖屏手机，播放页控制区收紧（FEAT-07 AC-9）。
-const double _kShortScreen = 700;
+/// 竖屏上给画面留这么高，控制区还放得下，就不用收紧（FEAT-07 4.5）。
+const double _kGoodVideoHeight = 300;
 
-/// 控制区再放宽，也给画面留这么高。
+/// 控制区收紧了也放不下，再高也要给画面留这么高。
 const double _kMinVideoHeight = 200;
+
+/// 播放键这一行下面的留白；收紧时是 4。
+const double _kControlsBottom = 10;
 
 /// 撤销按钮上的字（FEAT-07 2.3）。
 const String _kUndo = '撤销';
@@ -162,6 +165,10 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 这次倒计时写在大数字上面的话，例如“第 4 个八拍”，见 [_sayRange]。
   String? _countNote;
+
+  /// 控制区除了播放键那一行，其余几行不算留白有多高（见 [_fitControls]）。排好以后量；
+  /// 第一次还没量，先按经典皮肤、字体不放大算。
+  double _rowsHeight = 262;
 
   /// 最近一次开始播放（进入播放、倒计时、休息）到现在多久；没在播放时停着（OPT-06 TC-09）。
   final Stopwatch _sincePlayStart = Stopwatch();
@@ -2428,48 +2435,44 @@ class _PlayerScreenState extends State<PlayerScreen>
         child: SafeArea(
           child: ListenableBuilder(
             listenable: Listenable.merge([engine, _beat]),
-            builder: (context, _) => OrientationBuilder(
-              builder: (context, orientation) {
-                final screenHeight = MediaQuery.sizeOf(context).height;
-                // 矮屏：控制区收紧，也让它多占一点，不滚动就够得着播放键（FEAT-07 AC-9）。
-                final dense =
-                    orientation == Orientation.portrait &&
-                    screenHeight < _kShortScreen;
-                final video = _videoArea(engine, controller, dense: dense);
+            builder: (context, _) => LayoutBuilder(
+              builder: (context, box) {
+                final portrait = box.maxWidth <= box.maxHeight;
+                final (:dense, :limit) = _fitControls(
+                  box.maxHeight,
+                  portrait: portrait,
+                );
+                final video = _videoArea(
+                  engine,
+                  controller,
+                  dense: portrait && dense,
+                );
                 final controls = _tapAlong
-                    ? TapAlongPanel(
-                        engine: engine,
-                        beatsPerBar: _beat.grid?.beatsPerBar ?? 8,
-                        onDone: _finishTapAlong,
-                        onCancel: () => _setTapAlong(false),
+                    ? SingleChildScrollView(
+                        child: TapAlongPanel(
+                          engine: engine,
+                          beatsPerBar: _beat.grid?.beatsPerBar ?? 8,
+                          onDone: _finishTapAlong,
+                          onCancel: () => _setTapAlong(false),
+                        ),
                       )
                     : _controls(engine, dense: dense);
-                if (orientation == Orientation.landscape) {
+                if (!portrait) {
                   return Row(
                     children: [
                       Expanded(child: video),
-                      SizedBox(
-                        width: 380,
-                        child: SingleChildScrollView(child: controls),
-                      ),
+                      SizedBox(width: 380, child: controls),
                     ],
                   );
                 }
-                return LayoutBuilder(
-                  builder: (context, box) => Column(
-                    children: [
-                      Expanded(child: video),
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxHeight: math.max(
-                            screenHeight * 0.52,
-                            dense ? box.maxHeight - _kMinVideoHeight : 0,
-                          ),
-                        ),
-                        child: SingleChildScrollView(child: controls),
-                      ),
-                    ],
-                  ),
+                return Column(
+                  children: [
+                    Expanded(child: video),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: limit),
+                      child: controls,
+                    ),
+                  ],
                 );
               },
             ),
@@ -2739,16 +2742,62 @@ class _PlayerScreenState extends State<PlayerScreen>
     return skin.loopLabel(loop, engine.config.repeatCount);
   }
 
-  /// [dense]：矮屏上把行距和播放键收小，按钮的点击范围不变。
-  Widget _controls(PracticeEngine engine, {required bool dense}) {
+  /// 控制区要不要收紧（[_controls] 的 dense）、最高多少。[room] 是状态栏和导航条中间这么高。
+  ///
+  /// 按量出来的高度算放不放得下，不看屏幕有多高：字体放大、换皮肤、开渐进加速，控制区都会变高。
+  ({bool dense, double limit}) _fitControls(
+    double room, {
+    required bool portrait,
+  }) {
+    final full =
+        _rowsHeight +
+        _rowSpace(dense: false) +
+        SkinPlayButton.fullSize(SkinScope.of(context)) +
+        _kControlsBottom;
+    // 横屏在画面旁边，整个高度都能用。
+    if (!portrait) return (dense: full > room, limit: room);
+    // 平常半屏多一点；画面够大时可以再高一点。
+    final usual = MediaQuery.sizeOf(context).height * 0.52;
+    final roomy = math.max(usual, room - _kGoodVideoHeight);
+    if (full <= roomy) return (dense: false, limit: roomy);
+    return (dense: true, limit: math.max(usual, room - _kMinVideoHeight));
+  }
+
+  /// [_controlRows] 里的留白一共多高：最上面、三处 gap、两处 rowTop。
+  double _rowSpace({required bool dense}) =>
+      dense ? 4 + 3 * 2 : 6 + 3 * 6 + 2 * 4;
+
+  /// 播放键这一行固定在最下面，任何屏幕上都不用先滚动；上面几行放不下时自己滚动（FEAT-07 AC-9）。
+  /// [dense]：放不下时把行距和播放键收小，按钮的点击范围不变。
+  Widget _controls(PracticeEngine engine, {required bool dense}) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Flexible(
+        child: SingleChildScrollView(
+          child: ReportHeight(
+            onHeight: (h) {
+              final rows = h - _rowSpace(dense: dense);
+              if (!mounted || (rows - _rowsHeight).abs() < 0.5) return;
+              setState(() => _rowsHeight = rows);
+            },
+            child: _controlRows(engine, dense: dense),
+          ),
+        ),
+      ),
+      Padding(
+        padding: EdgeInsets.fromLTRB(12, 0, 12, dense ? 4 : _kControlsBottom),
+        child: _transportRow(engine, dense: dense),
+      ),
+    ],
+  );
+
+  Widget _controlRows(PracticeEngine engine, {required bool dense}) {
     final theme = Theme.of(context);
     final duration = engine.player.duration;
     final gap = SizedBox(height: dense ? 2 : 6);
     final rowTop = dense ? 0.0 : 4.0;
     return Padding(
-      padding: dense
-          ? const EdgeInsets.fromLTRB(12, 4, 12, 4)
-          : const EdgeInsets.fromLTRB(12, 6, 12, 10),
+      padding: EdgeInsets.fromLTRB(12, dense ? 4 : 6, 12, 0),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -2807,7 +2856,6 @@ class _PlayerScreenState extends State<PlayerScreen>
               topPadding: rowTop,
             ),
           gap,
-          _transportRow(engine, dense: dense),
         ],
       ),
     );

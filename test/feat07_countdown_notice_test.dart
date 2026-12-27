@@ -170,6 +170,8 @@ void main() {
     for (final (size, padding, fullscreen) in [
       (PhoneSize.small, const EdgeInsets.only(top: 24, bottom: 48), false),
       (redmi, const EdgeInsets.only(top: 40, bottom: 24), false),
+      (const Size(640, 360), const EdgeInsets.only(top: 24), false),
+      (const Size(800, 360), const EdgeInsets.only(top: 24), false),
       (PhoneSize.small, EdgeInsets.zero, true),
       (redmi, const EdgeInsets.only(top: 40, bottom: 24), true),
       (const Size(640, 360), EdgeInsets.zero, true),
@@ -197,7 +199,11 @@ void main() {
               skin: skin,
             );
             await dragTo(p, 9);
-            await p.tapText('练这个八拍');
+            // 横屏、字体放大时这一行要往下滚才看得到。
+            final here = find.text('练这个八拍');
+            await Scrollable.ensureVisible(here.evaluate().single);
+            await tester.pump();
+            await p.tap(here);
             if (fullscreen) await p.enterFullscreen();
             expectRange(p, 8, 12);
             await p.advanceUntil(() => p.engine.phase == phase);
