@@ -1149,8 +1149,15 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (_notice.current != _startNote) _notice.hidePlain();
         _startNote = null;
       }
-      // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
-      if (_fullscreen) _scheduleHide();
+      if (_fullscreen) {
+        // 练完停下时控件自己出来：看得到练完了，也点得到重来（FEAT-06 2.2）。
+        if (engine.phase == PracticePhase.finished) {
+          _chromeByRemote = false;
+          if (!_chromeVisible) setState(() => _chromeVisible = true);
+        }
+        // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
+        _scheduleHide();
+      }
       // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
       if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
       if (!_practicing) {
@@ -1850,11 +1857,17 @@ class _PlayerScreenState extends State<PlayerScreen>
   void _onFullscreenTouch(PointerEvent e) {
     if (e is PointerDownEvent) {
       _chromeByRemote = false;
-      if (_fingers.isEmpty) _pinched = false;
       _fingers.add(e.pointer);
       if (_fingers.length > 1) _pinched = true;
     } else {
       _fingers.remove(e.pointer);
+      // 都抬起了，等这一下的手势判完再清：当场清掉，两根手指轻点又会算成点画面。
+      // 不清的话，读屏、语音控制点画面没有反应：它们的点击不带手指按下的事件。
+      if (_fingers.isEmpty) {
+        scheduleMicrotask(() {
+          if (_fingers.isEmpty) _pinched = false;
+        });
+      }
     }
     if (_fullscreen) _scheduleHide();
   }

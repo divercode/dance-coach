@@ -16,6 +16,7 @@ import 'package:dance_coach/ui/player_screen.dart';
 import 'package:dance_coach/ui/settings_sheet.dart';
 import 'package:dance_coach/ui/timeline_bar.dart';
 import 'package:dance_coach/ui/view_framing.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
@@ -796,6 +797,37 @@ void main() {
       // 一根手指点一下还是有用的。
       await p.tapVideo();
       expect(p.engine.phase, PracticePhase.paused);
+    });
+
+    testWidgets('双指缩放松手以后，读屏、语音控制点画面也有反应', (tester) async {
+      final p = await _practice(tester);
+      final semantics = tester.ensureSemantics();
+      await p.enterFullscreen();
+      final center = _viewport(tester).center;
+      await _pinch(tester, center);
+      expect(_looking(tester).scale, greaterThan(1.5));
+      expect(p.engine.phase, PracticePhase.idle);
+
+      // 读屏软件的点击不带手指按下的事件，直接执行节点上的动作。
+      Future<void> semanticTap() async {
+        bool canTap(SemanticsNode? n) =>
+            n != null && n.getSemanticsData().hasAction(SemanticsAction.tap);
+        RenderObject r = tester.renderObject(find.byType(VideoPlayer));
+        while (!canTap(r.debugSemantics)) {
+          r = r.parent!;
+        }
+        tester.semantics.performAction(
+          find.semantics.byPredicate((n) => n == r.debugSemantics),
+          SemanticsAction.tap,
+        );
+        await p.advance(ms(100));
+      }
+
+      await semanticTap();
+      expect(p.engine.phase, PracticePhase.playing);
+      await semanticTap();
+      expect(p.engine.phase, PracticePhase.paused);
+      semantics.dispose();
     });
 
     testWidgets('点控件上的按钮只做按钮的事，灰掉的也不算点画面', (tester) async {

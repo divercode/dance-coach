@@ -95,6 +95,8 @@
 
 不管之前经过暂停、倒计时还是休息，只要进入播放并连续 3 秒没有触摸，控件就隐藏。倒计时、休息、暂停、停下时控件不自动隐藏。
 
+全屏练完停下时，控件自己出来，看得到“练完了”和重来键（[FEAT-06 2.2](需求-FEAT06-远看模式.md)）；再开始播放，照常 3 秒后隐藏。
+
 ### 2.6 新视频的默认设置
 
 1. 打开没有记录的新视频，速度 1.0×、渐进加速关、分解练习关；其余（重复次数、休息、倒计时、吸附……）沿用上次的设置；
@@ -210,7 +212,7 @@
 
 - `test/support/player_harness.dart`，用法写在文件开头。`PlayerScreen` 为它多了一个只给测试用的参数 `stopwatch`，和一个只给测试用的 `debugEngine`；
 - 测试环境没有系统中文字体，缺字框比真字窄一半，查不出文字放不下。底座用自带的站酷快乐体代替，每个字宽 0.92em，比手机上的字略窄；
-- 单元测试和组件测试：UT-01～UT-10 在 `test/bug06_engine_test.dart`，UT-11 在 `test/bug06_defaults_test.dart`，UT-12～UT-16 在 `test/bug06_player_screen_test.dart`，底座自己的在 `test/player_harness_test.dart`。代码审查后补的在 `test/bug06_review_engine_test.dart`、`test/bug06_review_screen_test.dart`（安全区、2.0 倍字体、第 10 步以后的分解练习也在这里）。模拟器走查后补的 UT-17～UT-21 在 `test/bug06_emu_screen_test.dart`。
+- 单元测试和组件测试：UT-01～UT-10 在 `test/bug06_engine_test.dart`，UT-11 在 `test/bug06_defaults_test.dart`，UT-12～UT-16 在 `test/bug06_player_screen_test.dart`，底座自己的在 `test/player_harness_test.dart`。代码审查后补的在 `test/bug06_review_engine_test.dart`、`test/bug06_review_screen_test.dart`（安全区、2.0 倍字体、第 10 步以后的分解练习也在这里）。模拟器走查后补的 UT-17～UT-22 在 `test/bug06_emu_screen_test.dart`。
 
 ### 4.9 没有验证、需要上设备看的
 

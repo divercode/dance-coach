@@ -1,5 +1,5 @@
 // BUG-06 模拟器走查后补的播放页用例：A、B 对齐到同一个"1"、进入倒计时收起提示、自由播放时的分解步数、
-// 停在"1"上的拍号、微调行的字（测试文档 UT-17～UT-21）。
+// 停在"1"上的拍号、微调行的字、练完后全屏控件出来（测试文档 UT-17～UT-22）。
 
 import 'package:dance_coach/beat/beat_grid.dart';
 import 'package:dance_coach/beat/beat_widgets.dart';
@@ -456,5 +456,102 @@ void main() {
         }
       });
     }
+  });
+
+  group('UT-22 全屏练完，控件自己出来', () {
+    Future<void> expectShownAfterFinish(PlayerHarness p) async {
+      await p.advanceUntil(
+        () => p.engine.phase == PracticePhase.playing && !p.chromeVisible,
+      );
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.finished);
+      await p.tester.pump();
+      expect(p.chromeVisible, isTrue);
+      expect(find.byTooltip('从 A 点重来'), findsOneWidget);
+      await p.advance(ms(5000));
+      expect(p.chromeVisible, isTrue, reason: '停着时一直在');
+    }
+
+    for (final end in [EndAction.stopAtB, EndAction.backToA]) {
+      testWidgets('练完${end == EndAction.stopAtB ? '停在 B' : '回到 A'}', (
+        tester,
+      ) async {
+        final p = await open(
+          tester,
+          a: 4,
+          b: 8,
+          config: noCountdown.copyWith(repeatCount: 2, endAction: end),
+        );
+        await p.enterFullscreen();
+        await p.tapVideo();
+        await expectShownAfterFinish(p);
+
+        // 下一次开始播放后照常 3 秒隐藏。
+        await p.tapTooltip('播放');
+        await p.advance(ms(2500));
+        expect(p.chromeVisible, isTrue);
+        await p.advance(ms(1000));
+        expect(p.engine.phase, PracticePhase.playing);
+        expect(p.chromeVisible, isFalse);
+      });
+    }
+
+    testWidgets('分解练习练完', (tester) async {
+      final p = await open(
+        tester,
+        a: 4,
+        b: 12,
+        config: noCountdown.copyWith(repeatCount: 1, drillMode: DrillMode.each),
+      );
+      await p.enterFullscreen();
+      await p.tapVideo();
+      await expectShownAfterFinish(p);
+      expect(noticeOf(tester), isNull);
+    });
+
+    testWidgets('遥控器开始的也一样，再按一下重来，3 秒后又藏起来', (tester) async {
+      final r = await openRemote(
+        tester,
+        a: 4,
+        b: 12,
+        config: noCountdown.copyWith(repeatCount: 1),
+      );
+      final p = r.p;
+      await p.enterFullscreen();
+      await r.press(LogicalKeyboardKey.space);
+      // 中途用遥控器停过一次：控件是遥控器带出来的。
+      await p.advance(ms(500));
+      await r.press(LogicalKeyboardKey.space);
+      await r.press(LogicalKeyboardKey.space);
+      expect(p.engine.phase, PracticePhase.playing);
+      await p.advanceUntil(() => !p.chromeVisible);
+      expect(p.engine.phase, PracticePhase.playing);
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.finished);
+      await tester.pump();
+      expect(p.chromeVisible, isTrue);
+
+      await r.press(LogicalKeyboardKey.home);
+      await p.advance(ms(500));
+      expect(p.engine.phase, PracticePhase.playing);
+      expect(p.chromeVisible, isTrue, reason: '控件是练完时出来的，不跟着遥控器收');
+      await p.advance(ms(3000));
+      expect(p.chromeVisible, isFalse);
+    });
+
+    testWidgets('结束动作是继续往后播：没有停下，控件不出来', (tester) async {
+      final p = await open(
+        tester,
+        a: 4,
+        b: 8,
+        config: noCountdown.copyWith(
+          repeatCount: 1,
+          endAction: EndAction.continuePlaying,
+        ),
+      );
+      await p.enterFullscreen();
+      await p.tapVideo();
+      await p.advanceUntil(() => p.position > sec(9));
+      expect(p.engine.phase, PracticePhase.playing);
+      expect(p.chromeVisible, isFalse);
+    });
   });
 }
