@@ -1,0 +1,301 @@
+// v0.4.0 整体审查和模拟器测试查出来的播放页小问题，跑真正的 PlayerScreen。
+// 对应的规则在需求-BUG06 2.2、2.13，需求-FEAT07 2.3，需求-FEAT08 2.1；全屏停下控件要出来的
+// 在 feat06_fullscreen_stop_test.dart。
+
+import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dance_coach/beat/beat_grid.dart';
+import 'package:dance_coach/models.dart';
+import 'package:dance_coach/practice_engine.dart';
+import 'package:dance_coach/store.dart';
+import 'package:dance_coach/ui/bili_download_page.dart';
+import 'package:dance_coach/ui/settings_sheet.dart';
+import 'package:dance_coach/ui/timeline_bar.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'beat_synth.dart';
+import 'support/feat07_play.dart';
+import 'support/player_harness.dart';
+
+const _bpm118 = BeatGrid(bpm: 118);
+
+/// 识别出 120 BPM 的声音。
+final Uint8List _music = Int16List.fromList([
+  for (final v in synth()) (v.clamp(-1.0, 1.0) * 32767).round(),
+]).buffer.asUint8List();
+
+void main() {
+  group('识别完节拍的提示不顶掉“撤销”', () {
+    testWidgets('练着时识别完，清除 A、B 停下来：“撤销”还在，点了它再说识别那句', (tester) async {
+      final v = await _Undetected.open(tester);
+      final p = v.p;
+      await playTo(p, 10);
+      v.sound.complete(_music);
+      await v.untilHeld();
+      await p.tapTooltip('清除 A、B 点');
+      await p.advance(ms(1500));
+      expect(noticeOf(tester), '已清除 A、B');
+      expect(_gridOf(tester)?.bpm, closeTo(120, 0.5), reason: '识别结果照常用');
+      await p.tap(undoButton);
+      await p.advance(ms(200));
+      expectRange(p, 8.3, 16.2);
+      expect(noticeOf(tester), startsWith('已自动识别节拍'));
+      await p.tapText('调整');
+      await p.advance(ms(500));
+      expect(find.byType(SettingsSheet), findsOneWidget);
+    });
+
+    testWidgets('练着时识别完，载入段落停下来：同样', (tester) async {
+      final v = await _Undetected.open(tester);
+      final p = v.p;
+      await playTo(p, 10);
+      v.sound.complete(_music);
+      await v.untilHeld();
+      await p.tapTooltip('段落');
+      await p.advance(ms(500));
+      await p.tapText('副歌');
+      await p.advance(ms(1500));
+      expect(noticeOf(tester), '已载入“副歌”');
+      expect(p.engine.a, sec(20));
+      await p.tap(undoButton);
+      await p.advance(ms(200));
+      expectRange(p, 8.3, 16.2);
+      expect(noticeOf(tester), startsWith('已自动识别节拍'));
+    });
+
+    for (final (name, sound, says) in [
+      ('识别出来了', () => _music, '已自动识别节拍'),
+      ('没有声音', () => null, '视频里几乎没有声音'),
+      ('读不出声音', () => throw PlatformException(code: 'decode'), '读不出这个视频的声音'),
+    ]) {
+      testWidgets('先清除、后识别完（$name）：等“撤销”到时间没了再说', (tester) async {
+        final v = await _Undetected.open(tester);
+        final p = v.p;
+        await p.advance(ms(2000));
+        await p.tapTooltip('清除 A、B 点');
+        await p.advance(ms(500));
+        v.sound.complete(Future.sync(sound));
+        await v.untilDone();
+        await p.advance(ms(500));
+        expect(noticeOf(tester), '已清除 A、B');
+        await p.advanceUntil(
+          () => noticeOf(tester) != '已清除 A、B',
+          timeout: const Duration(seconds: 8),
+        );
+        await p.advance(ms(20));
+        expect(noticeOf(tester), startsWith(says));
+        await p.advance(ms(9000));
+        expect(noticeOf(tester), isNull, reason: '只说一次');
+      });
+    }
+
+    testWidgets('等着的时候换了视频：不说了', (tester) async {
+      final v = await _Undetected.open(tester);
+      final p = v.p;
+      await p.advance(ms(2000));
+      await p.tapTooltip('清除 A、B 点');
+      v.sound.complete(_music);
+      await v.untilDone();
+      expect(noticeOf(tester), '已清除 A、B');
+      await _switchVideo(p);
+      for (var i = 0; i < 20; i++) {
+        await p.advance(ms(500));
+        expect(noticeOf(tester) ?? '', isNot(startsWith('已自动识别节拍')));
+      }
+    });
+
+    testWidgets('提示条上没有“撤销”：照常马上说', (tester) async {
+      final v = await _Undetected.open(tester);
+      final p = v.p;
+      await p.advance(ms(2000));
+      v.sound.complete(_music);
+      await v.untilDone();
+      expect(noticeOf(tester), startsWith('已自动识别节拍'));
+    });
+
+    testWidgets('分解练习里引擎说“节拍改了”，“撤销”也跟着留下', (tester) async {
+      final sound = Completer<Uint8List?>();
+      final p = await open(
+        tester,
+        a: 8,
+        b: 24,
+        grid: _bpm118,
+        config: noCountdown.copyWith(drillMode: DrillMode.each),
+        decodeAudio: () => sound.future,
+      );
+      await playTo(p, 9);
+      await pressPlay(p);
+      await p.tapTooltip('练习设置');
+      await p.advance(ms(500));
+      final auto = find.text('自动识别');
+      await Scrollable.ensureVisible(auto.evaluate().single, alignment: 0.5);
+      await p.advance(ms(300));
+      await p.tap(auto);
+      await p.advance(ms(300));
+      await p.tapText('识别');
+      await p.advance(ms(300));
+      await tester.tapAt(const Offset(20, 20));
+      await p.advance(ms(500));
+      final a = p.engine.a, b = p.engine.b;
+      await dragTo(p, 13);
+      await p.tapText('A 0:08.0');
+      await p.advance(ms(300));
+      expect(undoButton, findsOneWidget);
+      sound.complete(_music);
+      await p.settleUntil(
+        () => (_gridOf(tester)!.bpm - 120).abs() < 0.5,
+        '没有识别出节拍',
+      );
+      expect(noticeOf(tester), '节拍改了，从头开始');
+      await p.tap(undoButton);
+      await p.advance(ms(200));
+      expect((p.engine.a, p.engine.b), (a, b));
+      expect(noticeOf(tester), '已自动识别节拍，从头开始');
+    });
+  });
+
+  group('“替换原来的节拍吗”开着时换了视频', () {
+    for (final answer in ['替换', '保留原来的']) {
+      testWidgets('点“$answer”：新视频不受影响，也不报错', (tester) async {
+        final v = await _Undetected.open(tester, old: _bpm118);
+        final p = v.p;
+        v.sound.complete(_music);
+        await p.advance(ms(1600));
+        await p.settleUntil(
+          () => find.text('已重新识别节拍').evaluate().isNotEmpty,
+          '没有问要不要替换',
+        );
+        await _switchVideo(p, seconds: 50);
+        // 新视频上次识别过了，没有节拍。
+        expect(find.text('已重新识别节拍'), findsOneWidget);
+        // 换系统语言、深色模式这些会让整个 App 重画，对话框也跟着重画。
+        tester.element(find.byType(MaterialApp)).markNeedsBuild();
+        await p.advance(ms(500));
+        expect(tester.takeException(), isNull);
+        expect(find.textContaining('原来是 118.0 BPM'), findsOneWidget);
+        await p.tapText(answer);
+        await p.advance(ms(2000));
+        await p.settle();
+        expect(tester.takeException(), isNull);
+        expect(find.text('已重新识别节拍'), findsNothing);
+        expect(_gridOf(tester), isNull);
+        expect(noticeOf(tester) ?? '', isNot(contains('识别节拍')));
+        final saved = await Store.loadState(Store.videoKey(16, sec(50)));
+        expect(saved?.beatGrid, isNull);
+        expect(saved?.beatDetected, 'silent');
+        // 旧视频也没有写上：下次打开还会再问。
+        final old = await p.savedState();
+        expect(old!.beatGrid, _bpm118);
+        expect(old.beatDetected, isNull);
+      });
+    }
+
+    testWidgets('没换视频，点“替换”：照常换上', (tester) async {
+      final v = await _Undetected.open(tester, old: _bpm118);
+      final p = v.p;
+      v.sound.complete(_music);
+      await p.advance(ms(1600));
+      await p.settleUntil(
+        () => find.text('已重新识别节拍').evaluate().isNotEmpty,
+        '没有问要不要替换',
+      );
+      await p.tapText('替换');
+      await p.advance(ms(200));
+      expect(_gridOf(tester)?.bpm, closeTo(120, 0.5));
+      expect(noticeOf(tester), startsWith('已自动识别节拍'));
+    });
+  });
+}
+
+/// 没识别过节拍的视频（A=8.3、B=16.2 秒，存着一个段落“副歌”）。声音由 [sound] 给，
+/// 给了才识别得完；第二次识别（换了视频）当作没有声音。
+class _Undetected {
+  _Undetected._(this.p, this.sound);
+
+  final PlayerHarness p;
+  final Completer<Uint8List?> sound;
+
+  /// [old]：旧版本只存了速度的网格，识别出来要先问。
+  static Future<_Undetected> open(WidgetTester tester, {BeatGrid? old}) async {
+    final sound = Completer<Uint8List?>();
+    var asked = 0;
+    final p = await pumpPlayer(
+      tester,
+      metronome: quiet,
+      prefs: {
+        Store.videoKey(16, const Duration(seconds: 60)): jsonEncode([
+          Segment(
+            id: '1',
+            name: '副歌',
+            a: sec(20),
+            b: sec(26),
+            config: noCountdown,
+          ).toJson(),
+        ]),
+        'state:${Store.videoKey(16, const Duration(seconds: 50))}': jsonEncode(
+          kOpenedBefore.toJson(),
+        ),
+      },
+      decodeAudio: () async => asked++ == 0 ? sound.future : null,
+      state: PracticeState(
+        a: sec(8.3),
+        b: sec(16.2),
+        config: noCountdown,
+        beatGrid: old,
+        beatGridLegacy: old != null,
+      ),
+    );
+    p.video.commandLatency = slow;
+    return _Undetected._(p, sound);
+  }
+
+  /// 等到识别做完、结果先存着（正在练）。
+  Future<void> untilHeld() => _askUntil('节拍已识别，这一遍练完（或暂停）后就能用');
+
+  /// 停着时等识别做完，时间不往前走。
+  Future<void> untilDone() async {
+    await p.settle(rounds: 200);
+    expect(p.engine.phase, PracticePhase.idle);
+  }
+
+  Future<void> _askUntil(String says) async {
+    for (var i = 0; i < 400; i++) {
+      await p.tapTooltip('打开节拍器');
+      if (noticeOf(p.tester) == says) return;
+      await p.settle(rounds: 1);
+    }
+    fail('没有识别完');
+  }
+}
+
+/// 从别的应用分享进来，下载完换成一个 [seconds] 秒的视频。
+Future<void> _switchVideo(PlayerHarness p, {int seconds = 30}) async {
+  final old = p.engineOrNull;
+  await p.tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+    'dance_coach/native',
+    const StandardMethodCodec().encodeMethodCall(
+      const MethodCall('sharedText', ''),
+    ),
+    (_) {},
+  );
+  await p.advance(ms(500));
+  await p.settle();
+  p.video.duration = Duration(seconds: seconds);
+  Navigator.of(p.tester.element(find.byType(BiliDownloadPage)))
+      .pop(p.videoPath);
+  await p.settleUntil(
+    () => p.engineOrNull != null && p.engineOrNull != old,
+    '没有换成新视频',
+  );
+  await p.advance(ms(300));
+  await p.settle();
+}
+
+/// 现在的网格，时间轴上画着的那个。
+BeatGrid? _gridOf(WidgetTester tester) => tester
+    .widget<TimelineBar>(find.byType(TimelineBar, skipOffstage: false))
+    .grid;

@@ -7,6 +7,12 @@ import 'beat/eights.dart';
 import 'beat/start_latency.dart';
 import 'models.dart';
 
+/// 练完了，停下来时说的。
+const String kPracticeDoneText = '这段练完了';
+
+/// 分解练习里节拍改了，回到第一步时说的。
+const String kGridChangedText = '节拍改了，从头开始';
+
 /// 引擎对播放器的全部要求。界面里由 video_player 实现，测试里由假播放器实现。
 abstract class PlayerPort {
   Duration get duration;
@@ -75,7 +81,7 @@ class PracticeEngine extends ChangeNotifier {
   BeatGrid? _grid;
   BeatGrid? get grid => _grid;
 
-  /// 需要告诉用户的事（"这段练完了""节拍改了，从头开始"……），界面弹提示。
+  /// 需要告诉用户的事（[kPracticeDoneText]、[kGridChangedText]……），界面弹提示。
   void Function(String message)? onNotice;
 
   /// 分解练习当前是第几步（从 0 开始）。
@@ -822,7 +828,7 @@ class PracticeEngine extends ChangeNotifier {
     await player.pause();
     _phase = PracticePhase.finished;
     _waitingNext = false;
-    onNotice?.call('这段练完了');
+    onNotice?.call(kPracticeDoneText);
     _notify();
   }
 
@@ -1232,7 +1238,7 @@ class PracticeEngine extends ChangeNotifier {
         _markSeek(start);
         _notify();
       });
-      onNotice?.call('节拍改了，从头开始');
+      onNotice?.call(kGridChangedText);
     }
     _notify();
   }

@@ -337,6 +337,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     NativeBridge.takeSharedText().then((text) {
       if (text != null) _openBili(text);
     });
+    _notice.addListener(_maybeDetectNote); // 识别节拍的结果更要紧，排在前面
     _notice.addListener(_maybeRemoteHint);
     _flash.addListener(_maybeRemoteHint);
     _remote.attach();
@@ -951,15 +952,23 @@ class _PlayerScreenState extends State<PlayerScreen>
         onAction: () => _undoSegment(slot),
       );
     } else if (message != null) {
-      final shown = _notice.current;
-      if (shown?.actionLabel != _kUndo) {
+      if (!_undoShown) {
         _sayRange(message);
       } else if (always) {
-        _toast(message, actionLabel: _kUndo, onAction: shown!.onAction);
+        _toastKeepUndo(message);
       }
       // 上一次的还能撤销时，别的话不说：顶掉那个按钮，原来的 A、B 就找不回来了。
     }
   }
+
+  /// 说一句。提示条上还有“撤销”时，按钮跟着换到这一句上，撤销的还是原来那次。
+  void _toastKeepUndo(String message) {
+    final undo = _undoShown ? _notice.current : null;
+    _toast(message, actionLabel: undo?.actionLabel, onAction: undo?.onAction);
+  }
+
+  /// 提示条上有“撤销”。
+  bool get _undoShown => _notice.current?.actionLabel == _kUndo;
 
   /// 说一句现在练的是哪一段。接着要倒计时的，写在倒计时的大数字上面，不另弹提示（2.3）。
   void _sayRange(String label) {
@@ -1009,12 +1018,19 @@ class _PlayerScreenState extends State<PlayerScreen>
     _lastRange = r;
   }
 
-  /// 引擎要说的话。分解只有 1 步时没有“下一步”可点，换个说法。
-  void _onEngineNotice(PracticeEngine engine, String message) => _toast(
-    engine.waitingNextStep && !_multiStep(engine)
-        ? '练了 ${PracticeEngine.manualDrillRepeat} 遍，按播放再练'
-        : message,
-  );
+  /// 引擎要说的话。练完了、节拍改了这两句不是点出来的，不顶掉“撤销”。
+  /// 分解只有 1 步时没有“下一步”可点，换个说法。
+  void _onEngineNotice(PracticeEngine engine, String message) {
+    if (message == kPracticeDoneText || message == kGridChangedText) {
+      _toastKeepUndo(message);
+    } else {
+      _toast(
+        engine.waitingNextStep && !_multiStep(engine)
+            ? '练了 ${PracticeEngine.manualDrillRepeat} 遍，按播放再练'
+            : message,
+      );
+    }
+  }
 
   // ------------------------------------------------------------ 视频载入
 
@@ -1136,7 +1152,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       engine.addListener(_onEngineChanged);
       _metro.reset();
       // 上一个视频的 A、B 不能撤销到这个视频上（FEAT-07 2.3）。
-      if (_notice.current?.actionLabel == _kUndo) _notice.hide();
+      _detectNote = null;
+      if (_undoShown) _notice.hide();
       _mover.reset();
       _lastRange = null;
       _parked = false;
@@ -1460,7 +1477,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       // OPT-09 K3：偶发的解码错误不记成"识别过"，下次打开再试；连续出错 3 次才停。
       await _flushSave();
       if (!manual && _beat.grid != null) return;
-      _toast(
+      _sayDetect(
         detectFailMessage(outcome),
         actionLabel: '跟拍',
         onAction: _startTapAlong,
@@ -1481,7 +1498,13 @@ class _PlayerScreenState extends State<PlayerScreen>
       _beat.setDetectPending(true);
       return;
     }
-    await _applyDetect(outcome, grid, oneUnsure: oneUnsure, manual: manual);
+    await _applyDetect(
+      key,
+      outcome,
+      grid,
+      oneUnsure: oneUnsure,
+      manual: manual,
+    );
   }
 
   static Duration _maxDuration(Duration a, Duration b) => a > b ? a : b;
@@ -1495,13 +1518,52 @@ class _PlayerScreenState extends State<PlayerScreen>
   void _checkPendingDetect() {
     final p = _pendingDetect;
     final engine = _engine;
-    if (p == null || engine == null) return;
+    final key = _videoKey;
+    if (p == null || engine == null || key == null) return;
     if (_practicing && engine.loopIndex == p.loop) return;
     _pendingDetect = null;
-    _applyDetect(p.outcome, p.grid, oneUnsure: p.oneUnsure, manual: p.manual);
+    _applyDetect(
+      key,
+      p.outcome,
+      p.grid,
+      oneUnsure: p.oneUnsure,
+      manual: p.manual,
+    );
   }
 
+  /// 说识别节拍的结果，参数同 [_toast]。提示条上有“撤销”时不顶掉它，等它没了再说。
+  void _sayDetect(
+    String message, {
+    String? actionLabel,
+    VoidCallback? onAction,
+    bool long = false,
+  }) {
+    void say() => _toast(
+      message,
+      actionLabel: actionLabel,
+      onAction: onAction,
+      long: long,
+    );
+    _detectNote = _undoShown ? say : null;
+    if (_detectNote == null) say();
+  }
+
+  /// 识别完了还没说的那句，见 [_sayDetect]。换了视频就不说了。
+  VoidCallback? _detectNote;
+
+  void _maybeDetectNote() {
+    if (_detectNote == null || _notice.current != null) return;
+    // 收起一条提示后往往马上接着出下一条，等手头的事做完再看。
+    scheduleMicrotask(() {
+      if (!mounted || _notice.current != null) return;
+      _detectNote?.call();
+      _detectNote = null;
+    });
+  }
+
+  /// 应用视频 [key] 的识别结果。
   Future<void> _applyDetect(
+    String key,
     String outcome,
     BeatGrid? grid, {
     bool oneUnsure = false,
@@ -1513,7 +1575,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       await _flushSave();
       // 自动识别旧数据（legacy）的网格没识别出来：不打扰，保留原来的。
       if (!manual && hadGrid) return;
-      _toast(
+      _sayDetect(
         manual && hadGrid
             ? '${detectFailMessage(outcome)}（已保留现在的节拍设置）'
             : detectFailMessage(outcome),
@@ -1532,6 +1594,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         return;
       }
       // 修订 V6：旧版本只存了 BPM 的网格，识别出来先问再替换。
+      // 对话框开着时可能换了视频，再画的时候 _beat 已经是新视频的了，先把旧的速度取出来。
+      final oldBpm = _beat.grid!.bpm.toStringAsFixed(1);
       final ok = await showDialog<bool>(
         context: context,
         // OPT-06：可能在播放时弹出，不要淡入淡出（模拟器上这段过渡有 100～180ms 的帧）。
@@ -1539,7 +1603,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         builder: (context) => AlertDialog(
           title: const Text('已重新识别节拍'),
           content: Text(
-            '识别出 $bpm BPM（原来是 ${_beat.grid!.bpm.toStringAsFixed(1)} BPM，'
+            '识别出 $bpm BPM（原来是 $oldBpm BPM，'
             '旧版本只记了速度，拍子位置可能不准）。替换原来的吗？',
           ),
           actions: [
@@ -1554,7 +1618,8 @@ class _PlayerScreenState extends State<PlayerScreen>
           ],
         ),
       );
-      if (!mounted) return;
+      // 对话框开着时换了视频（例如从别的应用分享进来）：这个结果不是新视频的（OPT-06 U2）。
+      if (!mounted || key != _videoKey) return;
       if (ok != true) {
         _beat.setDetected(outcome);
         await _flushSave();
@@ -1571,28 +1636,28 @@ class _PlayerScreenState extends State<PlayerScreen>
     final review = outcome != 'high' || oneUnsure;
     if (drilling) {
       // OPT-06 G2：分解练习回到第一步（引擎的"节拍改了"那句被这句换掉）。
-      _toast(
+      _sayDetect(
         '已自动识别节拍，从头开始',
         actionLabel: review ? '核对' : '调整',
         onAction: _showSettings,
         long: true,
       );
     } else if (!review) {
-      _toast(
+      _sayDetect(
         '已自动识别节拍：$bpm BPM。"1"不对的话点这里调整',
         actionLabel: '调整',
         onAction: _showSettings,
         long: true,
       );
     } else if (outcome == 'high') {
-      _toast(
+      _sayDetect(
         '节拍已识别（$bpm BPM），"1"可能不对，播放时听一下',
         actionLabel: '核对',
         onAction: _showSettings,
         long: true,
       );
     } else {
-      _toast(
+      _sayDetect(
         '已自动识别节拍：$bpm BPM，建议核对',
         actionLabel: '核对',
         onAction: _showSettings,
