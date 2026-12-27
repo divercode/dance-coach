@@ -2048,7 +2048,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     await SystemChrome.setPreferredOrientations(const []);
   }
 
-  /// 播放中连续 3 秒没有触摸就把控件藏起来；暂停、倒计时、休息时一直显示。
+  /// 播放中连续 3 秒没有触摸就把控件藏起来；停着、倒计时、休息时不会自动藏。已经藏了的，
+  /// 不会因为进入倒计时、休息自己出来，停下来才出来（[_revealIfStopped]，BUG-06 2.5）。
+  ///
   /// 进入播放、手指离开屏幕、控件点出来时都从头计时。遥控器不碰屏幕，会正好在到时间前按下
   /// 暂停：引擎还没停下来，也不能藏。
   void _scheduleHide() {
@@ -2099,7 +2101,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   /// 点全屏画面：和点播放键一样，控件也出来（FEAT-06 2.2）。
-  /// 什么时候藏由 [_scheduleHide] 管：停着、倒计时、休息时不藏，播放 3 秒后藏。
+  /// 什么时候藏由 [_scheduleHide] 管：停着、倒计时、休息时不会自动藏，播放 3 秒后藏。
   void _onFullscreenTap(PracticeEngine engine) {
     if (_pinched) return;
     if (!_chromeVisible) setState(() => _chromeVisible = true);
