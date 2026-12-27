@@ -160,6 +160,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 点播放键点出来的说明（分解练习用不了……），接着的倒计时不收它。
   Notice? _startNote;
 
+  /// 这次倒计时写在大数字上面的话，例如“第 4 个八拍”，见 [_sayRange]。
+  String? _countNote;
+
   /// 最近一次开始播放（进入播放、倒计时、休息）到现在多久；没在播放时停着（OPT-06 TC-09）。
   final Stopwatch _sincePlayStart = Stopwatch();
 
@@ -600,6 +603,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }) {
     _metro.jumped();
     _cancelCountdown();
+    _countNote = null;
     _jumps++;
     _ask(
       command().whenComplete(() => _jumps--),
@@ -725,7 +729,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _ask(engine.seek(r.a), practicing: false, from: r.a);
       setState(() => _parked = true);
     }
-    _toast(r.label);
+    _sayRange(r.label);
   }
 
   void _setSegment(PracticeEngine engine, SegmentRange r) {
@@ -900,11 +904,21 @@ class _PlayerScreenState extends State<PlayerScreen>
     } else if (message != null) {
       final shown = _notice.current;
       if (shown?.actionLabel != _kUndo) {
-        _toast(message);
+        _sayRange(message);
       } else if (always) {
         _toast(message, actionLabel: _kUndo, onAction: shown!.onAction);
       }
       // 上一次的还能撤销时，别的话不说：顶掉那个按钮，原来的 A、B 就找不回来了。
+    }
+  }
+
+  /// 说一句现在练的是哪一段。接着要倒计时的，写在倒计时的大数字上面，不另弹提示（2.3）。
+  void _sayRange(String label) {
+    if (_asked?.waiting == true) {
+      _notice.hide();
+      _countNote = label;
+    } else {
+      _toast(label);
     }
   }
 
@@ -1203,6 +1217,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       _ticker.stop();
     }
     if (_practicing) _parked = false;
+    if (engine.phase != PracticePhase.countdown && _asked?.waiting != true) {
+      _countNote = null;
+    }
     // 换了状态（开始倒计时、休息、播放、停下）时顺便看一下声音从哪里出（OPT-05 E3）。
     if (engine.phase != _lastPhase) {
       _lastPhase = engine.phase;
@@ -2001,6 +2018,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final narrow = room < 600;
     // 一行也不宽裕（小手机横屏）：按钮收窄一点，给时间留地方。
     final tight = room < 800;
+    final overBar = _counting(engine) && screen.width > screen.height;
     final labelStyle = TextStyle(
       color: white,
       fontSize: 15,
@@ -2330,11 +2348,13 @@ class _PlayerScreenState extends State<PlayerScreen>
               ),
             ),
             // 从屏幕边量起：上面让开顶栏，下面让开进度条和按钮；大字板再让开它。
+            // 横屏上倒计时、休息时盖住顶栏，再往下就压到大数字了（FEAT-07 2.3）。
             NoticeBar(
               controller: _notice,
-              top: insets.top + (_chromeVisible ? 72 : 12),
+              top: insets.top + (_chromeVisible && !overBar ? 72 : 12),
               bottom:
                   insets.bottom + (!_chromeVisible ? 12 : (narrow ? 158 : 110)),
+              compact: overBar,
             ),
             Positioned.fill(child: RemoteFlash(controller: _flash)),
           ],
@@ -2637,10 +2657,14 @@ class _PlayerScreenState extends State<PlayerScreen>
           if (_loading) const Center(child: CircularProgressIndicator()),
           // 上面让开一排按钮和拍号，下面让开右下角那排按钮。矮屏上画面只剩两百多高，
           // 都让开就放不下了：长的提示可以伸到那排按钮上，点上去还是点按钮。
+          // 倒计时、休息时挪到最上面，盖住那排按钮，给大数字让地方（FEAT-07 2.3）。
           NoticeBar(
             controller: _notice,
-            top: _beatBadge(engine) == null ? 60 : 60 + _kBadgeHeight + 4,
+            top: _counting(engine)
+                ? 8
+                : (_beatBadge(engine) == null ? 60 : 60 + _kBadgeHeight + 4),
             bottom: dense ? 12 : 60,
+            compact: _counting(engine),
           ),
           Positioned.fill(child: RemoteFlash(controller: _flash)),
         ],
@@ -2683,17 +2707,30 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 倒计时、休息的大数字。
   List<Widget> _phaseOverlays(PracticeEngine engine, Skin skin) => [
     if (engine.phase == PracticePhase.countdown && !engine.countdownWaiting)
-      CountdownOverlay(
+      _bigNumber(
         // 按拍倒计时显示念的数（五六七八），和报数、左上角拍号一致（FEAT-03 2.4）。
-        number: '${engine.countdownNumber ?? engine.countdownRemaining}',
-        caption: skin.countdownCaption,
+        '${engine.countdownNumber ?? engine.countdownRemaining}',
+        _countNote ?? skin.countdownCaption,
       ),
     if (engine.phase == PracticePhase.resting)
-      CountdownOverlay(
-        number: '${engine.restRemaining}',
-        caption: skin.restCaption,
-      ),
+      _bigNumber('${engine.restRemaining}', skin.restCaption),
   ];
+
+  /// 提示条在的时候，大数字让到它下面（FEAT-07 2.3）。
+  Widget _bigNumber(String number, String caption) =>
+      ValueListenableBuilder<double>(
+        valueListenable: _notice.extent,
+        builder: (context, extent, _) => CountdownOverlay(
+          number: number,
+          caption: caption,
+          clearTop: extent == 0 ? 0 : extent + 4,
+        ),
+      );
+
+  /// 在倒计时或休息，画面中间是大数字。
+  bool _counting(PracticeEngine engine) =>
+      engine.phase == PracticePhase.countdown ||
+      engine.phase == PracticePhase.resting;
 
   String? _loopLabel(PracticeEngine engine, Skin skin) {
     if (_drillProgress(engine, short: true) case final p?) return p;
