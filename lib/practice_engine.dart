@@ -886,6 +886,7 @@ class PracticeEngine extends ChangeNotifier {
       case EndAction.continuePlaying:
         _freeRun = true;
     }
+    if (_phase == PracticePhase.finished) onNotice?.call(kPracticeDoneText);
     _notify();
   }
 

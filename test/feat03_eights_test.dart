@@ -494,7 +494,7 @@ void main() {
       expect(h.engine.loopIndex, 2);
       expect(h.engine.phase, PracticePhase.finished);
       expect(h.player.pos, sec(20));
-      expect(h.notices, isEmpty);
+      expect(h.notices, ['这段练完了']); // v0.4.0 起也说（BUG-06 2.5）
     });
   });
 

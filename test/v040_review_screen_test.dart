@@ -334,6 +334,69 @@ void main() {
       expectRange(p, 8, 16);
     });
   });
+
+  group('普通循环练完停下也说“这段练完了”', () {
+    PracticeConfig twice(EndAction end) =>
+        noCountdown.copyWith(repeatCount: 2, endAction: end);
+
+    for (final (name, end, at) in [
+      ('停在 B', EndAction.stopAtB, 10),
+      ('回到 A', EndAction.backToA, 8),
+    ]) {
+      testWidgets('$name：练够了才说，几秒后收掉', (tester) async {
+        final p = await open(tester, a: 8, b: 10, config: twice(end));
+        await playTo(p, 9, loop: 2);
+        expect(noticeOf(tester), isNull);
+        expect(await practiseToEnd(p), [2]);
+        expect(noticeOf(tester), '这段练完了');
+        await expectParked(p, at);
+        await p.advance(ms(3000));
+        expect(noticeOf(tester), isNull);
+      });
+    }
+
+    testWidgets('继续播放：没有停下，不说', (tester) async {
+      final p = await open(
+        tester,
+        a: 8,
+        b: 10,
+        config: twice(EndAction.continuePlaying),
+      );
+      await playTo(p, 9, loop: 2);
+      for (var i = 0; i < 20; i++) {
+        await p.advance(ms(200));
+        expect(noticeOf(tester), isNull);
+      }
+      expect(p.engine.phase, PracticePhase.playing);
+      expect(p.position, greaterThan(sec(12)));
+    });
+
+    testWidgets('没在练哪一段，播到视频末尾：不说', (tester) async {
+      final p = await open(tester);
+      await dragTo(p, 59);
+      await pressPlay(p);
+      await practiseToEnd(p);
+      expect(noticeOf(tester), isNull);
+    });
+
+    testWidgets('提示条上还有“撤销”：说这句的时候按钮留着', (tester) async {
+      final p = await open(
+        tester,
+        a: 8,
+        b: 16,
+        grid: null,
+        config: noCountdown.copyWith(repeatCount: 1),
+      );
+      await playTo(p, 9);
+      await p.tapText('B 0:16.0');
+      expect(p.engine.b, lessThan(sec(9.5)));
+      await practiseToEnd(p);
+      expect(noticeOf(tester), '这段练完了');
+      await p.tap(undoButton);
+      await p.advance(ms(200));
+      expectRange(p, 8, 16);
+    });
+  });
 }
 
 /// 没识别过节拍的视频（A=8.3、B=16.2 秒，存着一个段落“副歌”）。声音由 [sound] 给，
