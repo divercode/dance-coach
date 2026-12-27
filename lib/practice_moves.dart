@@ -30,6 +30,14 @@ const String kLastSegmentText = '已经是最后一段了';
 const String kFirstStepText = '已经是第一步了';
 const String kLastStepText = '已经是最后一步了';
 
+/// 换段、换步到头时说的，接着动了就不对了。
+const Set<String> kAtEndTexts = {
+  kFirstSegmentText,
+  kLastSegmentText,
+  kFirstStepText,
+  kLastStepText,
+};
+
 String _groupName(BeatGrid grid) => grid.beatsPerBar == 8 ? '八拍' : '四拍';
 
 Duration _max(Duration a, Duration b) => a > b ? a : b;

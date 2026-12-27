@@ -71,6 +71,7 @@ class RemoteKeys(private val context: Context) {
     fun takeFocus(activity: Activity) {
         val view = activity.findViewById<View>(FlutterActivity.FLUTTER_VIEW_ID) ?: return
         // 按过外接键盘后，系统会给有焦点的 View 画一圈绿框，这里就是屏幕四周。
+        // 用键盘打开 App 时等不到这里就画上了，主题里也关了一次（values-v26/styles.xml）。
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) view.defaultFocusHighlightEnabled = false
         if (activity.currentFocus == null) view.requestFocus()
     }

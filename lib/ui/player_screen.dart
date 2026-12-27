@@ -337,6 +337,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     NativeBridge.takeSharedText().then((text) {
       if (text != null) _openBili(text);
     });
+    _notice.addListener(_maybeDetectNote); // 识别节拍的结果更要紧，排在前面
     _notice.addListener(_maybeRemoteHint);
     _flash.addListener(_maybeRemoteHint);
     _remote.attach();
@@ -378,11 +379,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         state == AppLifecycleState.hidden) {
       _flushSave();
       final engine = _engine;
-      if (engine != null &&
-          (engine.phase == PracticePhase.playing ||
-              engine.phase == PracticePhase.countdown ||
-              engine.phase == PracticePhase.resting)) {
-        engine.stop();
+      // 刚点了播放、命令还没做完的也要停，排在它后面做，不然会在后台播起来（BUG-06 2.13）。
+      if (engine != null && (_practicing || _willPractice)) {
+        _ask(engine.stop(), practicing: false, from: _asked?.from);
       }
       _click.setActive(false); // 后台不让兼容方式空跑（OPT-02 3.3）
     } else if (state == AppLifecycleState.resumed) {
@@ -486,13 +485,32 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (pushed) {
       snap = nextSnapPoint(grid!, a + minGap, mode, engine.player.duration);
     }
+    // 只剩这一个点：另一个没设，或者只有 B、A 又对齐到了片尾，照下面的规则 B 要去掉。
+    final alone = target == _NudgeTarget.a
+        ? b == null || (a == null && snap != null)
+        : a == null;
+    // 又贴着片尾（A）或片头（B）：这一段短得练不了，点播放会在原地不停地跳。
+    bool tooShort(Duration t) =>
+        alone &&
+        (target == _NudgeTarget.a ? engine.player.duration - t : t) < minGap;
+    // 是对齐才贴过去的，点的地方离那一头不近：不对齐，用实际位置。很短的视频里除了片头可能
+    // 没有别的"1"，照"往后一点再设"做也还是设不上（BUG-06 2.2）。
+    final unsnapped = snap != null && tooShort(snap.time) && !tooShort(here);
+    if (unsnapped) snap = null;
     final t = snap?.time ?? here;
+    if (tooShort(t)) {
+      // 不设，原来有的点也不动。
+      _toastKeepUndo(
+        target == _NudgeTarget.a ? '已经到片尾了，往前一点再设 A' : '还在片头，往后一点再设 B',
+      );
+      return;
+    }
     // 在 B 或 B 之后设 A：开始选新的一段，旧的 B 不要了（BUG-06 2.2）。照旧交换的话，
     // 得到的是一段没想要的。对齐以后离 B 不到 0.5 秒的也算。
     final reselect =
         target == _NudgeTarget.a &&
         b != null &&
-        (snap != null ? b - t < minGap : a != null && t >= b);
+        (snap != null || unsnapped ? b - t < minGap : a != null && t >= b);
     if (reselect) {
       engine.setRange(t, null);
     } else if (target == _NudgeTarget.a) {
@@ -509,10 +527,12 @@ class _PlayerScreenState extends State<PlayerScreen>
           ? 'A 已设好，听到结尾再点设 B'
           : pushed
           ? _pushedMessage(engine, aligned: snap != null)
+          : unsnapped
+          ? (target == _NudgeTarget.a ? '对齐就到片尾了，A 没有对齐' : '对齐就到片头了，B 没有对齐')
           : snap != null
           ? snapMessage(snap, grid!)
           : null,
-      always: pushed,
+      always: pushed || unsnapped,
     );
     // 没在播放时跳到对齐后的位置，能看到那一帧。
     if (snap != null && engine.phase != PracticePhase.playing) {
@@ -633,6 +653,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     Duration? from,
     int? step,
   }) {
+    // 刚才到头了没动，这一下动了：那句再留着，会以为这一下又没生效（FEAT-08 2.1）。
+    if (kAtEndTexts.contains(_notice.current?.message)) _notice.hidePlain();
     _asks++;
     _asked = (
       practicing: practicing,
@@ -641,7 +663,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       step: step ?? _asked?.step,
     );
     command.whenComplete(() {
-      if (--_asks == 0) _asked = null;
+      if (--_asks > 0) return;
+      _asked = null;
+      _revealIfStopped(); // 本来要接着练，做完却是停着的
     });
   }
 
@@ -949,15 +973,23 @@ class _PlayerScreenState extends State<PlayerScreen>
         onAction: () => _undoSegment(slot),
       );
     } else if (message != null) {
-      final shown = _notice.current;
-      if (shown?.actionLabel != _kUndo) {
+      if (!_undoShown) {
         _sayRange(message);
       } else if (always) {
-        _toast(message, actionLabel: _kUndo, onAction: shown!.onAction);
+        _toastKeepUndo(message);
       }
       // 上一次的还能撤销时，别的话不说：顶掉那个按钮，原来的 A、B 就找不回来了。
     }
   }
+
+  /// 说一句。提示条上还有“撤销”时，按钮跟着换到这一句上，撤销的还是原来那次。
+  void _toastKeepUndo(String message) {
+    final undo = _undoShown ? _notice.current : null;
+    _toast(message, actionLabel: undo?.actionLabel, onAction: undo?.onAction);
+  }
+
+  /// 提示条上有“撤销”。
+  bool get _undoShown => _notice.current?.actionLabel == _kUndo;
 
   /// 说一句现在练的是哪一段。接着要倒计时的，写在倒计时的大数字上面，不另弹提示（2.3）。
   void _sayRange(String label) {
@@ -1007,12 +1039,25 @@ class _PlayerScreenState extends State<PlayerScreen>
     _lastRange = r;
   }
 
-  /// 引擎要说的话。分解只有 1 步时没有“下一步”可点，换个说法。
-  void _onEngineNotice(PracticeEngine engine, String message) => _toast(
-    engine.waitingNextStep && !_multiStep(engine)
-        ? '练了 ${PracticeEngine.manualDrillRepeat} 遍，按播放再练'
-        : message,
-  );
+  /// 引擎要说的话。练完了、节拍改了这两句不是点出来的，不顶掉“撤销”。
+  /// 分解只有 1 步时没有“下一步”可点，换个说法。
+  void _onEngineNotice(PracticeEngine engine, String message) {
+    if (_detectShown case (final note, final since, final say)
+        when message == kPracticeDoneText &&
+            identical(_notice.current, note) &&
+            _clock.elapsed - since < const Duration(seconds: 3)) {
+      _detectNote = say; // 识别那句刚出来就要被顶掉，人还没看清，等下再说一次（2.5）
+    }
+    if (message == kPracticeDoneText || message == kGridChangedText) {
+      _toastKeepUndo(message);
+    } else {
+      _toast(
+        engine.waitingNextStep && !_multiStep(engine)
+            ? '练了 ${PracticeEngine.manualDrillRepeat} 遍，按播放再练'
+            : message,
+      );
+    }
+  }
 
   // ------------------------------------------------------------ 视频载入
 
@@ -1134,7 +1179,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       engine.addListener(_onEngineChanged);
       _metro.reset();
       // 上一个视频的 A、B 不能撤销到这个视频上（FEAT-07 2.3）。
-      if (_notice.current?.actionLabel == _kUndo) _notice.hide();
+      _detectNote = null;
+      _detectShown = null;
+      if (_undoShown) _notice.hide();
       _mover.reset();
       _lastRange = null;
       _parked = false;
@@ -1159,6 +1206,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         _mirrored = saved?.mirrored ?? !preMirrored;
         _savedSnapshot = _snapshot();
       });
+      _revealIfStopped();
       _remote.sync();
       _applyMusicVolume();
       // FEAT-04：没有网格、也没识别过的视频，后台自动识别一次。
@@ -1264,6 +1312,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _ticker.stop();
     }
     if (_practicing) _parked = false;
+    _revealIfStopped();
     if (engine.phase != PracticePhase.countdown && _asked?.waiting != true) {
       _countNote = null;
     }
@@ -1277,16 +1326,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (_notice.current != _startNote) _notice.hidePlain();
         _startNote = null;
       }
-      if (_fullscreen) {
-        // 练完停下时控件自己出来：看得到练完了，也点得到重来（FEAT-06 2.2）。
-        // 分解练习一步练够了停下也一样，提示让人点的“下一步”就在顶栏里。
-        if (engine.phase == PracticePhase.finished || engine.waitingNextStep) {
-          _chromeByRemote = false;
-          if (!_chromeVisible) setState(() => _chromeVisible = true);
-        }
-        // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
-        _scheduleHide();
-      }
+      // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
+      if (_fullscreen) _scheduleHide();
       // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
       if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
       if (!_practicing) {
@@ -1464,7 +1505,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       // OPT-09 K3：偶发的解码错误不记成"识别过"，下次打开再试；连续出错 3 次才停。
       await _flushSave();
       if (!manual && _beat.grid != null) return;
-      _toast(
+      _sayDetect(
         detectFailMessage(outcome),
         actionLabel: '跟拍',
         onAction: _startTapAlong,
@@ -1485,7 +1526,13 @@ class _PlayerScreenState extends State<PlayerScreen>
       _beat.setDetectPending(true);
       return;
     }
-    await _applyDetect(outcome, grid, oneUnsure: oneUnsure, manual: manual);
+    await _applyDetect(
+      key,
+      outcome,
+      grid,
+      oneUnsure: oneUnsure,
+      manual: manual,
+    );
   }
 
   static Duration _maxDuration(Duration a, Duration b) => a > b ? a : b;
@@ -1499,13 +1546,57 @@ class _PlayerScreenState extends State<PlayerScreen>
   void _checkPendingDetect() {
     final p = _pendingDetect;
     final engine = _engine;
-    if (p == null || engine == null) return;
+    final key = _videoKey;
+    if (p == null || engine == null || key == null) return;
     if (_practicing && engine.loopIndex == p.loop) return;
     _pendingDetect = null;
-    _applyDetect(p.outcome, p.grid, oneUnsure: p.oneUnsure, manual: p.manual);
+    _applyDetect(
+      key,
+      p.outcome,
+      p.grid,
+      oneUnsure: p.oneUnsure,
+      manual: p.manual,
+    );
   }
 
+  /// 说识别节拍的结果，参数同 [_toast]。提示条上有“撤销”时不顶掉它，等它没了再说。
+  /// “这段练完了”也一样：练着时识别完的，停下来才用，会和这句同时出来（BUG-06 2.5）。
+  /// 反过来，这句先出来的，见 [_onEngineNotice]。
+  void _sayDetect(
+    String message, {
+    String? actionLabel,
+    VoidCallback? onAction,
+    bool long = false,
+  }) {
+    void say() {
+      _toast(message, actionLabel: actionLabel, onAction: onAction, long: long);
+      _detectShown = (_notice.current, _clock.elapsed, say);
+    }
+
+    final wait = _undoShown || _notice.current?.message == kPracticeDoneText;
+    _detectNote = wait ? say : null;
+    if (_detectNote == null) say();
+  }
+
+  /// 识别完了还没说的那句，见 [_sayDetect]。换了视频就不说了。
+  VoidCallback? _detectNote;
+
+  /// 最近说出来的识别结果：提示、什么时候说的、怎么再说一次。
+  (Notice?, Duration, VoidCallback)? _detectShown;
+
+  void _maybeDetectNote() {
+    if (_detectNote == null || _notice.current != null) return;
+    // 收起一条提示后往往马上接着出下一条，等手头的事做完再看。
+    scheduleMicrotask(() {
+      if (!mounted || _notice.current != null) return;
+      _detectNote?.call();
+      _detectNote = null;
+    });
+  }
+
+  /// 应用视频 [key] 的识别结果。
   Future<void> _applyDetect(
+    String key,
     String outcome,
     BeatGrid? grid, {
     bool oneUnsure = false,
@@ -1517,7 +1608,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       await _flushSave();
       // 自动识别旧数据（legacy）的网格没识别出来：不打扰，保留原来的。
       if (!manual && hadGrid) return;
-      _toast(
+      _sayDetect(
         manual && hadGrid
             ? '${detectFailMessage(outcome)}（已保留现在的节拍设置）'
             : detectFailMessage(outcome),
@@ -1536,6 +1627,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         return;
       }
       // 修订 V6：旧版本只存了 BPM 的网格，识别出来先问再替换。
+      // 对话框开着时可能换了视频，再画的时候 _beat 已经是新视频的了，先把旧的速度取出来。
+      final oldBpm = _beat.grid!.bpm.toStringAsFixed(1);
       final ok = await showDialog<bool>(
         context: context,
         // OPT-06：可能在播放时弹出，不要淡入淡出（模拟器上这段过渡有 100～180ms 的帧）。
@@ -1543,7 +1636,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         builder: (context) => AlertDialog(
           title: const Text('已重新识别节拍'),
           content: Text(
-            '识别出 $bpm BPM（原来是 ${_beat.grid!.bpm.toStringAsFixed(1)} BPM，'
+            '识别出 $bpm BPM（原来是 $oldBpm BPM，'
             '旧版本只记了速度，拍子位置可能不准）。替换原来的吗？',
           ),
           actions: [
@@ -1558,7 +1651,8 @@ class _PlayerScreenState extends State<PlayerScreen>
           ],
         ),
       );
-      if (!mounted) return;
+      // 对话框开着时换了视频（例如从别的应用分享进来）：这个结果不是新视频的（OPT-06 U2）。
+      if (!mounted || key != _videoKey) return;
       if (ok != true) {
         _beat.setDetected(outcome);
         await _flushSave();
@@ -1575,28 +1669,28 @@ class _PlayerScreenState extends State<PlayerScreen>
     final review = outcome != 'high' || oneUnsure;
     if (drilling) {
       // OPT-06 G2：分解练习回到第一步（引擎的"节拍改了"那句被这句换掉）。
-      _toast(
+      _sayDetect(
         '已自动识别节拍，从头开始',
         actionLabel: review ? '核对' : '调整',
         onAction: _showSettings,
         long: true,
       );
     } else if (!review) {
-      _toast(
+      _sayDetect(
         '已自动识别节拍：$bpm BPM。"1"不对的话点这里调整',
         actionLabel: '调整',
         onAction: _showSettings,
         long: true,
       );
     } else if (outcome == 'high') {
-      _toast(
+      _sayDetect(
         '节拍已识别（$bpm BPM），"1"可能不对，播放时听一下',
         actionLabel: '核对',
         onAction: _showSettings,
         long: true,
       );
     } else {
-      _toast(
+      _sayDetect(
         '已自动识别节拍：$bpm BPM，建议核对',
         actionLabel: '核对',
         onAction: _showSettings,
@@ -1872,7 +1966,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
-  Future<void> _showSettings() async {
+  /// 打开练习设置。[toTrainer]：直接停在“渐进加速”那一组（BUG-06 2.7）。
+  Future<void> _showSettings({bool toTrainer = false}) async {
     final engine = _engine;
     if (engine == null) return;
     _settingsGrid = _beat.grid;
@@ -1892,6 +1987,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             click: _click,
             bigBoard: _bigBoard,
             remote: _remote,
+            toTrainer: toTrainer,
             onStartTapAlong: () {
               Navigator.pop(context);
               _startTapAlong();
@@ -1974,7 +2070,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     await SystemChrome.setPreferredOrientations(const []);
   }
 
-  /// 播放中连续 3 秒没有触摸就把控件藏起来；暂停、倒计时、休息时一直显示。
+  /// 播放中连续 3 秒没有触摸就把控件藏起来；停着、倒计时、休息时不会自动藏。已经藏了的，
+  /// 不会因为进入倒计时、休息自己出来，停下来才出来（[_revealIfStopped]，BUG-06 2.5）。
+  ///
   /// 进入播放、手指离开屏幕、控件点出来时都从头计时。遥控器不碰屏幕，会正好在到时间前按下
   /// 暂停：引擎还没停下来，也不能藏。
   void _scheduleHide() {
@@ -1986,6 +2084,24 @@ class _PlayerScreenState extends State<PlayerScreen>
       if (!_willPractice || _willWait(engine)) return;
       setState(() => _chromeVisible = false);
     });
+  }
+
+  /// 全屏时停着，控件就要在，不管是怎么停下的（FEAT-06 2.2）：看得到停了，也点得到
+  /// 播放、重来、下一步。只在这里判断，会停下的地方不用各自放一次。
+  ///
+  /// 重来、换段、换步、跳回 A 中途也会停一下，但接着就练，不算停下：引擎自己做的不会在
+  /// 半路通知，用户点的看 [_willPractice]。
+  void _revealIfStopped() {
+    final engine = _engine;
+    if (!mounted || !_fullscreen || engine == null) return;
+    if (_practicing || _willPractice) return;
+    // 只有遥控器按暂停带出来的，再按从头再来才收回去（见 [_onRemote]）。
+    if (!_chromeVisible ||
+        engine.phase == PracticePhase.finished ||
+        engine.waitingNextStep) {
+      _chromeByRemote = false;
+    }
+    if (!_chromeVisible) setState(() => _chromeVisible = true);
   }
 
   void _onFullscreenTouch(PointerEvent e) {
@@ -2007,7 +2123,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   /// 点全屏画面：和点播放键一样，控件也出来（FEAT-06 2.2）。
-  /// 什么时候藏由 [_scheduleHide] 管：停着、倒计时、休息时不藏，播放 3 秒后藏。
+  /// 什么时候藏由 [_scheduleHide] 管：停着、倒计时、休息时不会自动藏，播放 3 秒后藏。
   void _onFullscreenTap(PracticeEngine engine) {
     if (_pinched) return;
     if (!_chromeVisible) setState(() => _chromeVisible = true);
@@ -2153,7 +2269,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     void explainTrainer() => _toast(
       trainerSummary(engine.config),
       actionLabel: '去设置',
-      onAction: _showSettings,
+      onAction: () => _showSettings(toTrainer: true),
     );
 
     final top = Container(
@@ -2364,7 +2480,11 @@ class _PlayerScreenState extends State<PlayerScreen>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            _videoSurface(controller, onTap: () => _onFullscreenTap(engine)),
+            _videoSurface(
+              engine,
+              controller,
+              onTap: () => _onFullscreenTap(engine),
+            ),
             ..._phaseOverlays(engine, skin),
             Positioned.fill(child: _fullscreenBoard(engine, controller, board)),
             IgnorePointer(
@@ -2618,7 +2738,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       child: Stack(
         fit: StackFit.expand,
         children: [
-          _videoSurface(controller, onTap: () => _onPlayPressed(engine)),
+          _videoSurface(
+            engine,
+            controller,
+            onTap: () => _onPlayPressed(engine),
+          ),
           ..._phaseOverlays(engine, skin),
           Positioned(
             top: 8,
@@ -2721,6 +2845,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 视频画面：可双指缩放，带镜像。
   Widget _videoSurface(
+    PracticeEngine engine,
     VideoPlayerController controller, {
     required VoidCallback onTap,
   }) {
@@ -2733,15 +2858,20 @@ class _PlayerScreenState extends State<PlayerScreen>
           transformationController: _zoom,
           minScale: 1,
           maxScale: kMaxViewScale,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onTap,
-            child: Center(
-              child: AspectRatio(
-                aspectRatio: aspect > 0 ? aspect : 16 / 9,
-                child: Transform.flip(
-                  flipX: _mirrored,
-                  child: VideoPlayer(controller, key: _videoViewKey),
+          // 读屏念出点一下会怎样，和播放键同一套字（FEAT-06 2.2）。
+          child: Semantics(
+            container: true,
+            label: _playIcon(engine.phase).$2,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onTap,
+              child: Center(
+                child: AspectRatio(
+                  aspectRatio: aspect > 0 ? aspect : 16 / 9,
+                  child: Transform.flip(
+                    flipX: _mirrored,
+                    child: VideoPlayer(controller, key: _videoViewKey),
+                  ),
                 ),
               ),
             ),
@@ -3158,16 +3288,15 @@ class _PlayerScreenState extends State<PlayerScreen>
         ),
         SizedBox(
           width: 76,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                formatSpeed(speed),
-                style: theme.textTheme.titleLarge?.copyWith(
-                  fontWeight: FontWeight.w800,
-                ),
+          // 字体放大时缩小，不把“×”折到下一行（BUG-06 2.11）。
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              formatSpeed(speed),
+              style: theme.textTheme.titleLarge?.copyWith(
+                fontWeight: FontWeight.w800,
               ),
-            ],
+            ),
           ),
         ),
         IconButton.filledTonal(
@@ -3182,7 +3311,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (trainer)
           Expanded(
             child: TextButton(
-              onPressed: _showSettings,
+              onPressed: () => _showSettings(toTrainer: true),
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 alignment: Alignment.centerLeft,

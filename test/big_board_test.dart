@@ -1410,6 +1410,23 @@ void main() {
       }
     });
 
+    testWidgets('小字：皮肤自己的字体不加粗，经典照旧加粗；拍号不变', (tester) async {
+      for (final id in SkinId.values) {
+        final content = _content(beat: 5, speed: 0.8, skin: id)!;
+        await _pump(tester, skin: id, content: () => content);
+        FontWeight? weight(String text) =>
+            tester.widget<Text>(find.text(text)).style!.fontWeight;
+        for (final note in content.notes) {
+          expect(
+            weight(note),
+            id == SkinId.classic ? FontWeight.w700 : FontWeight.w400,
+            reason: '$id $note',
+          );
+        }
+        expect(weight('5'), FontWeight.w900, reason: '$id');
+      }
+    });
+
     testWidgets('读屏念遍数和速度，不念拍号', (tester) async {
       final handle = tester.ensureSemantics();
       await _pump(tester, content: () => _content(beat: 5, speed: 0.8));

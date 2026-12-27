@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 8 及以上用这一份，和 values-night/styles.xml 一样，只多了 defaultFocusHighlightEnabled（这一项 Android 8 才有）。
+         系统是整条主题换着用的，不会合并，改那边时这里也要改。
+         关掉的原因：用外接键盘从桌面打开 App 时，窗口一出来系统就给 Flutter 的画面画上焦点框（屏幕四周一圈绿框），
+         RemoteKeys.takeFocus 里再关已经晚了，画上的不会去掉。 -->
+    <style name="LaunchTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">@drawable/launch_background</item>
+        <item name="android:defaultFocusHighlightEnabled">false</item>
+    </style>
+    <style name="NormalTheme" parent="@android:style/Theme.Black.NoTitleBar">
+        <item name="android:windowBackground">?android:colorBackground</item>
+        <item name="android:defaultFocusHighlightEnabled">false</item>
+    </style>
+</resources>
