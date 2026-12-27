@@ -641,7 +641,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       step: step ?? _asked?.step,
     );
     command.whenComplete(() {
-      if (--_asks == 0) _asked = null;
+      if (--_asks > 0) return;
+      _asked = null;
+      _revealIfStopped(); // 本来要接着练，做完却是停着的
     });
   }
 
@@ -1159,6 +1161,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         _mirrored = saved?.mirrored ?? !preMirrored;
         _savedSnapshot = _snapshot();
       });
+      _revealIfStopped();
       _remote.sync();
       _applyMusicVolume();
       // FEAT-04：没有网格、也没识别过的视频，后台自动识别一次。
@@ -1264,6 +1267,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _ticker.stop();
     }
     if (_practicing) _parked = false;
+    _revealIfStopped();
     if (engine.phase != PracticePhase.countdown && _asked?.waiting != true) {
       _countNote = null;
     }
@@ -1277,16 +1281,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (_notice.current != _startNote) _notice.hidePlain();
         _startNote = null;
       }
-      if (_fullscreen) {
-        // 练完停下时控件自己出来：看得到练完了，也点得到重来（FEAT-06 2.2）。
-        // 分解练习一步练够了停下也一样，提示让人点的“下一步”就在顶栏里。
-        if (engine.phase == PracticePhase.finished || engine.waitingNextStep) {
-          _chromeByRemote = false;
-          if (!_chromeVisible) setState(() => _chromeVisible = true);
-        }
-        // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
-        _scheduleHide();
-      }
+      // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
+      if (_fullscreen) _scheduleHide();
       // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
       if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
       if (!_practicing) {
@@ -1986,6 +1982,24 @@ class _PlayerScreenState extends State<PlayerScreen>
       if (!_willPractice || _willWait(engine)) return;
       setState(() => _chromeVisible = false);
     });
+  }
+
+  /// 全屏时停着，控件就要在，不管是怎么停下的（FEAT-06 2.2）：看得到停了，也点得到
+  /// 播放、重来、下一步。只在这里判断，会停下的地方不用各自放一次。
+  ///
+  /// 重来、换段、换步、跳回 A 中途也会停一下，但接着就练，不算停下：引擎自己做的不会在
+  /// 半路通知，用户点的看 [_willPractice]。
+  void _revealIfStopped() {
+    final engine = _engine;
+    if (!mounted || !_fullscreen || engine == null) return;
+    if (_practicing || _willPractice) return;
+    // 只有遥控器按暂停带出来的，再按从头再来才收回去（见 [_onRemote]）。
+    if (!_chromeVisible ||
+        engine.phase == PracticePhase.finished ||
+        engine.waitingNextStep) {
+      _chromeByRemote = false;
+    }
+    if (!_chromeVisible) setState(() => _chromeVisible = true);
   }
 
   void _onFullscreenTouch(PointerEvent e) {
