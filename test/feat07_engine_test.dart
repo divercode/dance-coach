@@ -9,7 +9,7 @@ import 'feat03_eights_test.dart' show FakePlayer, Harness, grid120, ms, sec;
 import 'opt03_first_beat_test.dart' as o3;
 
 /// FEAT-07 引擎加的两样东西：`looping`、`rewait`（倒计时、休息中按"退"），
-/// 以及换段、退、进之后节拍器不重复念、不漏念第一拍（UT-07）。
+/// 以及换段、退、进、重来、换步、循环跳回之后节拍器不重复念、不漏念第一拍（UT-07）。
 
 const off = PracticeConfig(countdownType: CountdownType.off);
 const counting = PracticeConfig(
@@ -42,6 +42,52 @@ class SlowPlayer extends FakePlayer {
     await Future<void>.delayed(delay);
     await super.seekTo(position);
   }
+}
+
+class _SlowO3 extends o3.FakePlayer {
+  _SlowO3(super.clock, this.delay);
+
+  final Duration delay;
+
+  Future<void> _wait() async {
+    if (delay > Duration.zero) await Future<void>.delayed(delay);
+  }
+
+  @override
+  Future<void> play() async {
+    await _wait();
+    await super.play();
+  }
+
+  @override
+  Future<void> pause() async {
+    await _wait();
+    await super.pause();
+  }
+
+  @override
+  Future<void> seekTo(Duration p) async {
+    await _wait();
+    await super.seekTo(p);
+  }
+}
+
+/// 同样是引擎接上节拍器，播放、暂停、跳转的命令要过 [command] 才做完。
+class SlowSim extends o3.Sim {
+  SlowSim(
+    super.async, {
+    super.config,
+    super.leadMs,
+    super.frame,
+    required this.command,
+  });
+
+  final Duration command;
+
+  late final _SlowO3 _slow = _SlowO3(() => async.elapsed, command);
+
+  @override
+  o3.FakePlayer get player => _slow;
 }
 
 void main() {
@@ -295,24 +341,24 @@ void main() {
     expect(left, isEmpty, reason: '多念了');
   }
 
-  group('UT-07 节拍器不重复念、不漏念第一拍', () {
-    /// 和界面一样：播放中退、进一个八拍。
-    void moveTo(o3.Sim s, Duration target) {
-      s.engine.seek(target);
-      s.driver
-        ..jumped()
-        ..prime(
-          grid: s.grid,
-          settings: s.settings,
-          from: target,
-          at: s.now + s.engine.jumpLead,
-          speed: s.engine.currentSpeed,
-          serial: s.engine.startSerial,
-          now: s.now,
-          until: s.engine.loopB,
-        );
-    }
+  /// 和界面一样：播放中退、进一个八拍。
+  void moveTo(o3.Sim s, Duration target) {
+    s.engine.seek(target);
+    s.driver
+      ..jumped()
+      ..prime(
+        grid: s.grid,
+        settings: s.settings,
+        from: target,
+        at: s.now + s.engine.jumpLead,
+        speed: s.engine.currentSpeed,
+        serial: s.engine.startSerial,
+        now: s.now,
+        until: s.engine.loopB,
+      );
+  }
 
+  group('UT-07 节拍器不重复念、不漏念第一拍', () {
     test('倒计时中按"退"：不管按在哪一刻，"1"只念一次、不晚', () {
       // 最后 0.4 秒每 20ms 试一次：第一拍的字这时可能已经提前念了。
       for (var at = 2600; at < 3000; at += 20) {
@@ -479,6 +525,284 @@ void main() {
         async.elapse(sec(3));
         expect(fired, isEmpty);
       });
+    });
+  });
+
+  // ------------------------------------------------------------ 审查意见、产品决定 5
+
+  /// 按下以后听到的（[skip] 是按下前已经念出去的个数）：视频回到"1"时正好念一次，
+  /// 差不到 15ms，后面每一拍也都正好念一次。
+  void expectFreshOne(
+    SlowSim s, {
+    required int skip,
+    required Duration pressed,
+    required String reason,
+  }) {
+    // 命令还没做完时，视频在老地方多走的那一点不算
+    final begin = s.crossings.firstWhere(
+      (c) => c.$1 > pressed + s.command && c.$2 == 1,
+      orElse: () => fail('$reason：视频没有回到"1"'),
+    );
+    final heard = s.heard.skip(skip).toList();
+    final ones = heard.where(
+      (h) => h.$2 == 1 && (h.$1 - begin.$1).abs() < sec(2),
+    );
+    expect(ones.length, 1, reason: '$reason，听到的：$heard');
+    expect(
+      (ones.single.$1 - begin.$1).inMilliseconds.abs(),
+      lessThanOrEqualTo(15),
+      reason: '$reason，听到的：$heard',
+    );
+    expectEachBeatOnce(s, from: begin.$1 - ms(5));
+  }
+
+  group('重来、换步：上一遍排好的跳回不要了', () {
+    test('离 B 不到 1 秒时重来："1"照常念一次，不多不少', () {
+      for (var left = 950; left > 0; left -= 50) {
+        fakeAsync((async) {
+          final s = SlowSim(async, config: off, command: ms(20));
+          s.engine.startLatency = (_) => s.command;
+          s.engine.setRange(sec(8), sec(12));
+          s.engine.togglePlay();
+          s.run(ms(4020 - left));
+          final (pressed, skip) = (s.now, s.heard.length);
+          s.driver.jumped();
+          s.engine.restart();
+          s.run(sec(3));
+          expect(s.engine.loopIndex, 1);
+          expectFreshOne(
+            s,
+            skip: skip,
+            pressed: pressed,
+            reason: '离 B 还有 $left 毫秒',
+          );
+        });
+      }
+    });
+
+    for (final (name, delta, a) in [('下一步', 1, 16), ('上一步', -1, 8)]) {
+      test('离这一步结束不到 1 秒时点"$name"："1"照常念一次', () {
+        for (var left = 950; left > 0; left -= 50) {
+          fakeAsync((async) {
+            final s = SlowSim(
+              async,
+              config: off.copyWith(drillMode: DrillMode.each, repeatCount: 2),
+              command: ms(20),
+            );
+            s.engine.startLatency = (_) => s.command;
+            s.engine.setRange(sec(8), sec(20));
+            s.engine.jumpStep(1); // 停在第 2 步，12～16 秒
+            s.run(ms(100));
+            s.engine.togglePlay();
+            s.run(ms(4020 - left));
+            expect(s.engine.drillStepIndex, 1);
+            final (pressed, skip) = (s.now, s.heard.length);
+            s.driver.jumped();
+            s.engine.jumpStep(delta);
+            s.run(sec(3));
+            expect(s.engine.drillStepIndex, 1 + delta);
+            expect(s.engine.loopIndex, 1);
+            expect(s.player.pos, greaterThan(sec(a + 2)));
+            expectFreshOne(
+              s,
+              skip: skip,
+              pressed: pressed,
+              reason: '还剩 $left 毫秒点$name',
+            );
+          });
+        }
+      });
+    }
+  });
+
+  group('视频已经提前起播（休息、倒计时快完）时按：不会停着不走', () {
+    final waits = [
+      ('休息', 2000, off.copyWith(restSeconds: 2)),
+      (
+        '倒计时',
+        3000,
+        counting.copyWith(countdownTrigger: CountdownTrigger.everyLoop),
+      ),
+    ];
+    for (final (name, position, press) in [
+      ('下一步', 12.3, (PracticeEngine e) => e.jumpStep(1)),
+      ('重来', 8.3, (PracticeEngine e) => e.restart()),
+    ]) {
+      for (final (wait, length, config) in waits) {
+        test('$wait剩一点点时点"$name"', () {
+          for (final left in [300, 90, 50, 20]) {
+            fakeAsync((async) {
+              final s = SlowSim(
+                async,
+                config: config.copyWith(
+                  drillMode: DrillMode.each,
+                  repeatCount: 2,
+                ),
+                command: ms(20),
+              );
+              s.engine.startLatency = (_) => ms(100);
+              s.engine.setRange(sec(8), sec(20));
+              s.engine.togglePlay();
+              while (s.engine.loopIndex < 2 ||
+                  s.engine.phase == PracticePhase.playing) {
+                s.run(ms(1));
+              }
+              s.run(ms(length - left));
+              expect(s.engine.phase, isNot(PracticePhase.playing));
+              s.driver.jumped();
+              press(s.engine);
+              s.run(ms(wait == '休息' ? 1000 : 4000));
+              final reason = '还剩 $left 毫秒';
+              expect(s.engine.phase, PracticePhase.playing, reason: reason);
+              expect(s.player.playing, isTrue, reason: reason);
+              expect(s.player.pos, greaterThan(sec(position)), reason: reason);
+            });
+          }
+        });
+      }
+    }
+
+    test('最后一步休息剩 50 毫秒点"下一步"：练完；再点播放照常播', () {
+      fakeAsync((async) {
+        final s = SlowSim(
+          async,
+          config: off.copyWith(
+            drillMode: DrillMode.each,
+            repeatCount: 2,
+            restSeconds: 2,
+          ),
+          command: ms(20),
+        );
+        s.engine.startLatency = (_) => ms(100);
+        s.engine.setRange(sec(8), sec(16));
+        // 最后一步是两个八拍连起来，8～16 秒
+        s.engine.jumpStep(1);
+        s.engine.jumpStep(1);
+        s.engine.togglePlay();
+        s.run(sec(1));
+        expect(s.engine.drillStepIndex, 2);
+        while (s.engine.phase != PracticePhase.resting) {
+          s.run(ms(1));
+        }
+        s.run(ms(1950));
+        s.engine.jumpStep(1);
+        s.run(ms(200));
+        expect(s.engine.phase, PracticePhase.finished);
+        expect(s.player.playing, isFalse);
+        s.engine.togglePlay();
+        s.run(sec(1));
+        expect(s.engine.phase, PracticePhase.playing);
+        expect(s.player.playing, isTrue);
+        expect(s.player.pos, greaterThan(sec(8.5)));
+      });
+    });
+  });
+
+  group('循环跳回 A，跳转命令要几毫秒才做完', () {
+    for (final (name, b, length, config) in [
+      ('一直循环', 12, 61, off),
+      ('重复 4 遍', 12, 15, off.copyWith(repeatCount: 4)),
+      (
+        '分解练习',
+        20,
+        45,
+        off.copyWith(drillMode: DrillMode.each, repeatCount: 2),
+      ),
+    ]) {
+      test('$name：每一拍都只念一次', () {
+        for (final command in [0, 5, 10, 15, 20, 45]) {
+          for (final frame in [10, 17]) {
+            for (final leadMs in [0, 40, 200, 400]) {
+              fakeAsync((async) {
+                final s = SlowSim(
+                  async,
+                  config: config,
+                  command: ms(command),
+                  leadMs: leadMs,
+                  frame: ms(frame),
+                );
+                s.player.seekLatency = ms(60);
+                s.player.latency = ms(60);
+                s.engine.startLatency = (_) => ms(60 + command);
+                s.engine.setRange(sec(8), sec(b));
+                s.engine.togglePlay();
+                s.run(sec(length)); // 最后一遍还没练完
+                expect(s.engine.phase, PracticePhase.playing);
+                if (config == off) {
+                  expect(s.engine.loopIndex, greaterThanOrEqualTo(15));
+                }
+                final reason =
+                    '命令 $command 毫秒、每帧 $frame 毫秒、提前量 $leadMs';
+                final ones = s.heard.where((h) => h.$2 == 1).toList();
+                for (var i = 1; i < ones.length; i++) {
+                  expect(
+                    ones[i].$1 - ones[i - 1].$1,
+                    greaterThan(sec(3)),
+                    reason: '$reason：第 $i 声"一"念重了',
+                  );
+                }
+                expectEachBeatOnce(s, from: Duration.zero);
+              });
+            }
+          }
+        }
+      });
+    }
+  });
+
+  test('A～B 末尾不满一个八拍，点"进"跳到那里："1"只念一次', () {
+    for (final leadMs in [0, 40, 200, 400]) {
+      for (var at = 500; at < 3500; at += 125) {
+        fakeAsync((async) {
+          final s = SlowSim(
+            async,
+            config: off,
+            command: ms(20),
+            leadMs: leadMs,
+            frame: ms(17),
+          );
+          s.player.seekLatency = ms(60);
+          s.engine.startLatency = (_) => ms(80);
+          s.engine.setRange(sec(8), sec(13));
+          s.engine.togglePlay();
+          s.run(ms(at));
+          final (pressed, skip) = (s.now, s.heard.length);
+          moveTo(s, sec(12));
+          async.elapse(s.command); // 命令做完前，界面不驱动节拍器
+          s.run(sec(1.6));
+          // 1 秒多以后又跳回 8 秒，那个"1"不算
+          final ones = s.heard
+              .skip(skip)
+              .where((h) => h.$2 == 1 && h.$1 < pressed + ms(700));
+          expect(
+            ones.length,
+            1,
+            reason: '提前量 $leadMs，播了 $at 毫秒时点：${s.heard.skip(skip)}',
+          );
+        });
+      }
+    }
+  });
+
+  test('连点 3 下换段：排着队的重来只做最后一次', () {
+    fakeAsync((async) {
+      final s = SlowSim(async, config: off, command: ms(20), leadMs: 450);
+      s.engine.setRange(sec(8), sec(12));
+      s.engine.togglePlay();
+      s.run(sec(2));
+      s.player.seekCalls.clear();
+      for (final a in [12, 16, 20]) {
+        s.engine.setRange(sec(a), sec(a + 4));
+        s.driver.jumped();
+        s.engine.restart();
+        s.run(ms(200));
+      }
+      s.run(sec(1.4));
+      expect(s.engine.phase, PracticePhase.playing);
+      expect(s.engine.loopIndex, 1);
+      expect(s.player.playing, isTrue);
+      expect(s.player.pos, greaterThan(sec(20)));
+      expect(s.player.seekCalls.map((c) => c.$2), [sec(12), sec(20)]);
     });
   });
 }

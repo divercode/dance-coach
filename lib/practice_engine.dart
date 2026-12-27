@@ -335,6 +335,7 @@ class PracticeEngine extends ChangeNotifier {
   /// 已经确定的下一次开始：从哪里、在什么时刻（[clock] 的时间）、什么速度、第几次开始（OPT-03 3.1）。
   /// 倒计时中、休息中（后面不倒计时）、快到 B 点要直接跳回时有值。
   PlannedStart? get plannedStart {
+    if (_relocating) return null;
     switch (_phase) {
       case PracticePhase.countdown:
         return PlannedStart(
@@ -393,6 +394,22 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 段长（真实时间）不到"跳回延迟 + 这么一点"时不提前跳（OPT-08 2.1、J3）：到 B 点再跳。
   static const Duration jumpSlack = Duration(milliseconds: 20);
+
+  /// 正在跳到新的起点（跳回 A、重来、换步），命令还没做完：位置、开始时刻都还是旧的。
+  /// 这时不给计划，也不算位置已经确认，不然节拍器会照旧的再念一声"一"（FEAT-07 4.6）。
+  bool _relocating = false;
+
+  Future<void> _relocate(Future<void> Function() body) async {
+    _relocating = true;
+    try {
+      await body();
+    } finally {
+      _relocating = false;
+    }
+  }
+
+  Future<void> _serialMove(Future<void> Function() fn) =>
+      _serial(() => _relocate(fn));
 
   // ---------------------------------------------------------------- 提前跳回（OPT-07 3.1）
 
@@ -834,11 +851,14 @@ class PracticeEngine extends ChangeNotifier {
     // 不休息也不倒计时：直接跳回起点，不暂停。跳回延迟从发跳转命令算（OPT-05）。
     // 渐快练习：先设好这一遍的速度再跳（OPT-08 2.2、J2），A 点一走起来就是新速度，
     // 和节拍器按新速度排的第一拍对得上。
-    await _applyLoopSpeed();
+    // 编号先加：排好的第一拍就是这一次的，命令没做完时别把它取消。
     _startSerial++;
-    final cmd = _now;
-    await player.seekTo(start);
-    _markSeek(start, kind: StartKind.seek, at: cmd);
+    await _relocate(() async {
+      await _applyLoopSpeed();
+      final cmd = _now;
+      await player.seekTo(start);
+      _markSeek(start, kind: StartKind.seek, at: cmd);
+    });
     _ignoreEndUntil = _now + const Duration(milliseconds: 250);
     _notify();
   }
@@ -906,20 +926,35 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   });
 
+  int _restarts = 0;
+
   /// 从头再来：练习模式回到第 1 遍（含倒计时），否则回到视频开头。
-  Future<void> restart() => _serial(() async {
-    _resetDrill();
-    if (practiceMode) {
-      await _startPractice();
-    } else {
-      _freeRun = true; // 先记下：下面还没做完就打开循环，也要转成循环练习（BUG-06 2.1）
-      await player.pause();
-      await player.seekTo(Duration.zero);
-      _markSeek(Duration.zero);
-      await _startFree();
-    }
-    _notify();
-  });
+  /// 连着点时，排着队的只做最后一次（FEAT-07 4.6）。
+  Future<void> restart() {
+    final mine = ++_restarts;
+    return _serialMove(() async {
+      if (mine != _restarts) return;
+      _dropPlanned();
+      _resetDrill();
+      if (practiceMode) {
+        await _startPractice();
+      } else {
+        _freeRun = true; // 先记下：下面还没做完就打开循环，也要转成循环练习（BUG-06 2.1）
+        await player.pause();
+        await player.seekTo(Duration.zero);
+        _markSeek(Duration.zero);
+        await _startFree();
+      }
+      _notify();
+    });
+  }
+
+  /// 要换到别处重新开始：排好的跳回不要了；视频可能已经提前起播（OPT-05），当作没有，
+  /// 不然轮到开始时不会再发播放命令，画面停着不走。
+  void _dropPlanned() {
+    _cancelJump();
+    _launched = false;
+  }
 
   /// 倒计时、休息中重新等当前这一遍（FEAT-07 2.1 的"退"）：回到这一遍的起点，从头倒计时（从头休息）。
   /// 第几遍、分解练习第几步都不变。别的状态什么都不做。
@@ -962,7 +997,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 起播、跳转后播放器已经报出真正在走的位置（OPT-04 3.5）。之前节拍器不按位置打拍子，
   /// 只响 OPT-03 提前安排好的第一拍。
-  bool get positionSettled => !_settling;
+  bool get positionSettled => !_settling && !_relocating;
 
   /// 此刻的视频位置：播放中按上次精确位置和速度推算（比逐帧更新的 [position] 更及时）。
   Duration get positionNow {
@@ -1199,7 +1234,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 分解练习跳到上一步（−1）或下一步（+1）。正在练时直接开始那一步（按设置倒计时），
   /// 没在练时停在那一步的开头。在最后一步点"下一步"等于练完。
-  Future<void> jumpStep(int delta) => _serial(() async {
+  Future<void> jumpStep(int delta) => _serialMove(() async {
     final plan = drillPlan;
     if (plan.isEmpty) return;
     final running =
@@ -1208,11 +1243,12 @@ class PracticeEngine extends ChangeNotifier {
         _phase == PracticePhase.countdown ||
         _phase == PracticePhase.resting;
     final target = _stepIndex + delta;
+    if (target < 0) return;
+    if (running) _dropPlanned();
     if (target >= plan.length) {
       if (running) await _finishDrill();
       return;
     }
-    if (target < 0) return;
     _stepIndex = target;
     _waitingNext = false;
     _loopIndex = running ? 1 : 0;

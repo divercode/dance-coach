@@ -851,6 +851,10 @@ class MetronomeDriver {
       _primeTimer = null;
       _primeFired = true;
       _primeFiredWall = _lastWall;
+      // 记下念过了，后面不再念一次。分解练习换到下一步时起点就是上一步的 B，位置是连着的，
+      // 不会当成跳转，要在这里接上。
+      if (_lastFired == beat.index - 1) _lastFired = beat.index;
+      _remember(grid, beat.index);
       play(level, volume, beat.number);
     });
 
