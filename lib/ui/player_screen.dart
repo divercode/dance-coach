@@ -1279,7 +1279,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
       if (_fullscreen) {
         // 练完停下时控件自己出来：看得到练完了，也点得到重来（FEAT-06 2.2）。
-        if (engine.phase == PracticePhase.finished) {
+        // 分解练习一步练够了停下也一样，提示让人点的“下一步”就在顶栏里。
+        if (engine.phase == PracticePhase.finished || engine.waitingNextStep) {
           _chromeByRemote = false;
           if (!_chromeVisible) setState(() => _chromeVisible = true);
         }

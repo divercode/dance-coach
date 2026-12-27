@@ -508,6 +508,86 @@ void main() {
       expect(noticeOf(tester), isNull);
     });
 
+    /// 重复次数“无限”的分解练习：每步练够 3 遍停下，不算练完，也要点得到该点的按钮。
+    Future<void> expectShownAtWait(PlayerHarness p) async {
+      await p.advanceUntil(
+        () => p.engine.phase == PracticePhase.playing && !p.chromeVisible,
+      );
+      await p.advanceUntil(() => p.engine.waitingNextStep);
+      await p.advance(ms(100)); // 回到这一步开头的命令做完
+      expect(p.chromeVisible, isTrue);
+      await p.advance(ms(5000));
+      expect(p.engine.waitingNextStep, isTrue);
+      expect(p.chromeVisible, isTrue, reason: '停着时一直在');
+      expect(noticeOf(p.tester), isNull, reason: '提示已经收了，全靠按钮');
+    }
+
+    testWidgets('分解练习“逐个”，每步停下等下一步', (tester) async {
+      final p = await open(
+        tester,
+        a: 8,
+        b: 16,
+        config: noCountdown.copyWith(drillMode: DrillMode.each),
+      );
+      await p.enterFullscreen();
+      await p.tapVideo();
+      await expectShownAtWait(p);
+
+      // 直接点得到“下一步”，接着练，照常 3 秒隐藏，练够了又出来：第 2 个八拍、整段。
+      for (final step in [1, 2]) {
+        await p.tapTooltip('下一步');
+        expect(p.engine.phase, PracticePhase.playing);
+        expect(p.engine.drillStepIndex, step);
+        await p.advance(ms(2500));
+        expect(p.chromeVisible, isTrue);
+        await expectShownAtWait(p);
+      }
+
+      // 最后一步再点“下一步”是练完了，控件还在。
+      await p.tapTooltip('下一步');
+      expect(p.engine.phase, PracticePhase.finished);
+      expect(p.chromeVisible, isTrue);
+    });
+
+    testWidgets('分解练习只有 1 步，练够 3 遍停下', (tester) async {
+      final p = await open(
+        tester,
+        a: 8,
+        b: 12,
+        config: noCountdown.copyWith(drillMode: DrillMode.each),
+      );
+      expect(p.engine.drillPlan, hasLength(1));
+      await p.enterFullscreen();
+      await p.tapVideo();
+      await expectShownAtWait(p);
+      expect(find.byTooltip('从 A 点重来'), findsOneWidget);
+
+      await p.tapTooltip('播放');
+      expect(p.engine.phase, PracticePhase.playing);
+      await p.advance(ms(3500));
+      expect(p.chromeVisible, isFalse);
+    });
+
+    testWidgets('分解练习停下等下一步，用遥控器按下一步，3 秒后又藏起来', (tester) async {
+      final r = await openRemote(
+        tester,
+        a: 8,
+        b: 16,
+        config: noCountdown.copyWith(drillMode: DrillMode.each),
+      );
+      final p = r.p;
+      await p.enterFullscreen();
+      await r.press(LogicalKeyboardKey.space);
+      await expectShownAtWait(p);
+
+      await r.press(LogicalKeyboardKey.arrowRight);
+      await p.advance(ms(500));
+      expect(p.engine.phase, PracticePhase.playing);
+      expect(p.engine.drillStepIndex, 1);
+      await p.advance(ms(3000));
+      expect(p.chromeVisible, isFalse);
+    });
+
     testWidgets('遥控器开始的也一样，再按一下重来，3 秒后又藏起来', (tester) async {
       final r = await openRemote(
         tester,
