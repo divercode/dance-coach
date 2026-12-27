@@ -7,7 +7,7 @@
 
 ## 1. 单元测试和组件测试
 
-UT-01～UT-05 在 `test/big_board_test.dart`，UT-06、UT-07 在 `test/view_framing_test.dart`、`test/framing_store_test.dart`，UT-08～UT-10 和取景接进播放页的用例在 `test/feat06_player_screen_test.dart`，UT-11 在 `test/feat06_fullscreen_stop_test.dart`。
+UT-01～UT-05 在 `test/big_board_test.dart`，UT-06、UT-07 在 `test/view_framing_test.dart`、`test/framing_store_test.dart`，UT-08～UT-10 和取景接进播放页的用例在 `test/feat06_player_screen_test.dart`，UT-11 在 `test/feat06_fullscreen_stop_test.dart`，UT-12 在 `test/big_board_test.dart`。
 
 | 编号 | 内容 |
 |---|---|
@@ -22,6 +22,7 @@ UT-01～UT-05 在 `test/big_board_test.dart`，UT-06、UT-07 在 `test/view_fram
 | UT-09 | 全屏里只有一份拍号、一份遍数；控件显示时和顶栏、底栏、提示条不重叠 |
 | UT-10 | 播放 1 秒，播放页 `build` 次数不随拍号变化增加 |
 | UT-11 | 全屏、控件藏着，停下来控件就出来：播到结尾、节拍改了、播放 / 倒计时 / 休息中切到后台、撤销、校准、分享进来又返回、换了视频（换的时候旧的停着、还在播）、播到结尾前按上一个。不能出来的逐帧看有没有闪：循环跳回（直接跳、倒计时、休息、分解练习换步）、改设置、遥控器重来和上一个、下一个、连按两下（命令要 45 毫秒、200 毫秒才做完） |
+| UT-12 | 大字板的小字：经典皮肤加粗，另外三套不加粗；大数字都不变 |
 
 ## 2. 功能测试（模拟器 / 真机）
 
@@ -41,3 +42,4 @@ UT-01～UT-05 在 `test/big_board_test.dart`，UT-06、UT-07 在 `test/view_fram
 | TC-12 | 读屏（真机） | 打开 TalkBack，全屏练习时点画面、点大字板 | 能选中画面并暂停；大字板读出第几遍，不逐拍念数字。双指放大后松手，再用读屏双击画面，照样能播放、暂停 | AC-5 |
 | TC-13 | 没有拍号练到第 10 遍 | 关掉“画面上显示当前拍”，横屏全屏播 16:9，默认大小和“全屏大字”各练到第 10 遍以上 | 数字不会突然缩掉一半；从黑边换到画面左上角一次是正常的 | AC-10 |
 | TC-14 | 全屏停下来 | 全屏练着、控件藏起来以后：① 切到桌面再回来；② 从 B 站分享进来，不下载直接返回；③ 分享进来，选一个下载好的视频 | 三种都停着，控件都在，点播放接着用；播放 3 秒后控件隐藏 | AC-12 |
+| TC-15 | 大字板小字的笔画 | 四套皮肤各看一次全屏大字板下面的“第几遍” | 笔画分得开，“第”“遍”不糊成一团 | AC-1 |

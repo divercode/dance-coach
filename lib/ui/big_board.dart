@@ -448,7 +448,8 @@ class _BigBoardState extends State<BigBoard> {
     final lines = vertical ? _rows(content.notes) : content.notes;
     final noteStyle = style.copyWith(
       height: _noteHeight,
-      fontWeight: FontWeight.w700,
+      // 皮肤自己的字体只有一种粗细，再加粗是系统描出来的，笔画多的字会糊成一团。
+      fontWeight: skin.displayFont == null ? FontWeight.w700 : FontWeight.w400,
     );
     final room = vertical
         ? Size(area.width - 2 * _pad, area.height - cell.height - 2 * _pad)
