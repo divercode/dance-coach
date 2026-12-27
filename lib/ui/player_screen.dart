@@ -828,9 +828,16 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (engine == null) return;
     switch (action) {
       case RemoteAction.playPause:
-        // 命令要过一会儿才做完，做之前先看清是暂停、取消还是播放。
-        final (IconData icon, String label) = _playIcon(engine);
-        final stopping = _practicing;
+        // 命令要过一会儿才做完，做之前先看清是暂停、取消还是播放。上一下可能也还没做完，
+        // 按它做完以后的样子算。
+        final stopping = _willPractice;
+        final (IconData icon, String label) = _playIcon(
+          !stopping
+              ? PracticePhase.paused
+              : _willWait(engine)
+              ? PracticePhase.countdown
+              : PracticePhase.playing,
+        );
         _onPlayPressed(engine);
         if (stopping && _fullscreen && !_chromeVisible) {
           _chromeByRemote = true;
@@ -855,11 +862,17 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
-  /// [_remoteNext] 这时做的是什么，用词和图标跟屏幕上的按钮一样。
+  /// [_remoteNext] 这时做的是什么，用词和图标跟屏幕上的按钮一样。只有倒计时、休息里的
+  /// 退、进例外：这时退是重新等一次，进什么都不做（[_moveEight]），照按钮写会以为真的动了。
   (String, IconData?) _remoteMoveLabel(PracticeEngine engine, int direction) {
     if (_multiStep(engine)) return (direction < 0 ? '上一步' : '下一步', null);
     if (engine.a != null && engine.b != null) {
       return (direction < 0 ? '上一段' : '下一段', null);
+    }
+    if (_willWait(engine)) {
+      return direction < 0
+          ? ('重新等一次', Icons.replay_rounded)
+          : ('还没开始', Icons.hourglass_empty_rounded);
     }
     final side = sideButton(
       direction: direction,
@@ -2033,7 +2046,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   ) {
     final skin = SkinScope.of(context);
     const white = Colors.white;
-    final (IconData playIcon, String playTip) = _playIcon(engine);
+    final (IconData playIcon, String playTip) = _playIcon(engine.phase);
     final speed = engine.currentSpeed;
     final trainer = engine.config.trainerEnabled;
     final duration = engine.player.duration;
@@ -2407,7 +2420,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
-  (IconData, String) _playIcon(PracticeEngine engine) => switch (engine.phase) {
+  (IconData, String) _playIcon(PracticePhase phase) => switch (phase) {
     PracticePhase.playing => (Icons.pause, '暂停'),
     PracticePhase.countdown || PracticePhase.resting => (Icons.close, '取消'),
     _ => (Icons.play_arrow, '播放'),
@@ -3193,7 +3206,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   Widget _transportRow(PracticeEngine engine, {required bool dense}) {
-    final (IconData icon, String tip) = _playIcon(engine);
+    final (IconData icon, String tip) = _playIcon(engine.phase);
     // 每个小按钮平分剩下的宽度，窄屏（360dp）上也不会挤出屏幕。
     Widget slot(Widget button) => Expanded(child: Center(child: button));
     // 练着的时候是退、进一个八拍，停着时是逐帧（FEAT-07 2.1）。

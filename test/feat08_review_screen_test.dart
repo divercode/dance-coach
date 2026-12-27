@@ -1,4 +1,5 @@
-// FEAT-08 接到播放页以后审查出来的问题：分解练习到头、快要藏控件时按停。跑真正的 PlayerScreen。
+// FEAT-08 接到播放页以后审查出来的问题：分解练习到头、快要藏控件时按停、上一下还没做完又按、
+// 倒计时里按“进”。跑真正的 PlayerScreen。
 
 import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
@@ -264,5 +265,111 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       }
     });
+  });
+
+  group('上一下还没做完又按别的，动作名写的是真正做的', () {
+    for (final (name, before) in [
+      ('正在练', (PlayerHarness p) => playTo(p, 9)),
+      ('停着', (PlayerHarness p) async {}),
+      (
+        '暂停着',
+        (PlayerHarness p) async {
+          await playTo(p, 9);
+          await pressPlay(p);
+          await p.advance(ms(500));
+        },
+      ),
+    ]) {
+      testWidgets('$name，从头再来以后马上按播放键：取消', (tester) async {
+        for (final gap in [20, 50, 100, 150, 300]) {
+          final r = await openRemote(tester, a: 8, b: 12, config: countdown3);
+          final p = r.p;
+          await before(p);
+          await r.press(_again);
+          await p.advance(ms(gap), step: ms(10));
+          await pressNow(r, _enter);
+          expect(r.flash, '取消', reason: '隔 $gap 毫秒');
+          await p.advance(ms(500));
+          expect(p.engine.phase, PracticePhase.idle, reason: '隔 $gap 毫秒');
+          await expectParked(p, 8);
+          await tester.pumpWidget(const SizedBox());
+        }
+      });
+    }
+
+    testWidgets('刚点了屏幕上的播放、暂停，马上按遥控器', (tester) async {
+      final r = await openRemote(tester, a: 8, b: 12);
+      final p = r.p;
+      await pressPlay(p);
+      await p.advance(ms(20), step: ms(10));
+      await pressNow(r, _enter);
+      expect(r.flash, '暂停');
+      await p.advance(ms(500));
+      expect(p.engine.phase, PracticePhase.paused);
+
+      await pressPlay(p);
+      await p.advance(ms(1000));
+      await pressPlay(p);
+      await p.advance(ms(20), step: ms(10));
+      await pressNow(r, _enter);
+      expect(r.flash, '播放');
+      await p.advance(ms(500));
+      expect(p.engine.phase, PracticePhase.playing);
+    });
+
+    testWidgets('按了播放马上按下一个：换到下一段接着练', (tester) async {
+      for (final gap in [10, 50, 100]) {
+        final r = await openRemote(tester, a: 8, b: 12);
+        await r.press(_enter);
+        await r.p.advance(ms(gap), step: ms(10));
+        await pressNow(r, _next);
+        await r.p.advance(ms(400));
+        expectFromStart(r.p, 12, 16, within: 400);
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
+  });
+
+  testWidgets('没设齐 A、B，倒计时、休息里按上一个、下一个：不说成退、进了一个八拍', (tester) async {
+    final r = await openRemote(
+      tester,
+      a: 52,
+      config: countdown3.copyWith(restSeconds: 5),
+    );
+    final p = r.p;
+    final e = p.engine;
+    for (final phase in [PracticePhase.countdown, PracticePhase.resting]) {
+      if (e.phase == PracticePhase.idle) {
+        await r.press(_enter);
+        // 倒计时还没开始就按，也一样。
+        await p.advance(ms(20), step: ms(10));
+        await pressNow(r, _next);
+        expect(r.flash, '还没开始');
+      }
+      await p.advanceUntil(() => e.phase == phase);
+
+      await r.press(_next);
+      expect(r.flash, '还没开始', reason: '$phase');
+      final (left, rest) = (e.countdownRemaining, e.restRemaining);
+      await p.advance(ms(100));
+      expect(e.phase, phase, reason: '照常往下等');
+      expect(p.position, sec(52));
+      expect((e.countdownRemaining, e.restRemaining), (left, rest));
+
+      await r.press(_previous);
+      expect(r.flash, '重新等一次', reason: '$phase');
+      await p.advance(ms(200));
+      expect(e.phase, phase);
+      expect(
+        phase == PracticePhase.countdown
+            ? e.countdownRemaining
+            : e.restRemaining,
+        phase == PracticePhase.countdown ? 3 : 5,
+      );
+    }
+    await p.advanceUntil(() => e.phase == PracticePhase.playing);
+    await r.press(_next);
+    expect(r.flash, '进一个八拍');
+    await p.advance(ms(300));
   });
 }
