@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/services.dart';
@@ -26,16 +27,29 @@ import '../store.dart';
 import '../tick_sound.dart';
 import '../video_library.dart';
 import '../video_port.dart';
+import 'big_board.dart';
 import 'bili_download_page.dart';
 import 'notice_bar.dart';
 import 'settings_sheet.dart';
 import 'timeline_bar.dart';
+import 'view_framing.dart';
 
 enum _NudgeTarget { a, b }
 
-/// 拍号（[BeatBadge]）的高度：平时、全屏控件藏起来时。字体放大也不变，提示条照着往下让。
+/// 拍号（[BeatBadge]）的高度。字体放大也不变，提示条照着往下让。
 const double _kBadgeHeight = 58;
-const double _kBadgeHeightCompact = 40;
+
+/// 全屏顶栏、底栏的渐变底，只是衬着按钮：点在按钮外面还是点画面（FEAT-06 2.2）。
+/// 底栏的按钮排得密，[opaqueFrom] 往下都挡住：点在缝里、灰掉的按钮上不算点画面。
+class _Shade extends BoxDecoration {
+  const _Shade({super.gradient, this.opaqueFrom = double.infinity});
+
+  final double opaqueFrom;
+
+  @override
+  bool hitTest(Size size, Offset position, {TextDirection? textDirection}) =>
+      position.dy >= opaqueFrom;
+}
 
 /// 微调一次移动多少：毫秒档、一拍、一组（FEAT-03 2.3）。
 enum _NudgeUnit { ms, beat, bar }
@@ -54,6 +68,23 @@ class _PlayerScreenState extends State<PlayerScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   final TickSound _sound = TickSound();
   final TransformationController _zoom = TransformationController();
+
+  /// 画面放大到哪里（FEAT-06 2.3），null 是没放大。只有手指让 [_zoom] 变了才更新它，
+  /// 其他时候都由它算 [_zoom]，写法见 view_framing.dart 开头。
+  Framing? _framing;
+
+  /// 画面区域的大小，[_zoom] 是按它算的。
+  Size _viewport = Size.zero;
+
+  /// 取景、镜像、视频换了，[_zoom] 等下一次排版重算。
+  bool _zoomStale = false;
+  bool _applyingZoom = false;
+
+  /// 重算一次就换一个 InteractiveViewer，手指甩出去的惯性跟着旧的一起停掉。
+  int _zoomGeneration = 0;
+
+  /// 上面换 InteractiveViewer、进出全屏、转屏时，视频组件整个挪过去，不重建，画面不会闪。
+  final GlobalKey _videoViewKey = GlobalKey();
   late final Ticker _ticker;
   late final Stopwatch _clock;
   Timer? _saveTimer;
@@ -77,13 +108,24 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 按拍倒计时念的数（FEAT-03 2.4），每一下提前排好。
   final List<Timer> _countTimers = [];
 
-  /// 全屏：横屏（竖屏视频保持竖屏）、隐藏系统栏，控件点一下画面显示/隐藏。
+  /// 全屏：横屏（竖屏视频保持竖屏）、隐藏系统栏。点画面就是点播放键（FEAT-06 2.2），
+  /// 控件跟着出来，播放中 3 秒没碰就藏起来。
   bool _fullscreen = false;
   bool _chromeVisible = true;
   Timer? _hideTimer;
 
   /// 全屏时按在屏幕上的手指；按着的时候不藏控件（拖进度条、双指缩放）。
   final Set<int> _fingers = {};
+
+  /// 这一次按下到全部抬起，中间有过两根手指：是在缩放，不算点画面（FEAT-06 2.2）。
+  bool _pinched = false;
+
+  /// 全屏顶栏、底栏有多高，大字板照着让开。画完一帧才量得到，之前是 0。
+  final ValueNotifier<double> _topBarHeight = ValueNotifier(0);
+  final ValueNotifier<double> _bottomBarHeight = ValueNotifier(0);
+
+  /// 设置里的“全屏大字”（FEAT-06 2.4），所有视频共用。
+  final ValueNotifier<bool> _bigBoard = ValueNotifier(false);
 
   /// 画面上部的提示条（BUG-06 2.3）。
   final NoticeController _notice = NoticeController();
@@ -188,6 +230,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _ticker = createTicker((_) => _onFrame());
     WakelockPlus.enable().catchError((Object _) {});
     _sound.init();
+    _zoom.addListener(_onZoomChanged);
     Store.loadMetronome().then((s) {
       _savedMetronome = s;
       // 按保存的"兼容发声"开关载入节拍器声音（BUG-02）。
@@ -196,6 +239,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       _beat.loadSettings(s);
     });
     _beat.addListener(_onBeatChanged);
+    Store.loadBigBoard().then((v) {
+      if (mounted) _bigBoard.value = v;
+    });
     // 起播延迟（OPT-05）：按设备保存的样本，记了新样本就存；看现在声音从哪里出。
     _latency.save = Store.saveStartLatency;
     Store.loadStartLatency().then(_latency.load);
@@ -228,6 +274,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     _beat.dispose();
     _hideTimer?.cancel();
     _notice.dispose();
+    _topBarHeight.dispose();
+    _bottomBarHeight.dispose();
+    _bigBoard.dispose();
     _cancelCountdown();
     if (_fullscreen) _restoreSystemUi();
     WakelockPlus.disable().catchError((Object _) {});
@@ -529,7 +578,8 @@ class _PlayerScreenState extends State<PlayerScreen>
         _videoKey = key;
         _videoPath = path;
         _segments = segments;
-        _zoom.value = Matrix4.identity();
+        _framing = saved?.framing;
+        _zoomStale = true;
         _mirrored = saved?.mirrored ?? !preMirrored;
         _savedSnapshot = _snapshot();
       });
@@ -985,6 +1035,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         beatAuto: _beat.autoConfidence,
         beatReviewPrompted: _beat.reviewPrompted,
         beatDetectErrors: _beat.detectErrors,
+        framing: _framing,
       ).toJson(),
     );
   }
@@ -1011,8 +1062,53 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   void _toggleMirror() {
-    setState(() => _mirrored = !_mirrored);
+    setState(() {
+      _mirrored = !_mirrored;
+      _zoomStale = true; // 还看着同一个人（FEAT-06 2.3）
+    });
     _scheduleSave();
+  }
+
+  // ------------------------------------------------------------ 放大的位置（FEAT-06 2.3）
+
+  /// 手指缩放、拖动（包括松手后的惯性）了画面：记住现在看着哪里。
+  void _onZoomChanged() {
+    final controller = _controller;
+    if (_applyingZoom || _zoomStale || controller == null) return;
+    final next = framingFromMatrix(
+      _zoom.value,
+      viewport: _viewport,
+      aspect: controller.value.aspectRatio,
+      mirrored: _mirrored,
+    );
+    if (next == _framing) return;
+    _framing = next;
+    _scheduleSave();
+  }
+
+  /// 画面区域有多大、取景有没有换，排版时才知道，在 LayoutBuilder 里调用。
+  void _syncZoom(Size viewport, double aspect) {
+    if (!_zoomStale && _viewport == viewport) return;
+    _viewport = viewport;
+    _zoomStale = false;
+    _zoomGeneration++;
+    _applyingZoom = true;
+    _zoom.value = matrixFromFraming(
+      _framing,
+      viewport: viewport,
+      aspect: aspect,
+      mirrored: _mirrored,
+    );
+    _applyingZoom = false;
+  }
+
+  /// "恢复原始大小"：记住的位置也不要了，马上存一次，这时退出 App 下次也不会又放大。
+  void _resetZoom() {
+    setState(() {
+      _framing = null;
+      _zoomStale = true;
+    });
+    _flushSave();
   }
 
   /// 提示一句，显示在画面上部（BUG-06 2.3）。普通的 4 秒后消失，带按钮的 8 秒。
@@ -1170,6 +1266,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             engine: engine,
             beat: _beat,
             click: _click,
+            bigBoard: _bigBoard,
             onStartTapAlong: () {
               Navigator.pop(context);
               _startTapAlong();
@@ -1219,7 +1316,6 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _enterFullscreen() async {
     final aspect = _controller?.value.aspectRatio ?? 16 / 9;
-    _zoom.value = Matrix4.identity();
     setState(() {
       _fullscreen = true;
       _chromeVisible = true;
@@ -1239,7 +1335,6 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _exitFullscreen() async {
     _hideTimer?.cancel();
-    _zoom.value = Matrix4.identity();
     setState(() => _fullscreen = false);
     await _restoreSystemUi();
   }
@@ -1262,16 +1357,59 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _onFullscreenTouch(PointerEvent e) {
     if (e is PointerDownEvent) {
+      if (_fingers.isEmpty) _pinched = false;
       _fingers.add(e.pointer);
+      if (_fingers.length > 1) _pinched = true;
     } else {
       _fingers.remove(e.pointer);
     }
     if (_fullscreen) _scheduleHide();
   }
 
-  void _toggleChrome() {
-    setState(() => _chromeVisible = !_chromeVisible);
-    if (_chromeVisible) _scheduleHide();
+  /// 点全屏画面：和点播放键一样，控件也出来（FEAT-06 2.2）。
+  /// 什么时候藏由 [_scheduleHide] 管：停着、倒计时、休息时不藏，播放 3 秒后藏。
+  void _onFullscreenTap(PracticeEngine engine) {
+    if (_pinched) return;
+    if (!_chromeVisible) setState(() => _chromeVisible = true);
+    _onPlayPressed(engine);
+  }
+
+  /// 全屏的大字板（FEAT-06 2.1）：让开顶栏、底栏和提示条。它们的高度、大字开关变了只重建这一块，
+  /// 拍号由大字板自己跟着播放位置更新。
+  Widget _fullscreenBoard(
+    PracticeEngine engine,
+    VideoPlayerController controller,
+    ValueGetter<BigBoardContent?> content,
+  ) {
+    final safe = MediaQuery.paddingOf(context);
+    return ListenableBuilder(
+      listenable: Listenable.merge([
+        _topBarHeight,
+        _bottomBarHeight,
+        _notice.extent,
+        _bigBoard,
+      ]),
+      builder: (context, _) {
+        // 第一次进全屏，还没量到控件多高：晚一帧再出来，免得先压在顶栏上再挪开。
+        if (_chromeVisible && _topBarHeight.value == 0) {
+          return const SizedBox.shrink();
+        }
+        // 都从屏幕边量起。左右不传：顶栏、底栏横贯屏幕，传了控件一出来大字板就换边。
+        return BigBoard(
+          listenable: engine.position,
+          content: content,
+          videoAspect: controller.value.aspectRatio,
+          large: _bigBoard.value,
+          insets: EdgeInsets.only(
+            top: math.max(
+              _chromeVisible ? safe.top + _topBarHeight.value : 0,
+              _notice.extent.value,
+            ),
+            bottom: _chromeVisible ? safe.bottom + _bottomBarHeight.value : 0,
+          ),
+        );
+      },
+    );
   }
 
   Widget _fullscreenView(
@@ -1327,6 +1465,25 @@ class _PlayerScreenState extends State<PlayerScreen>
       );
     }
 
+    // 大字板写什么。只有拍号跟着播放位置变，其他的变了会整个重建，先算好。
+    final progress = _drillProgress(engine, short: true);
+    final loopLabel = skin.loopLabel(
+      engine.loopIndex,
+      engine.config.repeatCount,
+    );
+    final grid = _beat.settings.showBeat ? _beat.grid : null;
+    BigBoardContent? board() => bigBoardContent(
+      phase: engine.phase,
+      beat: grid?.at(engine.position.value).number,
+      practiceMode: engine.practiceMode,
+      loopIndex: engine.loopIndex,
+      loopLabel: loopLabel,
+      drillProgress: progress,
+      speed: speed,
+    );
+    // 大字板不显示时（关了“画面上显示当前拍”还没开始练、倒计时、休息），第几步写在顶栏。
+    final step = board() == null ? progress?.split(' · ').first : null;
+
     // 不宽裕时图标按钮宽 44（高还是 48），图标大小不变。
     Widget slim(Widget button) =>
         tight ? SizedBox(width: 44, height: 48, child: button) : button;
@@ -1340,7 +1497,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
     final top = Container(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 28),
-      decoration: const BoxDecoration(
+      decoration: const _Shade(
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
@@ -1358,16 +1515,7 @@ class _PlayerScreenState extends State<PlayerScreen>
           Expanded(
             child: Row(
               children: [
-                // 窄屏分解练习时只剩几十 dp：放不下就缩小，不挤出去。
-                if (_loopLabel(engine, skin, brief: narrow) case final label?)
-                  Flexible(
-                    child: FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: SkinBadge(label),
-                    ),
-                  ),
                 if (engine.drilling) ...[
-                  const SizedBox(width: 8),
                   SkinOverlayButton(
                     icon: Icons.chevron_left,
                     tooltip: '上一步',
@@ -1379,7 +1527,17 @@ class _PlayerScreenState extends State<PlayerScreen>
                     tooltip: '下一步',
                     onPressed: () => engine.jumpStep(1),
                   ),
+                  const SizedBox(width: 8),
                 ],
+                // 时有时无，放在按钮后面，按钮不会跟着左右挪。
+                // 窄屏分解练习时只剩几十 dp：放不下就缩小，不挤出去。
+                if (step != null)
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: SkinBadge(step),
+                    ),
+                  ),
               ],
             ),
           ),
@@ -1500,7 +1658,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       padding: narrow
           ? const EdgeInsets.fromLTRB(8, 28, 8, 8)
           : const EdgeInsets.fromLTRB(12, 28, 12, 8),
-      decoration: const BoxDecoration(
+      decoration: const _Shade(
+        opaqueFrom: 28,
         gradient: LinearGradient(
           begin: Alignment.topCenter,
           end: Alignment.bottomCenter,
@@ -1532,11 +1691,6 @@ class _PlayerScreenState extends State<PlayerScreen>
       ),
     );
 
-    final badge = _beatBadge(engine, compact: !_chromeVisible);
-    // 控件显示时让到顶栏下面，隐藏后贴到角上。
-    final badgeTop = _chromeVisible ? 72.0 : 12.0;
-    final badgeHeight = _chromeVisible ? _kBadgeHeight : _kBadgeHeightCompact;
-
     return ColoredBox(
       color: Colors.black,
       // 碰到屏幕任何地方都重新计时；手指按着时不计时（BUG-06 2.5）。
@@ -1547,16 +1701,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            _videoSurface(controller, onTap: _toggleChrome),
+            _videoSurface(controller, onTap: () => _onFullscreenTap(engine)),
             ..._phaseOverlays(engine, skin),
-            if (badge != null)
-              SafeArea(
-                child: AnimatedPadding(
-                  duration: const Duration(milliseconds: 200),
-                  padding: EdgeInsets.only(left: 16, top: badgeTop),
-                  child: Align(alignment: Alignment.topLeft, child: badge),
-                ),
-              ),
+            Positioned.fill(child: _fullscreenBoard(engine, controller, board)),
             IgnorePointer(
               ignoring: !_chromeVisible,
               child: AnimatedOpacity(
@@ -1565,19 +1712,33 @@ class _PlayerScreenState extends State<PlayerScreen>
                 child: SafeArea(
                   child: Stack(
                     children: [
-                      Positioned(top: 0, left: 0, right: 0, child: top),
-                      Positioned(bottom: 0, left: 0, right: 0, child: bottom),
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        child: ReportHeight(
+                          onHeight: (h) => _topBarHeight.value = h,
+                          child: top,
+                        ),
+                      ),
+                      Positioned(
+                        bottom: 0,
+                        left: 0,
+                        right: 0,
+                        child: ReportHeight(
+                          onHeight: (h) => _bottomBarHeight.value = h,
+                          child: bottom,
+                        ),
+                      ),
                     ],
                   ),
                 ),
               ),
             ),
-            // 从屏幕边量起：上面让开顶栏和拍号，下面让开进度条和按钮。
+            // 从屏幕边量起：上面让开顶栏，下面让开进度条和按钮；大字板再让开它。
             NoticeBar(
               controller: _notice,
-              top:
-                  insets.top +
-                  (badge == null ? badgeTop : badgeTop + badgeHeight + 4),
+              top: insets.top + (_chromeVisible ? 72 : 12),
               bottom:
                   insets.bottom + (!_chromeVisible ? 12 : (narrow ? 158 : 110)),
             ),
@@ -1594,14 +1755,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     onPressed: _toggleMetronome,
   );
 
-  /// 画面上的当前拍；没有节拍网格或关了显示时为 null。
-  Widget? _beatBadge(PracticeEngine engine, {bool compact = false}) {
+  /// 普通页画面上的当前拍（全屏用大字板）；没有节拍网格或关了显示时为 null。
+  Widget? _beatBadge(PracticeEngine engine) {
     final grid = _beat.grid;
     if (grid == null || !_beat.settings.showBeat) return null;
     return BeatBadge(
       grid: grid,
       position: engine.position,
-      compact: compact,
       countdown: engine.countdownNumber,
     );
   }
@@ -1827,7 +1987,7 @@ class _PlayerScreenState extends State<PlayerScreen>
                       SkinOverlayButton(
                         icon: Icons.zoom_in_map,
                         tooltip: '恢复原始大小',
-                        onPressed: () => _zoom.value = Matrix4.identity(),
+                        onPressed: _resetZoom,
                       ),
                     ],
                   ),
@@ -1882,23 +2042,29 @@ class _PlayerScreenState extends State<PlayerScreen>
     required VoidCallback onTap,
   }) {
     final aspect = controller.value.aspectRatio;
-    return InteractiveViewer(
-      transformationController: _zoom,
-      minScale: 1,
-      maxScale: 4,
-      child: GestureDetector(
-        behavior: HitTestBehavior.opaque,
-        onTap: onTap,
-        child: Center(
-          child: AspectRatio(
-            aspectRatio: aspect > 0 ? aspect : 16 / 9,
-            child: Transform.flip(
-              flipX: _mirrored,
-              child: VideoPlayer(controller),
+    return LayoutBuilder(
+      builder: (context, box) {
+        _syncZoom(box.biggest, aspect);
+        return InteractiveViewer(
+          key: ValueKey(_zoomGeneration),
+          transformationController: _zoom,
+          minScale: 1,
+          maxScale: kMaxViewScale,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onTap,
+            child: Center(
+              child: AspectRatio(
+                aspectRatio: aspect > 0 ? aspect : 16 / 9,
+                child: Transform.flip(
+                  flipX: _mirrored,
+                  child: VideoPlayer(controller, key: _videoViewKey),
+                ),
+              ),
             ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 
@@ -1917,11 +2083,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       ),
   ];
 
-  String? _loopLabel(PracticeEngine engine, Skin skin, {bool brief = false}) {
-    if (_drillProgress(engine, short: true) case final p?) {
-      // 窄屏全屏只写第几步：全写会缩得看不清。
-      return brief ? p.split(' · ').first : p;
-    }
+  String? _loopLabel(PracticeEngine engine, Skin skin) {
+    if (_drillProgress(engine, short: true) case final p?) return p;
     if (!engine.practiceMode || engine.loopIndex == 0) return null;
     return skin.loopLabel(engine.loopIndex, engine.config.repeatCount);
   }

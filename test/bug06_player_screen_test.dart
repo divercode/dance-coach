@@ -227,17 +227,17 @@ void main() {
             _expectApart(tester, card, find.byTooltip(tip), tip);
           }
           _expectApart(tester, card, find.byType(TimelineBar), '进度条');
-          _expectApart(tester, card, find.byType(BeatBadge), '拍号');
+          // 全屏的拍号在大字板里（FEAT-06 2.1）。
+          expect(card.overlaps(p.boardRect!), isFalse, reason: '提示条盖住了拍号');
 
-          // 控件藏起来以后，拍号贴到角上，提示条跟着上移，还是不能盖住它。
+          // 控件藏起来以后，提示条、大字板都往上挪，还是不能盖住它。
           await p.tapTooltip('播放');
           await p.advance(ms(3700));
           expect(p.chromeVisible, isFalse);
-          _expectApart(
-            tester,
-            _noticeRect(tester)!,
-            find.byType(BeatBadge),
-            '拍号',
+          expect(
+            _noticeRect(tester)!.overlaps(p.boardRect!),
+            isFalse,
+            reason: '控件藏起来后提示条盖住了拍号',
           );
         });
       }
@@ -408,8 +408,11 @@ void main() {
       });
       await expectHidesAfter3s(p);
 
+      // 点画面就是点播放键（FEAT-06 2.2）：第一下暂停、控件出来，再点一下继续。
       await p.tapVideo();
       expect(p.chromeVisible, isTrue);
+      await p.tapVideo();
+      expect(p.engine.phase, PracticePhase.playing);
       // 这一遍还没练完（A→B 只有 4 秒），下一遍的倒计时里一直显示，播放后再藏。
       await p.advanceUntil(() => p.engine.phase == PracticePhase.countdown);
       await p.advance(s(4));
@@ -419,12 +422,15 @@ void main() {
       await expectHidesAfter3s(p);
     });
 
-    testWidgets('休息时点出来的控件，休息完进入播放 3 秒后藏', (tester) async {
+    testWidgets('休息前点出来的控件，休息完进入播放 3 秒后藏', (tester) async {
       final p = await open(tester, noCountdown.copyWith(restSeconds: 6));
       await p.tapTooltip('播放');
-      await p.advanceUntil(() => p.engine.phase == PracticePhase.resting);
+      await p.advance(ms(3500));
       expect(p.chromeVisible, isFalse);
+      // 休息时点画面会取消休息（FEAT-06 2.2），所以在进入休息前点两下：暂停、继续。
       await p.tapVideo();
+      await p.tapVideo();
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.resting);
       await p.advance(s(4));
       expect(p.engine.phase, PracticePhase.resting);
       expect(p.chromeVisible, isTrue, reason: '休息中不自动藏');
@@ -491,7 +497,8 @@ void main() {
         await p.tapTooltip('播放');
         await p.advanceUntil(() => p.position > s(6));
         if (fullscreen) {
-          // 播了 3 秒多，控件已经藏起来了
+          // 播了 3 秒多，控件已经藏起来了；点一下暂停、控件出来，再点一下继续（FEAT-06 2.2）
+          await p.tapVideo();
           await p.tapVideo();
           expect(p.chromeVisible, isTrue);
         }

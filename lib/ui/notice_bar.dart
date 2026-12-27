@@ -36,6 +36,7 @@ class NoticeController extends ChangeNotifier {
 
   /// 提示条下沿离它所在画面（Stack）顶边多远，没有提示时是 0。
   /// 画面上别的东西（远看模式的大字板）照着它往下让。
+  /// 跟着控件滑动的那一小会儿，报的是滑到以后的位置：照着让的只要挪一次，不用一帧帧跟着动。
   ValueListenable<double> get extent => _extent;
 
   /// 显示一条提示。带按钮的、[long] 的留 8 秒，其他 4 秒。
@@ -120,12 +121,12 @@ class NoticeBar extends StatelessWidget {
         padding: EdgeInsets.only(bottom: bottom),
         child: Align(
           alignment: Alignment.topCenter,
-          child: _ReportHeight(
-            onHeight: controller._measured,
-            // 和拍号的移动同一个时长，全屏控件显示 / 隐藏时两个不会撞上。
-            child: AnimatedPadding(
-              duration: const Duration(milliseconds: 200),
-              padding: EdgeInsets.fromLTRB(12, top, 12, 0),
+          // 和大字板的移动同一个时长，全屏控件显示 / 隐藏时两个不会撞上。
+          child: AnimatedPadding(
+            duration: const Duration(milliseconds: 200),
+            padding: EdgeInsets.fromLTRB(12, top, 12, 0),
+            child: ReportHeight(
+              onHeight: (h) => controller._measured(top + h),
               child: ConstrainedBox(
                 constraints: BoxConstraints(maxWidth: maxWidth),
                 // 再大的字体，窄屏上一条提示就要占掉半个画面了。
@@ -150,7 +151,9 @@ class NoticeBar extends StatelessWidget {
     final stage = skin.id == SkinId.stage;
     final background = stage ? skin.surfaceHigh : skin.ink;
     final foreground = stage ? skin.ink : skin.background;
-    final line = MediaQuery.textScalerOf(context).scale(_fontSize) * _lineHeight;
+    // 排版时每行会取整，往大了算，不然行数多时最后一行被切掉半截。
+    final line = (MediaQuery.textScalerOf(context).scale(_fontSize) * _lineHeight)
+        .ceilToDouble();
     final lines = maxHeight.isFinite
         ? ((maxHeight - 2 * _textPad) / line).floor()
         : 6;
@@ -228,9 +231,9 @@ class NoticeBar extends StatelessWidget {
   }
 }
 
-/// 每次排版后报告自己的高度。
-class _ReportHeight extends SingleChildRenderObjectWidget {
-  const _ReportHeight({required this.onHeight, required super.child});
+/// 排版后报告自己的高度（画完这一帧才报）。提示条、全屏的顶栏和底栏用它。
+class ReportHeight extends SingleChildRenderObjectWidget {
+  const ReportHeight({super.key, required this.onHeight, required super.child});
 
   final ValueChanged<double> onHeight;
 
@@ -241,8 +244,10 @@ class _ReportHeight extends SingleChildRenderObjectWidget {
   @override
   void updateRenderObject(
     BuildContext context,
-    covariant _RenderReportHeight renderObject,
-  ) => renderObject.onHeight = onHeight;
+    covariant RenderObject renderObject,
+  ) => (renderObject as _RenderReportHeight)
+    ..onHeight = onHeight
+    .._report(); // 高度没变也再报一次：提示条换了位置，报的数要跟着变
 }
 
 class _RenderReportHeight extends RenderProxyBox {
@@ -253,10 +258,11 @@ class _RenderReportHeight extends RenderProxyBox {
   @override
   void performLayout() {
     super.performLayout();
-    final h = size.height;
-    // 排版途中不能让别人重建，等这一帧画完再报。
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (attached) onHeight(h);
-    });
+    _report();
   }
+
+  // 排版途中不能让别人重建，等这一帧画完再报。
+  void _report() => WidgetsBinding.instance.addPostFrameCallback((_) {
+    if (attached && hasSize) onHeight(size.height);
+  });
 }
