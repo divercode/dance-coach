@@ -267,11 +267,9 @@ void main() {
     const nearEnd = '已经到片尾了，往前一点再设 A';
     const nearStart = '还在片头，往后一点再设 B';
 
-    // 有网格的按对齐以后的位置算：58.5 秒对齐到片尾 60 秒，1.5 秒对齐到第一个“1”，0 秒。
-    for (final (name, grid, end, start) in [
-      ('没有网格', null, 59.6, 0.4),
-      ('有网格', grid120, 58.5, 1.5),
-    ]) {
+    // 有网格的会对齐到片尾 60 秒、片头 0 秒的“1”，点的地方本来就在那头半秒以内。
+    const end = 59.6, start = 0.4;
+    for (final (name, grid) in [('没有网格', null), ('有网格', grid120)]) {
       testWidgets('$name，在片尾设 A：不设，说一声', (tester) async {
         final p = await open(tester, grid: grid);
         await dragTo(p, end);
@@ -305,6 +303,97 @@ void main() {
       await p.tapText('设 B');
       expect((p.engine.a, p.engine.b), (null, sec(0.5)));
     });
+
+    // 对齐以后贴着那一头了，点的地方却离得不近：再往前、往后挪也还是对齐到那里，所以不对齐。
+    const atEnd = '对齐就到片尾了，A 没有对齐';
+    const atStart = '对齐就到片头了，B 没有对齐';
+    final snapBeat = noCountdown.copyWith(snapMode: SnapMode.beat);
+    for (final (name, point, duration, grid, config, at) in [
+      // 不到一个八拍，除了片头没有别的“1”。
+      ('3 秒的视频，2.9 秒设 B', 'B', 3, grid120, noCountdown, 2.9),
+      // 唯一的“1”在片尾。
+      (
+        '3 秒的视频，0.1 秒设 A',
+        'A',
+        3,
+        const BeatGrid(bpm: 120, downbeat: Duration(milliseconds: 2800)),
+        noCountdown,
+        0.1,
+      ),
+      ('8 秒的视频，6.1 秒设 A', 'A', 8, grid120, noCountdown, 6.1),
+      ('60 秒的视频，58.5 秒设 A', 'A', 60, grid120, noCountdown, 58.5),
+      ('60 秒的视频，1.5 秒设 B', 'B', 60, grid120, noCountdown, 1.5),
+      ('正好离片头 0.5 秒设 B', 'B', 60, grid120, noCountdown, 0.5),
+      ('按拍对齐，0.6 秒设 B', 'B', 60, const BeatGrid(bpm: 40), snapBeat, 0.6),
+    ]) {
+      testWidgets('$name：不对齐，设在点的地方', (tester) async {
+        final p = await open(
+          tester,
+          duration: sec(duration),
+          grid: grid,
+          config: config,
+        );
+        await dragTo(p, at);
+        await p.tapText('设 $point');
+        await p.advance(ms(200));
+        expect(noticeOf(tester), point == 'A' ? atEnd : atStart);
+        expect((
+          p.engine.a,
+          p.engine.b,
+        ), point == 'A' ? (sec(at), null) : (null, sec(at)));
+        expect(p.position, sec(at), reason: '没有对齐，画面不动');
+      });
+    }
+
+    testWidgets('3 秒的视频，边播边设 B：接着播，再设 A 就循环这一段', (tester) async {
+      final p = await open(tester, duration: sec(3));
+      await playTo(p, 2.5);
+      await p.tapText('设 B');
+      expect(noticeOf(tester), atStart);
+      expect(p.engine.phase, PracticePhase.playing);
+      final b = p.engine.b!;
+      expect(b.inMilliseconds, inInclusiveRange(2400, 2600));
+      await pressPlay(p);
+      await dragTo(p, 0.3);
+      await p.tapText('设 A');
+      expect((p.engine.a, p.engine.b), (Duration.zero, b));
+      await playTo(p, 1, loop: 2);
+    });
+
+    testWidgets('没有对齐，提示条上还有“撤销”：照样说，按钮留着', (tester) async {
+      final p = await open(tester, a: 8, b: 16);
+      await p.tapTooltip('清除 A、B 点');
+      await dragTo(p, 1.5);
+      await p.tapText('设 B');
+      expect((p.engine.a, p.engine.b), (null, sec(1.5)));
+      expect(noticeOf(tester), atStart);
+      await p.tap(undoButton);
+      await p.advance(ms(200));
+      expectRange(p, 8, 16);
+    });
+
+    // A、B 都有时，贴着片头、片尾照原来的规则：重新选一段、交换、拉到 0.5 秒。
+    for (final (name, grid, a, b, point, at, then) in [
+      ('没有网格，在片尾重设 A', null, 8, 16, 'A', 59.9, (59.9, null)),
+      ('有网格，在片尾重设 A', grid120, 8, 16, 'A', 59.9, (60, null)),
+      ('B 就在片尾，在它前面一点重设 A', null, 8, 60, 'A', 59.8, (59.5, 60)),
+      ('没有网格，在片头重设 B', null, 8, 16, 'B', 0.2, (0.2, 8)),
+      ('有网格，在片头重设 B', grid120, 8, 16, 'B', 0.2, (0, 8)),
+      ('A 就在片头，在它后面一点重设 B', null, 0, 8, 'B', 0.2, (0, 0.5)),
+    ]) {
+      testWidgets('A、B 都有，$name：规则不变', (tester) async {
+        final p = await open(tester, a: a, b: b, grid: grid);
+        await dragTo(p, at);
+        await p.tap(find.textContaining('$point 0:'));
+        await p.advance(ms(200));
+        expect(noticeOf(tester), isNot(anyOf(isNull, nearEnd, nearStart)));
+        expect(
+          (p.engine.a, p.engine.b),
+          (sec(then.$1), then.$2 == null ? null : sec(then.$2!)),
+        );
+        expect(undoButton, findsOneWidget);
+      });
+    }
 
     testWidgets('已经有一个 A，在片尾再设 A：原来的 A 不变', (tester) async {
       final p = await open(tester, a: 8, grid: null);
