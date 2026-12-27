@@ -407,6 +407,55 @@ void main() {
       await playTo(p, 1, loop: 2);
     });
 
+    // 对齐以后 A 到了片尾，照“重新选一段”的规则 B 也要去掉，就只剩片尾的 A 了。
+    for (final (name, duration, grid, setB, b, setA) in [
+      (
+        '3 秒的视频，唯一的“1”在 2.8 秒',
+        3,
+        const BeatGrid(bpm: 120, downbeat: Duration(milliseconds: 2800)),
+        2.9,
+        2.8,
+        0.1,
+      ),
+      ('8 秒的视频', 8, grid120, 7.9, 8, 6.1),
+      ('60 秒的视频', 60, grid120, 59, 60, 58.5),
+    ]) {
+      testWidgets('$name，先设 B 再设 A：A 不对齐，B 留着，能循环', (tester) async {
+        final p = await open(tester, duration: sec(duration), grid: grid);
+        await dragTo(p, setB);
+        await p.tapText('设 B');
+        expect((p.engine.a, p.engine.b), (null, sec(b)));
+        await dragTo(p, setA);
+        await p.tapText('设 A');
+        await p.advance(ms(200));
+        expectRange(p, setA, b);
+        expect(noticeOf(tester), atEnd);
+        expect(p.position, sec(setA), reason: '没有对齐，画面不动');
+        await pressPlay(p);
+        await p.advance(ms(4000));
+        expect(p.engine.loopIndex, inInclusiveRange(2, 3));
+      });
+    }
+
+    for (final (name, b, at, a, keepsB, says) in [
+      ('点的地方也贴着片尾：不设，B 留着', 60, 59.8, null, true, nearEnd),
+      ('B 在前面，点的地方也贴着片尾：同样', 16, 59.9, null, true, nearEnd),
+      // 照样重新选一段，只是 A 设在点的地方。
+      ('点在 B 后面', 56, 58.5, 58.5, false, 'A 已设好，听到结尾再点设 B'),
+      ('点在 B 前面不到 0.5 秒', 59.4, 59.2, 59.2, false, 'A 已设好，听到结尾再点设 B'),
+    ]) {
+      testWidgets('只有 B，设 A 对齐到了片尾，$name', (tester) async {
+        final p = await open(tester, b: b);
+        await dragTo(p, at);
+        await p.tapText('设 A');
+        await p.advance(ms(200));
+        expect(noticeOf(tester), says);
+        expect(p.engine.a, a == null ? null : sec(a));
+        expect(p.engine.b, keepsB ? sec(b) : null);
+        expect(p.position, sec(at));
+      });
+    }
+
     testWidgets('没有对齐，提示条上还有“撤销”：照样说，按钮留着', (tester) async {
       final p = await open(tester, a: 8, b: 16);
       await p.tapTooltip('清除 A、B 点');

@@ -485,10 +485,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (pushed) {
       snap = nextSnapPoint(grid!, a + minGap, mode, engine.player.duration);
     }
-    // 只有这一个点、又贴着片尾（A）或片头（B）：这一段短得练不了，点播放会在原地不停地跳。
-    bool tooShort(Duration t) => target == _NudgeTarget.a
-        ? b == null && engine.player.duration - t < minGap
-        : a == null && t < minGap;
+    // 只剩这一个点：另一个没设，或者只有 B、A 又对齐到了片尾，照下面的规则 B 要去掉。
+    final alone = target == _NudgeTarget.a
+        ? b == null || (a == null && snap != null)
+        : a == null;
+    // 又贴着片尾（A）或片头（B）：这一段短得练不了，点播放会在原地不停地跳。
+    bool tooShort(Duration t) =>
+        alone &&
+        (target == _NudgeTarget.a ? engine.player.duration - t : t) < minGap;
     // 是对齐才贴过去的，点的地方离那一头不近：不对齐，用实际位置。很短的视频里除了片头可能
     // 没有别的"1"，照"往后一点再设"做也还是设不上（BUG-06 2.2）。
     final unsnapped = snap != null && tooShort(snap.time) && !tooShort(here);
@@ -506,7 +510,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final reselect =
         target == _NudgeTarget.a &&
         b != null &&
-        (snap != null ? b - t < minGap : a != null && t >= b);
+        (snap != null || unsnapped ? b - t < minGap : a != null && t >= b);
     if (reselect) {
       engine.setRange(t, null);
     } else if (target == _NudgeTarget.a) {
