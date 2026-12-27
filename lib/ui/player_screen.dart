@@ -439,17 +439,35 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 设 A/B 点：有节拍网格时按设置对齐到"1"或拍子，并提示对齐到了哪里（2.2）。
   void _setPoint(PracticeEngine engine, _NudgeTarget target) {
     final before = _segmentNow(engine);
-    var t = engine.position.value;
+    final here = engine.position.value;
     final grid = _beat.grid;
-    final snap = grid == null
+    final mode = engine.config.snapMode;
+    var snap = grid == null
         ? null
-        : snapPoint(grid, t, engine.config.snapMode, engine.player.duration);
-    if (snap != null) t = snap.time;
-    // 在 B 或 B 之后设 A：开始选新的一段，旧的 B 不要了（BUG-06 2.2）。照旧交换的话，
-    // 得到的是一段没想要的。
+        : snapPoint(grid, here, mode, engine.player.duration);
+    // 对齐以后 A、B 至少要隔这么远，不然引擎会拉成 0.5 秒，B 就不在拍子上了。
+    // 存下的 A 是整毫秒，按拍对齐、一拍正好 0.5 秒时留 1 毫秒余量。
+    final minGap = kMinSegment - const Duration(milliseconds: 1);
+    final a = engine.a;
     final b = engine.b;
+    // B 对齐到了 A 的同一个"1"上（或者 A 前面，可点的地方在 A 后面）：改用 A 后面的
+    // 下一个对齐点，没有了就用实际位置（BUG-06 2.2）。明确点在 A 前面另一个"1"上的照旧交换。
+    final pushed =
+        target == _NudgeTarget.b &&
+        snap != null &&
+        a != null &&
+        snap.time - a < minGap &&
+        (here >= a || a - snap.time < minGap);
+    if (pushed) {
+      snap = nextSnapPoint(grid!, a + minGap, mode, engine.player.duration);
+    }
+    final t = snap?.time ?? here;
+    // 在 B 或 B 之后设 A：开始选新的一段，旧的 B 不要了（BUG-06 2.2）。照旧交换的话，
+    // 得到的是一段没想要的。对齐以后离 B 不到 0.5 秒的也算。
     final reselect =
-        target == _NudgeTarget.a && engine.a != null && b != null && t >= b;
+        target == _NudgeTarget.a &&
+        b != null &&
+        (snap != null ? b - t < minGap : a != null && t >= b);
     if (reselect) {
       engine.setRange(t, null);
     } else if (target == _NudgeTarget.a) {
@@ -464,15 +482,26 @@ class _PlayerScreenState extends State<PlayerScreen>
       before,
       reselect
           ? 'A 已设好，听到结尾再点设 B'
+          : pushed
+          ? _pushedMessage(engine, aligned: snap != null)
           : snap != null
           ? snapMessage(snap, grid!)
           : null,
+      always: pushed,
     );
     // 没在播放时跳到对齐后的位置，能看到那一帧。
     if (snap != null && engine.phase != PracticePhase.playing) {
       _mover.reset();
       engine.seek(t);
     }
+  }
+
+  /// B 没有设在最近的对齐点上时，说清楚设到了哪里、现在是哪一段。
+  String _pushedMessage(PracticeEngine engine, {required bool aligned}) {
+    final range = segmentLabel(engine.a!, engine.b!, _beat.grid);
+    if (aligned) return 'B 离 A 太近，改到了后面：$range';
+    final what = engine.config.snapMode == SnapMode.one ? '"1"' : '拍子';
+    return '后面没有$what了，B 没有对齐：$range';
   }
 
   /// 主播放键。从头开始练时，分解练习用不了就说明原因（第 4 节）。
@@ -773,12 +802,14 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 做完 [action] 说一句 [message]；原来的 A、B 没了就带上“撤销”。
   ///
   /// 能撤销的只有提示条上这个按钮，记录跟着它走：到时间、被别的提示换掉，就都没了。
+  /// [always]：上一次的还能撤销时也要说，按钮跟着换到这一句上。
   void _toastUndoable(
     PracticeEngine engine,
     UndoableAction action,
     SegmentUndo before,
-    String? message,
-  ) {
+    String? message, {
+    bool always = false,
+  }) {
     final a = engine.a;
     final b = engine.b;
     final key = _videoKey;
@@ -792,9 +823,14 @@ class _PlayerScreenState extends State<PlayerScreen>
         actionLabel: _kUndo,
         onAction: () => _undoSegment(slot),
       );
-    } else if (message != null && _notice.current?.actionLabel != _kUndo) {
-      // 上一次的还能撤销时不说这句：顶掉那个按钮，原来的 A、B 就找不回来了。
-      _toast(message);
+    } else if (message != null) {
+      final shown = _notice.current;
+      if (shown?.actionLabel != _kUndo) {
+        _toast(message);
+      } else if (always) {
+        _toast(message, actionLabel: _kUndo, onAction: shown!.onAction);
+      }
+      // 上一次的还能撤销时，别的话不说：顶掉那个按钮，原来的 A、B 就找不回来了。
     }
   }
 
