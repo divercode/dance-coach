@@ -1,8 +1,9 @@
 // FEAT-08 接到播放页以后审查出来的问题：分解练习到头、快要藏控件时按停、上一下还没做完又按、
-// 倒计时里按“进”。跑真正的 PlayerScreen。
+// 倒计时里按“进”、第一次的提示刚出来就被换掉。跑真正的 PlayerScreen。
 
 import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
+import 'package:dance_coach/remote/remote_keys.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -371,5 +372,64 @@ void main() {
     await r.press(_next);
     expect(r.flash, '进一个八拍');
     await p.advance(ms(300));
+  });
+
+  group('第一次的提示没显示完就没了', () {
+    testWidgets('又按了一下下一个，被换段的提示换掉：等它消失再说一次', (tester) async {
+      final r = await openRemote(tester, a: 8, b: 12, hintShown: false);
+      final p = r.p;
+      await r.press(_next);
+      expect(noticeOf(tester), '第 4 个八拍');
+      await p.advanceUntil(() => noticeOf(tester) == remoteFirstHint);
+      await r.press(_next); // 只显示了 1 秒
+      expect(noticeOf(tester), '第 5 个八拍');
+      await p.advanceUntil(
+        () => noticeOf(tester) == remoteFirstHint,
+        timeout: ms(4200),
+      );
+      await p.advance(ms(3900));
+      expect(noticeOf(tester), remoteFirstHint);
+      await p.advance(ms(200));
+      expect(noticeOf(tester), isNull);
+      for (var i = 0; i < 2; i++) {
+        await r.press(_next);
+        await p.advance(ms(5000));
+        expect(noticeOf(tester), isNull, reason: '说完整了就不再说');
+      }
+    });
+
+    testWidgets('要倒计时，提示收起来了：开始练了再说', (tester) async {
+      final r = await openRemote(
+        tester,
+        a: 8,
+        b: 12,
+        config: countdown3,
+        hintShown: false,
+      );
+      final p = r.p;
+      await r.press(_next);
+      await p.advanceUntil(() => noticeOf(tester) == remoteFirstHint);
+      await r.press(_enter);
+      expect(noticeOf(tester), isNull);
+      await p.advanceUntil(() {
+        if (p.engine.phase == PracticePhase.playing) return true;
+        expect(noticeOf(tester), isNull);
+        return false;
+      });
+      await p.advance(ms(40));
+      expect(noticeOf(tester), remoteFirstHint);
+    });
+
+    testWidgets('显示了 3 秒多才被换掉：看过了，不再说', (tester) async {
+      final r = await openRemote(tester, a: 8, b: 12, hintShown: false);
+      final p = r.p;
+      await r.press(_next);
+      await p.advanceUntil(() => noticeOf(tester) == remoteFirstHint);
+      await p.advance(ms(2300));
+      await r.press(_next); // 再过 1 秒
+      expect(noticeOf(tester), '第 5 个八拍');
+      await p.advance(ms(6000));
+      expect(noticeOf(tester), isNull);
+    });
   });
 }

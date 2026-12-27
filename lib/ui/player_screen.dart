@@ -221,6 +221,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 第一次收到遥控器的按键了，“遥控器已连上”还没说，见 [_maybeRemoteHint]。
   bool _remoteHintDue = false;
 
+  /// 正显示着的“遥控器已连上”和它出来的时刻。没显示够就没了，还要再说一次。
+  (Notice?, Duration)? _remoteHintShown;
+
   /// 全屏的控件是遥控器按了暂停才出来的，没有用手碰过。
   bool _chromeByRemote = false;
 
@@ -887,7 +890,14 @@ class _PlayerScreenState extends State<PlayerScreen>
   ///
   /// 等画面空下来再说：别的提示（声音载入失败、撤销……）更要紧，不能顶掉；动作名、
   /// 倒计时和休息的大数字正显示着时，小屏上会叠在一起。这几样没了都会再来问一次。
+  ///
+  /// 刚出来就被下一次按键的提示换掉、被倒计时收起来，人还没看清，等画面空了再说一次。
   void _maybeRemoteHint() {
+    if (_remoteHintShown case (final hint, final since)
+        when !identical(_notice.current, hint)) {
+      _remoteHintShown = null;
+      _remoteHintDue = _clock.elapsed - since < const Duration(seconds: 3);
+    }
     if (!_remoteHintDue) return;
     // 收起一条提示后往往马上接着出下一条，等手头的事做完再看。
     scheduleMicrotask(() {
@@ -902,6 +912,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
       _remoteHintDue = false;
       _toast(remoteFirstHint);
+      _remoteHintShown = (_notice.current, _clock.elapsed);
     });
   }
 
