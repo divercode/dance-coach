@@ -528,7 +528,7 @@ void main() {
     });
   });
 
-  // ------------------------------------------------------------ 审查意见、产品决定 5
+  // ------------------------------------------------------------ 审查意见、产品决定 3、5
 
   /// 按下以后听到的（[skip] 是按下前已经念出去的个数）：视频回到"1"时正好念一次，
   /// 差不到 15ms，后面每一拍也都正好念一次。
@@ -702,12 +702,7 @@ void main() {
     for (final (name, b, length, config) in [
       ('一直循环', 12, 61, off),
       ('重复 4 遍', 12, 15, off.copyWith(repeatCount: 4)),
-      (
-        '分解练习',
-        20,
-        45,
-        off.copyWith(drillMode: DrillMode.each, repeatCount: 2),
-      ),
+      ('分解练习', 20, 45, off.copyWith(drillMode: DrillMode.each, repeatCount: 2)),
     ]) {
       test('$name：每一拍都只念一次', () {
         for (final command in [0, 5, 10, 15, 20, 45]) {
@@ -731,8 +726,7 @@ void main() {
                 if (config == off) {
                   expect(s.engine.loopIndex, greaterThanOrEqualTo(15));
                 }
-                final reason =
-                    '命令 $command 毫秒、每帧 $frame 毫秒、提前量 $leadMs';
+                final reason = '命令 $command 毫秒、每帧 $frame 毫秒、提前量 $leadMs';
                 final ones = s.heard.where((h) => h.$2 == 1).toList();
                 for (var i = 1; i < ones.length; i++) {
                   expect(
@@ -804,5 +798,26 @@ void main() {
       expect(s.player.pos, greaterThan(sec(20)));
       expect(s.player.seekCalls.map((c) => c.$2), [sec(12), sec(20)]);
     });
+  });
+
+  group('关掉渐进加速，速度马上回到设置里的', () {
+    for (final playing in [true, false]) {
+      test(playing ? '播放中关' : '停下以后关', () async {
+        final h = Harness(config: off.copyWith(trainerEnabled: true));
+        h.engine.setRange(sec(4), sec(8));
+        await h.engine.togglePlay();
+        await h.run(sec(1));
+        expect(h.engine.currentSpeed, 0.6);
+        // 改别的设置，速度不动
+        await h.engine.updateConfig(h.engine.config.copyWith(restSeconds: 3));
+        expect(h.engine.currentSpeed, 0.6);
+        if (!playing) await h.engine.stop();
+        await h.engine.updateConfig(
+          h.engine.config.copyWith(trainerEnabled: false),
+        );
+        expect(h.engine.currentSpeed, 1.0);
+        expect(h.player.speed, 1.0);
+      });
+    }
   });
 }

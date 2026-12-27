@@ -1050,10 +1050,12 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   });
 
-  /// 更新练习设置。速度变化立即生效；渐进加速在下一遍开始时接管速度。
+  /// 更新练习设置。速度变化立即生效；渐进加速在下一遍开始时接管速度，关掉就马上回到设置的速度。
   Future<void> updateConfig(PracticeConfig next) => _serial(() async {
     _cancelJump();
-    final speedChanged = next.speed != _config.speed;
+    final speedChanged =
+        next.speed != _config.speed ||
+        (_config.trainerEnabled && !next.trainerEnabled);
     if (next.drillMode != _config.drillMode) _resetDrill();
     _config = next;
     if (speedChanged) await _applySpeed(next.speed);

@@ -862,6 +862,38 @@ void main() {
       });
     }
 
+    testWidgets('载入渐进加速的段落，练起来再撤销：速度也回到原来的', (tester) async {
+      final p = await open(
+        tester,
+        a: 8,
+        b: 12,
+        config: noCountdown.copyWith(trainerEnabled: true),
+      );
+      await p.tapTooltip('保存当前段落');
+      await p.advance(ms(100));
+      await p.tapText('保存');
+      await p.advance(ms(300));
+      p.engine.updateConfig(noCountdown);
+      await p.advance(ms(100));
+      expect(find.text('1.00×'), findsOneWidget);
+
+      await p.tapTooltip('段落');
+      await p.advance(ms(500));
+      await p.tapText('段落 1');
+      await p.advance(ms(500));
+      await pressPlay(p);
+      await p.advance(ms(300));
+      expect(find.text('0.60×'), findsOneWidget);
+      await undo(p, 8, 12);
+      expect(find.text('1.00×'), findsOneWidget);
+      await p.tapTooltip('慢一点');
+      await p.advance(ms(100));
+      expect(p.engine.config.speed, 0.95);
+      await pressPlay(p);
+      await p.advance(ms(300));
+      expect(find.text('0.95×'), findsOneWidget);
+    });
+
     testWidgets('8 秒后按钮就没了', (tester) async {
       final p = await open(tester, a: 8, b: 16);
       await p.tapTooltip('清除 A、B 点');
@@ -1016,6 +1048,23 @@ void main() {
       expect(p.engine.phase, PracticePhase.playing);
       expect(p.engine.loopIndex, 1);
       expect(p.player.seeks.length, seeks);
+    });
+
+    testWidgets('设置里关掉渐进加速：速度马上回到设置里的', (tester) async {
+      final p = await open(
+        tester,
+        a: 8,
+        b: 12,
+        config: noCountdown.copyWith(trainerEnabled: true),
+      );
+      await playTo(p, 9);
+      await pressPlay(p);
+      await p.advance(ms(100));
+      expect(find.text('0.60×'), findsOneWidget);
+      await openSettings(p);
+      await tapInSheet(p, find.text('每练几遍自动加速'));
+      await closeSheet(p);
+      expect(find.text('1.00×'), findsOneWidget);
     });
 
     testWidgets('原来不在拍子上的，不动', (tester) async {
