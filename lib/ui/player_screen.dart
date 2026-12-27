@@ -1944,7 +1944,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
-  Future<void> _showSettings() async {
+  /// 打开练习设置。[toTrainer]：直接停在“渐进加速”那一组（BUG-06 2.7）。
+  Future<void> _showSettings({bool toTrainer = false}) async {
     final engine = _engine;
     if (engine == null) return;
     _settingsGrid = _beat.grid;
@@ -1964,6 +1965,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             click: _click,
             bigBoard: _bigBoard,
             remote: _remote,
+            toTrainer: toTrainer,
             onStartTapAlong: () {
               Navigator.pop(context);
               _startTapAlong();
@@ -2243,7 +2245,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     void explainTrainer() => _toast(
       trainerSummary(engine.config),
       actionLabel: '去设置',
-      onAction: _showSettings,
+      onAction: () => _showSettings(toTrainer: true),
     );
 
     final top = Container(
@@ -2454,7 +2456,11 @@ class _PlayerScreenState extends State<PlayerScreen>
         child: Stack(
           fit: StackFit.expand,
           children: [
-            _videoSurface(controller, onTap: () => _onFullscreenTap(engine)),
+            _videoSurface(
+              engine,
+              controller,
+              onTap: () => _onFullscreenTap(engine),
+            ),
             ..._phaseOverlays(engine, skin),
             Positioned.fill(child: _fullscreenBoard(engine, controller, board)),
             IgnorePointer(
@@ -2708,7 +2714,11 @@ class _PlayerScreenState extends State<PlayerScreen>
       child: Stack(
         fit: StackFit.expand,
         children: [
-          _videoSurface(controller, onTap: () => _onPlayPressed(engine)),
+          _videoSurface(
+            engine,
+            controller,
+            onTap: () => _onPlayPressed(engine),
+          ),
           ..._phaseOverlays(engine, skin),
           Positioned(
             top: 8,
@@ -2811,6 +2821,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 视频画面：可双指缩放，带镜像。
   Widget _videoSurface(
+    PracticeEngine engine,
     VideoPlayerController controller, {
     required VoidCallback onTap,
   }) {
@@ -2823,15 +2834,20 @@ class _PlayerScreenState extends State<PlayerScreen>
           transformationController: _zoom,
           minScale: 1,
           maxScale: kMaxViewScale,
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: onTap,
-            child: Center(
-              child: AspectRatio(
-                aspectRatio: aspect > 0 ? aspect : 16 / 9,
-                child: Transform.flip(
-                  flipX: _mirrored,
-                  child: VideoPlayer(controller, key: _videoViewKey),
+          // 读屏念出点一下会怎样，和播放键同一套字（FEAT-06 2.2）。
+          child: Semantics(
+            container: true,
+            label: _playIcon(engine.phase).$2,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: onTap,
+              child: Center(
+                child: AspectRatio(
+                  aspectRatio: aspect > 0 ? aspect : 16 / 9,
+                  child: Transform.flip(
+                    flipX: _mirrored,
+                    child: VideoPlayer(controller, key: _videoViewKey),
+                  ),
                 ),
               ),
             ),
@@ -3248,16 +3264,15 @@ class _PlayerScreenState extends State<PlayerScreen>
         ),
         SizedBox(
           width: 76,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                formatSpeed(speed),
-                style: theme.textTheme.titleLarge?.copyWith(
-                  fontWeight: FontWeight.w800,
-                ),
+          // 字体放大时缩小，不把“×”折到下一行（BUG-06 2.11）。
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(
+              formatSpeed(speed),
+              style: theme.textTheme.titleLarge?.copyWith(
+                fontWeight: FontWeight.w800,
               ),
-            ],
+            ),
           ),
         ),
         IconButton.filledTonal(
@@ -3272,7 +3287,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         if (trainer)
           Expanded(
             child: TextButton(
-              onPressed: _showSettings,
+              onPressed: () => _showSettings(toTrainer: true),
               style: TextButton.styleFrom(
                 padding: const EdgeInsets.symmetric(horizontal: 8),
                 alignment: Alignment.centerLeft,
