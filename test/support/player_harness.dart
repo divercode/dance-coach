@@ -180,6 +180,9 @@ class PlayerHarness {
   /// 发给原生端 `dance_coach/native` 的调用。
   final List<MethodCall> nativeCalls = [];
 
+  /// 系统说声音从哪里出，见 [AudioOutput]。
+  String audioOutput = AudioOutput.speaker;
+
   /// 发给系统的调用（全屏时的系统栏、屏幕方向，震动等）。
   final List<MethodCall> systemCalls = [];
 
@@ -365,7 +368,7 @@ class PlayerHarness {
         case 'frameRate':
           return fps;
         case 'audioOutput':
-          return AudioOutput.speaker;
+          return audioOutput;
         case 'clickLoad':
           return {'ok': true, 'engine': (call.arguments as Map)['mode']};
         case 'clickPlay':

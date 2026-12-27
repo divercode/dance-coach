@@ -3,6 +3,7 @@
 import 'dart:typed_data';
 
 import 'package:dance_coach/beat/beat_grid.dart';
+import 'package:dance_coach/beat/start_latency.dart';
 import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
 import 'package:dance_coach/skin/skin_widgets.dart';
@@ -23,6 +24,19 @@ const countdown3 = PracticeConfig(countdownSeconds: 3);
 /// 校准提示会顶掉别的提示，当作已经提示过。
 const quiet = MetronomeSettings(promptedOutputs: {'speaker'});
 const ticking = MetronomeSettings(enabled: true, promptedOutputs: {'speaker'});
+
+/// 开着节拍器，连着蓝牙耳机，声音提前量是 [leadMs]（用 [useBluetooth] 连上）。
+MetronomeSettings bluetoothTicking(int leadMs) => MetronomeSettings(
+  enabled: true,
+  promptedOutputs: const {'speaker', 'bluetooth'},
+  outputLeads: {'pool:bluetooth': leadMs},
+);
+
+/// 连上蓝牙耳机。
+void useBluetooth(PlayerHarness p) {
+  p.audioOutput = AudioOutput.bluetooth;
+  StartLatencyTracker.instance.setOutput(AudioOutput.bluetooth);
+}
 
 /// 真机上一个命令大约要这么久才做完。
 const slow = Duration(milliseconds: 45);

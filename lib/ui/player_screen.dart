@@ -172,6 +172,15 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 退、进、换段、重来的命令还有几个没做完，见 [_jump]。
   int _jumps = 0;
 
+  /// 刚要求引擎做、还没做完的事，做完了是 null。命令要过一会儿才做完（声音要提前时，起播前
+  /// 还得多等），这期间引擎报的状态、位置都是旧的，紧接着再点别的按钮照这个算（FEAT-07 4.6）。
+  /// practicing：做完以后是不是在练；waiting：是不是先倒计时、休息；from：从哪里开始，
+  /// null 是位置不变。
+  ({bool practicing, bool waiting, Duration? from})? _asked;
+
+  /// 上面这些还有几件没做完。
+  int _asks = 0;
+
   /// 上一次换段（或“练这个八拍”、改网格后对齐）的结果，接着换时用。
   SegmentRange? _lastRange;
 
@@ -510,13 +519,11 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 主播放键。从头开始练时，分解练习用不了就说明原因（第 4 节）。
   void _onPlayPressed(PracticeEngine engine) {
     final starting =
-        engine.phase == PracticePhase.idle ||
-        engine.phase == PracticePhase.finished;
+        _asked?.practicing != true && // 刚点过、还没开始：这一下是停下
+        (engine.phase == PracticePhase.idle ||
+            engine.phase == PracticePhase.finished);
     // 旧的提示先收起来，留下的就是这一下点出来的说明，开始倒计时时不收它（见 [_onEngineChanged]）。
-    final counting =
-        starting &&
-        engine.practiceMode &&
-        engine.config.countdownType != CountdownType.off;
+    final counting = starting && _startsWithCountdown(engine);
     if (counting) _notice.hidePlain();
     if (starting &&
         engine.practiceMode &&
@@ -533,7 +540,12 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
     }
     if (counting) _startNote = _notice.current;
-    engine.togglePlay();
+    _ask(
+      engine.togglePlay(),
+      practicing: !_willPractice,
+      waiting: counting,
+      from: starting && engine.practiceMode ? engine.startPoint : _asked?.from,
+    );
   }
 
   /// 分解练习的进度："第 2/4 步 · 1～2 八拍 · 第 1/3 遍"（2.5）。
@@ -578,46 +590,85 @@ class _PlayerScreenState extends State<PlayerScreen>
   ///
   /// 命令要过一会儿才做完，这期间引擎报的还是旧位置、旧计划，节拍器照着排会多念一声，
   /// 所以先把排好的都清掉，做完之前 [_onFrame] 不排新的。
-  void _jump(Future<void> Function() command) {
+  ///
+  /// 其余的参数见 [_asked]。
+  void _jump(
+    Future<void> Function() command, {
+    required bool practicing,
+    bool waiting = false,
+    Duration? from,
+  }) {
     _metro.jumped();
+    _cancelCountdown();
     _jumps++;
-    command().whenComplete(() => _jumps--);
+    _ask(
+      command().whenComplete(() => _jumps--),
+      practicing: practicing,
+      waiting: waiting,
+      from: from,
+    );
   }
+
+  /// 记下刚要求引擎做的 [command]，见 [_asked]。
+  void _ask(
+    Future<void> command, {
+    required bool practicing,
+    bool waiting = false,
+    Duration? from,
+  }) {
+    _asks++;
+    _asked = (practicing: practicing, waiting: waiting, from: from);
+    command.whenComplete(() {
+      if (--_asks == 0) _asked = null;
+    });
+  }
+
+  /// 点过的都做完以后，是不是在练。
+  bool get _willPractice => _asked?.practicing ?? _practicing;
+
+  /// 点过的都做完以后，视频在哪里。
+  Duration _positionAfter(PracticeEngine engine) =>
+      _asked?.from ?? engine.positionNow;
+
+  /// 从头开始练要先倒计时。
+  bool _startsWithCountdown(PracticeEngine engine) =>
+      engine.practiceMode && engine.config.countdownType != CountdownType.off;
 
   /// 从 A 点重新开始练，遍数从 1 算；不在练习模式时从头播放。
   void _restart(PracticeEngine engine) {
     _mover.reset();
-    final waiting =
-        engine.phase == PracticePhase.countdown ||
-        engine.phase == PracticePhase.resting;
-    _jump(() {
-      if (waiting) {
-        // 倒计时、休息快完时视频可能已经提前起播了，先停好，不然重来以后视频会停着不走。
-        engine.stop();
-      } else {
-        // 快到 B 点时引擎已经排好了跳回，重来时不会取消，节拍器会照着那个旧的时刻等，漏念第一拍。
-        // 换练习设置会取消；这里设置没变，只是借它取消。
-        engine.updateConfig(engine.config);
-      }
-      return engine.restart();
-    });
+    _jump(
+      engine.restart,
+      practicing: true,
+      waiting: _startsWithCountdown(engine),
+      from: engine.practiceMode ? engine.startPoint : Duration.zero,
+    );
   }
 
   /// 退（−1）、进（+1）一个八拍；没有网格是 3 秒。
   void _moveEight(int direction) {
     final engine = _engine;
     if (engine == null) return;
-    if (engine.phase == PracticePhase.countdown ||
-        engine.phase == PracticePhase.resting) {
+    final asked = _asked;
+    if (asked?.waiting ??
+        (engine.phase == PracticePhase.countdown ||
+            engine.phase == PracticePhase.resting)) {
       // 人还没开始跳：退是这一遍重新等一次，进没有意义。
-      if (direction < 0) _jump(engine.rewait);
+      if (direction < 0) {
+        _jump(
+          engine.rewait,
+          practicing: true,
+          waiting: true,
+          from: asked?.from,
+        );
+      }
       return;
     }
     if (engine.startSerial != _moverSerial) _mover.reset();
     _moverSerial = engine.startSerial;
     final now = _clock.elapsed;
     final target = _mover.move(
-      position: engine.positionNow,
+      position: _positionAfter(engine),
       direction: direction,
       duration: engine.player.duration,
       now: now,
@@ -628,7 +679,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast(kNoMoreRoomText);
       return;
     }
-    _jump(() => engine.seek(target));
+    _jump(() => engine.seek(target), practicing: _willPractice, from: target);
     if (engine.phase != PracticePhase.playing) return;
     // 跳过去的第一拍马上就到，等视频走起来再排就晚了。
     _metro.prime(
@@ -663,7 +714,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast(direction < 0 ? kFirstSegmentText : kLastSegmentText);
       return;
     }
-    if (_practicing) {
+    if (_willPractice) {
       _setSegment(engine, r);
       _restart(engine);
     } else {
@@ -671,7 +722,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 不用 loadSegment：它排队以后才换 A、B，连着点时下一次读到的还是旧的。
       engine.stop();
       _setSegment(engine, r);
-      engine.seek(r.a);
+      _ask(engine.seek(r.a), practicing: false, from: r.a);
       setState(() => _parked = true);
     }
     _toast(r.label);
@@ -691,7 +742,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final before = _segmentNow(engine);
     final r = eightAt(
       grid,
-      engine.positionNow,
+      _positionAfter(engine),
       engine.player.duration,
       loop: _loopBounds(engine),
     );
@@ -701,8 +752,18 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   void _jumpStep(PracticeEngine engine, int direction) {
+    final index = engine.drillStepIndex + direction;
+    if (index < 0 && _asked == null) return; // 已经是第一步，引擎什么都不会做
     _mover.reset();
-    engine.jumpStep(direction);
+    // 最后一步点“下一步”是练完了。
+    final practicing =
+        (_willPractice || engine.waitingNextStep) &&
+        index < engine.drillPlan.length;
+    _jump(
+      () => engine.jumpStep(direction),
+      practicing: practicing,
+      waiting: practicing && _startsWithCountdown(engine),
+    );
   }
 
   /// 拖时间轴。
@@ -853,11 +914,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     final old = slot.take(_videoKey);
     if (engine == null || old == null) return;
     _mover.reset();
-    engine.stop();
+    var last = engine.stop();
     engine.setRange(old.a, old.b);
     engine.setLoopEnabled(old.loopEnabled);
-    if (old.config case final config?) engine.updateConfig(config);
-    if (old.a case final a?) engine.seek(a);
+    if (old.config case final config?) last = engine.updateConfig(config);
+    if (old.a case final a?) last = engine.seek(a);
+    _ask(last, practicing: false, from: old.a);
     setState(() => _parked = true);
   }
 
@@ -1106,6 +1168,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 第一拍按那个时刻排；起播延迟够长时就不用再等。
   Duration _preRoll(Duration from, double speed, int serial, Duration latency) {
     if (!_beat.active) return Duration.zero;
+    if (_asks > 1) return Duration.zero; // 又点了别的，这一次马上作废：不等，也不念
     final leadMs = _leadMs;
     final d = _metro.startDelay(
       grid: _beat.grid,

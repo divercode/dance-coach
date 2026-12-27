@@ -58,6 +58,110 @@ void main() {
       });
     }
 
+    // 点了一下，命令还没做完又点一下：前一下作废，“一”不念两声。
+    for (final (name, first) in [
+      ('停着点播放', pressPlay),
+      ('播放中换段', (PlayerHarness p) => p.tapText('下一段')),
+    ]) {
+      for (final (what, second) in [
+        ('下一段', (PlayerHarness p) => p.tapText('下一段')),
+        ('练这个八拍', (PlayerHarness p) => p.tapText('练这个八拍')),
+        if (name == '播放中换段') ...[
+          ('退', (PlayerHarness p) => p.tapTooltip('退一个八拍')),
+          ('进', (PlayerHarness p) => p.tapTooltip('进一个八拍')),
+        ],
+      ]) {
+        testWidgets('$name，马上又点$what', (tester) async {
+          for (final gap in [0, 40, 80]) {
+            final ear = await listen(tester, b: 16);
+            final p = ear.p;
+            if (first != pressPlay) await playTo(p, 9.3);
+            await ear.check((p) async {
+              await first(p);
+              await p.advance(ms(gap));
+              await second(p);
+            }, reason: '$name，隔 $gap 毫秒点$what');
+            await tester.pumpWidget(const SizedBox());
+            await p.advance(ms(300));
+          }
+        });
+      }
+    }
+
+    // 分解练习，每步一个八拍：8～12、12～16、16～20、20～24。
+    const steps = PracticeConfig(
+      countdownType: CountdownType.off,
+      drillMode: DrillMode.each,
+    );
+
+    /// 从第 2 步开始练，练起来以后等到 [ready]。
+    Future<Ear> onStep2(
+      WidgetTester tester,
+      PracticeConfig config,
+      bool Function(PracticeEngine engine) ready,
+    ) async {
+      final ear = await listen(tester, a: 8, b: 24, config: config);
+      ear.p.engine.jumpStep(1);
+      await ear.p.advance(ms(300));
+      await pressPlay(ear.p);
+      await ear.p.advanceUntil(() => ready(ear.p.engine));
+      expect(ear.p.engine.drillStepIndex, 1);
+      return ear;
+    }
+
+    for (final (name, press, index) in [
+      ('上一步', (PlayerHarness p) => p.tapTooltip('上一步'), 0),
+      ('下一步', (PlayerHarness p) => p.tapTooltip('下一步'), 2),
+    ]) {
+      testWidgets('播放中点$name', (tester) async {
+        for (final past in [0.05, 0.98, 1.6, 2.5, 3.4, 3.7, 3.95]) {
+          final ear = await onStep2(
+            tester,
+            steps,
+            (e) =>
+                e.phase == PracticePhase.playing &&
+                (e.position.value >= sec(12 + past) || e.loopIndex == 2),
+          );
+          await ear.check(press, reason: '$name，过了 $past 秒');
+          expect(ear.p.engine.drillStepIndex, index);
+          await tester.pumpWidget(const SizedBox());
+          await ear.p.advance(ms(300));
+        }
+      });
+
+      for (final (what, config, phase, whole) in [
+        (
+          '倒计时',
+          steps.copyWith(
+            countdownType: CountdownType.seconds,
+            countdownSeconds: 3,
+          ),
+          PracticePhase.countdown,
+          3000,
+        ),
+        ('休息', steps.copyWith(restSeconds: 1), PracticePhase.resting, 1000),
+      ]) {
+        testWidgets('$what快结束时点$name', (tester) async {
+          for (final left in [400, 250, 150, 100, 60, 20]) {
+            final ear = await onStep2(tester, config, (e) => e.phase == phase);
+            await ear.p.advance(ms(whole - left));
+            if (ear.p.engine.phase == phase) {
+              await ear.check(
+                press,
+                reason: '$what还剩 $left 毫秒时点$name',
+                length: ms(whole + 3000), // 可能又要重新等一次
+              );
+              expect(ear.p.engine.drillStepIndex, index);
+            } else {
+              expect(left, lessThan(60)); // 掐得太准，已经开始了
+            }
+            await tester.pumpWidget(const SizedBox());
+            await ear.p.advance(ms(300));
+          }
+        });
+      }
+    }
+
     for (final (name, config, phase) in [
       ('倒计时', countdown3, PracticePhase.countdown),
       ('休息', noCountdown.copyWith(restSeconds: 1), PracticePhase.resting),

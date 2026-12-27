@@ -465,6 +465,189 @@ void main() {
     });
   });
 
+  group('AC-4 刚点的还没做完，马上又点', () {
+    /// 连着蓝牙耳机，提前量 [leadMs]：起播前要多等，命令也要过一会儿才做完，
+    /// 这期间引擎报的状态、位置都还不是刚点的那一下要的。
+    Future<PlayerHarness> openSlow(
+      WidgetTester tester, {
+      num b = 12,
+      PracticeConfig config = noCountdown,
+      int leadMs = 300,
+    }) async {
+      final p = await open(
+        tester,
+        a: 8,
+        b: b,
+        config: config,
+        duration: sec(120),
+        metronome: bluetoothTicking(leadMs),
+        latency: slow,
+      );
+      useBluetooth(p);
+      await p.advance(ms(100));
+      return p;
+    }
+
+    Future<void> close(PlayerHarness p) async {
+      await p.tester.pumpWidget(const SizedBox());
+      await p.advance(ms(500));
+    }
+
+    Future<void> next(PlayerHarness p) => p.tapText('下一个八拍');
+    final rest = noCountdown.copyWith(restSeconds: 3);
+
+    // 每一项：先到 [ready] 说的状态，点 [first]，隔一会儿再点一次“下一个八拍”。
+    for (final (name, config, ready, first, a) in [
+      ('停着点播放', noCountdown, null, pressPlay, 12),
+      ('停着点播放，要倒计时', countdown3, null, pressPlay, 12),
+      (
+        '停着点“练这个八拍”',
+        noCountdown,
+        null,
+        (PlayerHarness p) => p.tapText('练这个八拍'),
+        12,
+      ),
+      (
+        '播放中点重来',
+        noCountdown,
+        PracticePhase.playing,
+        (PlayerHarness p) => p.tapTooltip('从 A 点重来'),
+        12,
+      ),
+      ('播放中换段', noCountdown, PracticePhase.playing, next, 16),
+      ('休息中换段', rest, PracticePhase.resting, next, 16),
+      ('倒计时中换段', countdown3, PracticePhase.countdown, next, 16),
+    ]) {
+      testWidgets('$name，接着点“下一个八拍”：在新的一段里接着练', (tester) async {
+        for (final gap in [0, 40, 100, 150, 250, 400]) {
+          final p = await openSlow(tester, config: config);
+          if (ready != null) {
+            await pressPlay(p);
+            await p.advanceUntil(() => p.engine.phase == ready);
+            await p.advance(ms(1300));
+            expect(p.engine.phase, ready);
+          }
+          await first(p);
+          await p.advance(ms(gap));
+          await next(p);
+          expectRange(p, a, a + 4);
+          await p.advanceUntil(
+            () =>
+                p.engine.phase == PracticePhase.playing &&
+                p.position >= sec(a + 1),
+            timeout: sec(8),
+            reason: '隔 $gap 毫秒，没有在新的一段里练起来',
+          );
+          expect(p.position, lessThan(sec(a + 4)), reason: '隔 $gap 毫秒');
+          expect(p.engine.loopIndex, 1);
+          await close(p);
+        }
+      });
+    }
+
+    testWidgets('播放中点了暂停，接着点“下一个八拍”：停在新的 A', (tester) async {
+      for (final gap in [0, 40, 100]) {
+        final p = await openSlow(tester);
+        await playTo(p, 9.5);
+        await pressPlay(p);
+        await p.advance(ms(gap));
+        await next(p);
+        expectRange(p, 12, 16);
+        await p.advance(ms(500));
+        await expectParked(p, 12);
+        await close(p);
+      }
+    });
+
+    for (final (name, config, phase) in [
+      ('倒计时', countdown3, PracticePhase.countdown),
+      ('休息', rest, PracticePhase.resting),
+    ]) {
+      testWidgets('$name中连点两下“退”：从头等一次，不会停下来', (tester) async {
+        for (final gap in [0, 20, 60, 100, 200]) {
+          final p = await openSlow(tester, config: config);
+          await pressPlay(p);
+          await p.advanceUntil(() => p.engine.phase == phase);
+          await p.advance(ms(1300));
+          await p.tapTooltip('退一个八拍');
+          await p.advance(ms(gap));
+          await p.tapTooltip('退一个八拍');
+          await p.advance(ms(300));
+          expect(p.engine.phase, phase, reason: '隔 $gap 毫秒');
+          expect(p.position, sec(8));
+          await p.advanceUntil(
+            () => p.engine.phase == PracticePhase.playing,
+            timeout: sec(5),
+            reason: '隔 $gap 毫秒，没有练起来',
+          );
+          await close(p);
+        }
+      });
+    }
+
+    testWidgets('换段后要倒计时，马上点退、进：照样从新的 A 倒计时', (tester) async {
+      for (final side in ['退一个八拍', '进一个八拍']) {
+        for (final gap in [0, 40, 100, 200]) {
+          final p = await openSlow(tester, config: countdown3);
+          await playTo(p, 9.5);
+          await next(p);
+          await p.advance(ms(gap));
+          await p.tapTooltip(side);
+          await p.advance(ms(500));
+          expect(
+            p.engine.phase,
+            PracticePhase.countdown,
+            reason: '$side，隔 $gap 毫秒',
+          );
+          expect(p.position, sec(12));
+          expect(noticeOf(tester), isNot('这一段到头了'));
+          await close(p);
+        }
+      }
+    });
+
+    // 一段是 2 个八拍：8～16 秒换到 16～24 秒。
+    for (final (what, press, at) in [
+      ('退', (PlayerHarness p) => p.tapTooltip('退一个八拍'), 16),
+      ('进', (PlayerHarness p) => p.tapTooltip('进一个八拍'), 20),
+      ('练这个八拍', (PlayerHarness p) => p.tapText('练这个八拍'), 16),
+    ]) {
+      testWidgets('换段后马上点$what：按新的 A 算，不按旧位置', (tester) async {
+        for (final gap in [0, 40, 100, 200]) {
+          final p = await openSlow(tester, b: 16, leadMs: 450);
+          await playTo(p, 13);
+          await p.tapText('下一段');
+          await p.advance(ms(gap));
+          await press(p);
+          expectRange(p, 16, what == '练这个八拍' ? 20 : 24);
+          await p.advance(ms(700));
+          await p.advanceUntil(
+            () => p.engine.phase == PracticePhase.playing && p.player.playing,
+            timeout: sec(3),
+          );
+          expectAt(p, at, within: 900);
+          await close(p);
+        }
+      });
+    }
+
+    testWidgets('快速连点 3 下换段：马上在最后一段里练起来', (tester) async {
+      for (final gap in [80, 200]) {
+        final p = await openSlow(tester, leadMs: 450);
+        await playTo(p, 9.5);
+        for (var i = 0; i < 3; i++) {
+          if (i > 0) await p.advance(ms(gap));
+          await next(p);
+        }
+        expectRange(p, 20, 24);
+        await p.advance(ms(1200));
+        expect(p.engine.phase, PracticePhase.playing, reason: '隔 $gap 毫秒');
+        expectAt(p, 20, within: 1100);
+        await close(p);
+      }
+    });
+  });
+
   group('AC-5 停着换段', () {
     /// 换段前显示着第几遍；换完停在新的 A，不显示旧的遍数，再点播放从新的 A 练第 1 遍。
     Future<void> check(PlayerHarness p, num a) async {
