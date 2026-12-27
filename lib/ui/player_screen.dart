@@ -1042,6 +1042,12 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 引擎要说的话。练完了、节拍改了这两句不是点出来的，不顶掉“撤销”。
   /// 分解只有 1 步时没有“下一步”可点，换个说法。
   void _onEngineNotice(PracticeEngine engine, String message) {
+    if (_detectShown case (final note, final since, final say)
+        when message == kPracticeDoneText &&
+            identical(_notice.current, note) &&
+            _clock.elapsed - since < const Duration(seconds: 3)) {
+      _detectNote = say; // 识别那句刚出来就要被顶掉，人还没看清，等下再说一次（2.5）
+    }
     if (message == kPracticeDoneText || message == kGridChangedText) {
       _toastKeepUndo(message);
     } else {
@@ -1174,6 +1180,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _metro.reset();
       // 上一个视频的 A、B 不能撤销到这个视频上（FEAT-07 2.3）。
       _detectNote = null;
+      _detectShown = null;
       if (_undoShown) _notice.hide();
       _mover.reset();
       _lastRange = null;
@@ -1554,18 +1561,18 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 说识别节拍的结果，参数同 [_toast]。提示条上有“撤销”时不顶掉它，等它没了再说。
   /// “这段练完了”也一样：练着时识别完的，停下来才用，会和这句同时出来（BUG-06 2.5）。
+  /// 反过来，这句先出来的，见 [_onEngineNotice]。
   void _sayDetect(
     String message, {
     String? actionLabel,
     VoidCallback? onAction,
     bool long = false,
   }) {
-    void say() => _toast(
-      message,
-      actionLabel: actionLabel,
-      onAction: onAction,
-      long: long,
-    );
+    void say() {
+      _toast(message, actionLabel: actionLabel, onAction: onAction, long: long);
+      _detectShown = (_notice.current, _clock.elapsed, say);
+    }
+
     final wait = _undoShown || _notice.current?.message == kPracticeDoneText;
     _detectNote = wait ? say : null;
     if (_detectNote == null) say();
@@ -1573,6 +1580,9 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 识别完了还没说的那句，见 [_sayDetect]。换了视频就不说了。
   VoidCallback? _detectNote;
+
+  /// 最近说出来的识别结果：提示、什么时候说的、怎么再说一次。
+  (Notice?, Duration, VoidCallback)? _detectShown;
 
   void _maybeDetectNote() {
     if (_detectNote == null || _notice.current != null) return;

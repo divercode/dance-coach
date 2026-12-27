@@ -156,6 +156,41 @@ void main() {
       expect(noticeOf(tester), startsWith('已自动识别节拍'));
     });
 
+    testWidgets('识别那句刚出来就练完了：“这段练完了”没了再说一次', (tester) async {
+      final v = await _Undetected.open(tester, b: 10.3, repeat: 2);
+      final p = v.p;
+      await playTo(p, 10);
+      v.sound.complete(_music);
+      await v.untilHeld();
+      await v.untilSaid();
+      await practiseToEnd(p);
+      await p.advance(ms(20));
+      expect(noticeOf(tester), kPracticeDoneText);
+      await p.advance(ms(3500));
+      expect(noticeOf(tester), kPracticeDoneText);
+      await p.advance(ms(600));
+      expect(noticeOf(tester), startsWith('已自动识别节拍'));
+      await p.tapText('调整');
+      await p.advance(ms(500));
+      expect(find.byType(SettingsSheet), findsOneWidget);
+    });
+
+    testWidgets('识别那句显示够 3 秒才练完：看过了，不再说', (tester) async {
+      final v = await _Undetected.open(tester, b: 13.3, repeat: 2);
+      final p = v.p;
+      await playTo(p, 10);
+      v.sound.complete(_music);
+      await v.untilHeld();
+      await v.untilSaid();
+      await p.advance(ms(3000));
+      expect(noticeOf(tester), startsWith('已自动识别节拍'));
+      await practiseToEnd(p);
+      await p.advance(ms(20));
+      expect(noticeOf(tester), kPracticeDoneText);
+      await p.advance(ms(4100));
+      expect(noticeOf(tester), isNull);
+    });
+
     testWidgets('提示条上没有“撤销”：照常马上说', (tester) async {
       final v = await _Undetected.open(tester);
       final p = v.p;
@@ -663,7 +698,7 @@ void main() {
   });
 }
 
-/// 没识别过节拍的视频（A=8.3、B=16.2 秒，存着一个段落“副歌”）。声音由 [sound] 给，
+/// 没识别过节拍的视频（A=8.3、B=[b] 秒，存着一个段落“副歌”）。声音由 [sound] 给，
 /// 给了才识别得完；第二次识别（换了视频）当作没有声音。
 class _Undetected {
   _Undetected._(this.p, this.sound);
@@ -675,6 +710,7 @@ class _Undetected {
   static Future<_Undetected> open(
     WidgetTester tester, {
     BeatGrid? old,
+    num b = 16.2,
     int repeat = 0,
   }) async {
     final sound = Completer<Uint8List?>();
@@ -699,7 +735,7 @@ class _Undetected {
       decodeAudio: () async => asked++ == 0 ? sound.future : null,
       state: PracticeState(
         a: sec(8.3),
-        b: sec(16.2),
+        b: sec(b),
         config: noCountdown.copyWith(repeatCount: repeat),
         beatGrid: old,
         beatGridLegacy: old != null,
@@ -711,6 +747,10 @@ class _Undetected {
 
   /// 等到识别做完、结果先存着（正在练）。
   Future<void> untilHeld() => _askUntil('节拍已识别，这一遍练完（或暂停）后就能用');
+
+  /// 练到这一遍结束，识别那句刚出来。
+  Future<void> untilSaid() =>
+      p.advanceUntil(() => noticeOf(p.tester)?.startsWith('已自动识别节拍') ?? false);
 
   /// 停着时等识别做完，时间不往前走。
   Future<void> untilDone() async {
