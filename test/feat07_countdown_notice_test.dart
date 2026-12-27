@@ -280,6 +280,25 @@ void main() {
       expect(noticeOf(tester), isNotNull);
     });
 
+    testWidgets('没有按钮的提示不拦点击：盖住的按钮照样点得到', (tester) async {
+      final p = await start(tester, b: 16);
+      await pressPlay(p);
+      await p.advance(ms(700));
+      tester
+          .widget<NoticeBar>(find.byType(NoticeBar))
+          .controller
+          .show('段落太短，这一遍按整段练，把 B 点往后挪一点就能分解了');
+      await p.advance(ms(300));
+      expect(p.engine.phase, PracticePhase.countdown);
+      final change = find.byTooltip('换一个视频');
+      final at = tester
+          .getRect(noticeCard)
+          .intersect(tester.getRect(change))
+          .center;
+      expect(tester.getRect(noticeCard).contains(at), isTrue);
+      expect(p.canHit(change, at: at), isTrue);
+    });
+
     testWidgets('字多的：最多两行，按钮还在', (tester) async {
       final p = await start(tester, b: 16, size: PhoneSize.small);
       await pressPlay(p);

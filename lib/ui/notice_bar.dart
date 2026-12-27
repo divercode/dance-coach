@@ -110,7 +110,8 @@ class NoticeBar extends StatelessWidget {
   final double maxWidth;
 
   /// 倒计时、休息时挪到最上面，给大数字让地方（FEAT-07 2.3）：最多两行，长的省略，按钮还在。
-  /// 这时它盖着顶上那排按钮，点在字上不能点到看不见的按钮，所以什么都不做。
+  /// 这时它盖着顶上那排按钮。带按钮的，点在字上什么都不做，免得点偏了点到底下看不见的；
+  /// 没有按钮的照旧不拦点击（BUG-06 2.3 第 2 条）。
   final bool compact;
 
   static const double _fontSize = 14;
@@ -169,7 +170,7 @@ class NoticeBar extends StatelessWidget {
       children: [
         Positioned.fill(
           child: IgnorePointer(
-            ignoring: !compact,
+            ignoring: !compact || notice.actionLabel == null,
             child: DecoratedBox(
               decoration: BoxDecoration(
                 color: background,
