@@ -1950,12 +1950,15 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   /// 播放中连续 3 秒没有触摸就把控件藏起来；暂停、倒计时、休息时一直显示。
-  /// 进入播放、手指离开屏幕、控件点出来时都从头计时。
+  /// 进入播放、手指离开屏幕、控件点出来时都从头计时。遥控器不碰屏幕，会正好在到时间前按下
+  /// 暂停：引擎还没停下来，也不能藏。
   void _scheduleHide() {
     _hideTimer?.cancel();
     if (_engine?.phase != PracticePhase.playing || _fingers.isNotEmpty) return;
     _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted || !_fullscreen || !_chromeVisible) return;
+      final engine = _engine;
+      if (!mounted || !_fullscreen || !_chromeVisible || engine == null) return;
+      if (!_willPractice || _willWait(engine)) return;
       setState(() => _chromeVisible = false);
     });
   }

@@ -1,4 +1,4 @@
-// FEAT-08 接到播放页以后审查出来的问题：分解练习到头。跑真正的 PlayerScreen。
+// FEAT-08 接到播放页以后审查出来的问题：分解练习到头、快要藏控件时按停。跑真正的 PlayerScreen。
 
 import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
@@ -227,5 +227,42 @@ void main() {
         }
       });
     }
+  });
+
+  group('全屏播到快 3 秒，控件正要藏', () {
+    testWidgets('这时按停：停下来控件一直在', (tester) async {
+      final r = await openRemote(tester, a: 8, b: 40);
+      final p = r.p;
+      await p.enterFullscreen();
+      for (var gap = 2900; gap <= 3100; gap += 10) {
+        await p.advance(ms(1000));
+        await pressNow(r, _enter);
+        await p.advance(ms(gap), step: ms(10));
+        await pressNow(r, _enter);
+        await p.advance(ms(1500));
+        expect(p.engine.phase, PracticePhase.paused, reason: '隔 $gap 毫秒');
+        expect(p.chromeVisible, isTrue, reason: '隔 $gap 毫秒');
+      }
+    });
+
+    testWidgets('这时按从头再来要倒计时：控件原来显示着就还在', (tester) async {
+      for (final gap in [2980, 3000, 3020]) {
+        final r = await openRemote(tester, a: 8, b: 40, config: countdown3);
+        final p = r.p;
+        await p.enterFullscreen();
+        await r.press(_enter);
+        await p.advanceUntil(
+          () => p.engine.phase == PracticePhase.playing,
+          step: ms(10),
+        );
+        await p.advance(ms(gap - 40), step: ms(10));
+        expect(p.chromeVisible, isTrue);
+        await pressNow(r, _again);
+        await p.advance(ms(1500));
+        expect(p.engine.phase, PracticePhase.countdown);
+        expect(p.chromeVisible, isTrue, reason: '隔 $gap 毫秒');
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
   });
 }
