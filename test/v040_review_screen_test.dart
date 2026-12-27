@@ -209,6 +209,58 @@ void main() {
       expect(noticeOf(tester), startsWith('已自动识别节拍'));
     });
   });
+
+  group('刚点播放、命令还没做完就切后台', () {
+    // 点了播放再过 [wait] 毫秒按桌面键：这时引擎还没开始，是停着的样子。
+    for (final (name, config, lead, wait) in [
+      ('没有倒计时', noCountdown, 0, 20),
+      ('有倒计时', countdown3, 0, 20),
+      ('蓝牙提前量 300 毫秒', noCountdown, 300, 200),
+    ]) {
+      testWidgets('$name：回来之前一直停着', (tester) async {
+        final p = await open(
+          tester,
+          a: 8,
+          b: 16,
+          config: config,
+          latency: slow,
+          metronome: lead == 0 ? quiet : bluetoothTicking(lead),
+        );
+        if (lead > 0) useBluetooth(p);
+        await p.advance(ms(500));
+        await pressPlay(p);
+        await p.advance(ms(wait));
+        expect(p.engine.phase, PracticePhase.idle);
+        _toBackground(tester);
+        await p.advance(ms(200)); // 等点过的命令做完
+        await expectParked(p, 8);
+        _toForeground(tester);
+        await expectParked(p, 8);
+        await pressPlay(p);
+        await p.advanceUntil(() => p.engine.phase == PracticePhase.playing);
+        expectFromStart(p, 8, 16);
+        await p.advance(ms(500));
+        expect(p.player.playing, isTrue);
+      });
+    }
+
+    testWidgets('暂停着切后台：还是暂停，回来从停的地方接着放', (tester) async {
+      final p = await open(tester, a: 8, b: 16, latency: slow);
+      await playTo(p, 10);
+      await pressPlay(p);
+      await p.advance(ms(200));
+      final at = p.position;
+      _toBackground(tester);
+      await p.advance(ms(1000));
+      _toForeground(tester);
+      expect(p.engine.phase, PracticePhase.paused);
+      expect(p.position, at);
+      await pressPlay(p);
+      await p.advance(ms(300));
+      expect(p.engine.phase, PracticePhase.playing);
+      expect(p.position, greaterThan(at));
+    });
+  });
 }
 
 /// 没识别过节拍的视频（A=8.3、B=16.2 秒，存着一个段落“副歌”）。声音由 [sound] 给，
@@ -299,3 +351,15 @@ Future<void> _switchVideo(PlayerHarness p, {int seconds = 30}) async {
 BeatGrid? _gridOf(WidgetTester tester) => tester
     .widget<TimelineBar>(find.byType(TimelineBar, skipOffstage: false))
     .grid;
+
+void _toBackground(WidgetTester tester) => [
+  AppLifecycleState.inactive,
+  AppLifecycleState.hidden,
+  AppLifecycleState.paused,
+].forEach(tester.binding.handleAppLifecycleStateChanged);
+
+void _toForeground(WidgetTester tester) => [
+  AppLifecycleState.hidden,
+  AppLifecycleState.inactive,
+  AppLifecycleState.resumed,
+].forEach(tester.binding.handleAppLifecycleStateChanged);

@@ -379,11 +379,9 @@ class _PlayerScreenState extends State<PlayerScreen>
         state == AppLifecycleState.hidden) {
       _flushSave();
       final engine = _engine;
-      if (engine != null &&
-          (engine.phase == PracticePhase.playing ||
-              engine.phase == PracticePhase.countdown ||
-              engine.phase == PracticePhase.resting)) {
-        engine.stop();
+      // 刚点了播放、命令还没做完的也要停，排在它后面做，不然会在后台播起来（BUG-06 2.13）。
+      if (engine != null && (_practicing || _willPractice)) {
+        _ask(engine.stop(), practicing: false, from: _asked?.from);
       }
       _click.setActive(false); // 后台不让兼容方式空跑（OPT-02 3.3）
     } else if (state == AppLifecycleState.resumed) {
