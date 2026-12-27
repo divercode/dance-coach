@@ -19,6 +19,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'beat_synth.dart';
 import 'support/feat07_play.dart';
+import 'support/feat08_remote.dart';
 import 'support/player_harness.dart';
 
 const _bpm118 = BeatGrid(bpm: 118);
@@ -395,6 +396,84 @@ void main() {
       await p.tap(undoButton);
       await p.advance(ms(200));
       expectRange(p, 8, 16);
+    });
+  });
+
+  group('“已经是第一步 / 最后一步 / 第一段 / 最后一段了”，接着动了就收掉', () {
+    // 逐个练两个八拍，一共 3 步。遥控器按两下之间隔 1 秒，提示本来还要过 3 秒才没。
+    const next = LogicalKeyboardKey.pageDown;
+    const previous = LogicalKeyboardKey.pageUp;
+    const enter = LogicalKeyboardKey.enter;
+    const again = LogicalKeyboardKey.f5;
+    final drill = noCountdown.copyWith(drillMode: DrillMode.each);
+
+    testWidgets('停在第一步按上一步，再按下一步', (tester) async {
+      final r = await openRemote(tester, a: 8, b: 16, config: drill);
+      await r.press(previous);
+      expect(noticeOf(tester), '已经是第一步了');
+      await r.press(next);
+      expect(noticeOf(tester), isNull);
+      await r.p.advance(ms(200));
+      expect(r.p.engine.drillStepIndex, 1);
+    });
+
+    for (final (name, key) in [('播放', enter), ('从头再来', again)]) {
+      testWidgets('停在最后一步按下一步，再按$name', (tester) async {
+        final r = await openRemote(tester, a: 8, b: 16, config: drill);
+        await r.press(next);
+        await r.press(next);
+        await r.press(next);
+        expect(noticeOf(tester), '已经是最后一步了');
+        await r.press(key);
+        expect(noticeOf(tester), isNull);
+        await r.p.advance(ms(500));
+        expect(r.p.engine.phase, PracticePhase.playing);
+      });
+    }
+
+    for (final (name, a, key, says) in [
+      ('第一段', 0, previous, '已经是第一段了'),
+      ('最后一段', 56, next, '已经是最后一段了'),
+    ]) {
+      testWidgets('停在$name，到头了再按播放', (tester) async {
+        final r = await openRemote(tester, a: a, b: a + 4);
+        await r.press(key);
+        expect(noticeOf(tester), says);
+        await r.press(enter);
+        expect(noticeOf(tester), isNull);
+        await r.p.advance(ms(500));
+        expect(r.p.engine.phase, PracticePhase.playing);
+      });
+    }
+
+    testWidgets('又按了一下还是没动：照样说', (tester) async {
+      final r = await openRemote(tester, a: 8, b: 16, config: drill);
+      await r.press(previous);
+      await r.press(previous);
+      expect(noticeOf(tester), '已经是第一步了');
+      await r.p.advance(ms(3500));
+      expect(noticeOf(tester), '已经是第一步了');
+    });
+
+    testWidgets('别的提示不收', (tester) async {
+      final r = await openRemote(tester, a: 8, b: 16, config: drill);
+      await r.p.tapTooltip('打开节拍器');
+      expect(noticeOf(tester), '节拍器已开');
+      await r.press(next);
+      await r.p.advance(ms(200));
+      expect(r.p.engine.drillStepIndex, 1);
+      expect(noticeOf(tester), '节拍器已开');
+    });
+
+    testWidgets('带“撤销”的不收', (tester) async {
+      final r = await openRemote(tester, a: 8, b: 24, config: drill);
+      await dragTo(r.p, 13);
+      await r.p.tapText('A 0:08.0');
+      expect(undoButton, findsOneWidget);
+      await r.press(next);
+      await r.p.advance(ms(200));
+      expect(r.p.engine.drillStepIndex, 1);
+      expect(undoButton, findsOneWidget);
     });
   });
 }

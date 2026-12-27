@@ -643,6 +643,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     Duration? from,
     int? step,
   }) {
+    // 刚才到头了没动，这一下动了：那句再留着，会以为这一下又没生效（FEAT-08 2.1）。
+    if (kAtEndTexts.contains(_notice.current?.message)) _notice.hidePlain();
     _asks++;
     _asked = (
       practicing: practicing,
