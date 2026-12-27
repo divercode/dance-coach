@@ -261,6 +261,79 @@ void main() {
       expect(p.position, greaterThan(at));
     });
   });
+
+  group('只设一个点，又贴着片头、片尾', () {
+    const nearEnd = '已经到片尾了，往前一点再设 A';
+    const nearStart = '还在片头，往后一点再设 B';
+
+    // 有网格的按对齐以后的位置算：58.5 秒对齐到片尾 60 秒，1.5 秒对齐到第一个“1”，0 秒。
+    for (final (name, grid, end, start) in [
+      ('没有网格', null, 59.6, 0.4),
+      ('有网格', grid120, 58.5, 1.5),
+    ]) {
+      testWidgets('$name，在片尾设 A：不设，说一声', (tester) async {
+        final p = await open(tester, grid: grid);
+        await dragTo(p, end);
+        await p.tapText('设 A');
+        await p.advance(ms(200));
+        expect(noticeOf(tester), nearEnd);
+        expect((p.engine.a, p.engine.b), (null, null));
+        expect(p.position, sec(end), reason: '没设就不跳过去');
+        expect(find.text('设 A'), findsOneWidget);
+      });
+
+      testWidgets('$name，在片头设 B：不设，说一声', (tester) async {
+        final p = await open(tester, grid: grid);
+        await dragTo(p, start);
+        await p.tapText('设 B');
+        await p.advance(ms(200));
+        expect(noticeOf(tester), nearStart);
+        expect((p.engine.a, p.engine.b), (null, null));
+        expect(p.position, sec(start));
+        expect(find.text('设 B'), findsOneWidget);
+      });
+    }
+
+    testWidgets('正好离 0.5 秒：照常设', (tester) async {
+      final p = await open(tester, grid: null);
+      await dragTo(p, 59.5);
+      await p.tapText('设 A');
+      expect(p.engine.a, sec(59.5));
+      await p.tapTooltip('清除 A、B 点');
+      await dragTo(p, 0.5);
+      await p.tapText('设 B');
+      expect((p.engine.a, p.engine.b), (null, sec(0.5)));
+    });
+
+    testWidgets('已经有一个 A，在片尾再设 A：原来的 A 不变', (tester) async {
+      final p = await open(tester, a: 8, grid: null);
+      await dragTo(p, 59.9);
+      await p.tapText('A 0:08.0');
+      expect(noticeOf(tester), nearEnd);
+      expect((p.engine.a, p.engine.b), (sec(8), null));
+    });
+
+    testWidgets('另一个点设好了：规则不变', (tester) async {
+      final p = await open(tester, a: 8, grid: null);
+      await dragTo(p, 59.9);
+      await p.tapText('设 B');
+      expectRange(p, 8, 59.9);
+      await dragTo(p, 0.2);
+      await p.tapText('A 0:08.0');
+      expectRange(p, 0.2, 59.9);
+    });
+
+    testWidgets('提示条上还有“撤销”：说这句的时候按钮留着', (tester) async {
+      final p = await open(tester, a: 8, b: 16, grid: null);
+      await p.tapTooltip('清除 A、B 点');
+      await dragTo(p, 59.9);
+      await p.tapText('设 A');
+      expect(noticeOf(tester), nearEnd);
+      await p.tap(undoButton);
+      await p.advance(ms(200));
+      expectRange(p, 8, 16);
+    });
+  });
 }
 
 /// 没识别过节拍的视频（A=8.3、B=16.2 秒，存着一个段落“副歌”）。声音由 [sound] 给，

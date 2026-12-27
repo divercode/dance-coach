@@ -178,8 +178,13 @@ void main() {
     });
 
     testWidgets('视频末尾边播边设，按拍对齐', (tester) async {
-      final p = await open(tester, config: snapBeat, duration: sec(14.45));
-      await setAt(p, 'A', 14);
+      // A 离片尾不到半秒，现在只有它一个点时设不上了（2.2 第 5 条），这里是以前存下的。
+      final p = await open(
+        tester,
+        a: 14,
+        config: snapBeat,
+        duration: sec(14.45),
+      );
       await setAt(p, 'B', 14.2);
       // 离得不到半秒、后面又放不下：按原来的规则把 A 往前挪。
       expectSeconds(p.engine.b, 14.45, 'B');

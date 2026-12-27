@@ -486,6 +486,17 @@ class _PlayerScreenState extends State<PlayerScreen>
       snap = nextSnapPoint(grid!, a + minGap, mode, engine.player.duration);
     }
     final t = snap?.time ?? here;
+    // 只有这一个点、又贴着片尾（A）或片头（B）：这一段短得练不了，点播放会在原地不停地跳。
+    // 不设，原来有的点也不动（BUG-06 2.2）。
+    final tooShort = target == _NudgeTarget.a
+        ? b == null && engine.player.duration - t < minGap
+        : a == null && t < minGap;
+    if (tooShort) {
+      _toastKeepUndo(
+        target == _NudgeTarget.a ? '已经到片尾了，往前一点再设 A' : '还在片头，往后一点再设 B',
+      );
+      return;
+    }
     // 在 B 或 B 之后设 A：开始选新的一段，旧的 B 不要了（BUG-06 2.2）。照旧交换的话，
     // 得到的是一段没想要的。对齐以后离 B 不到 0.5 秒的也算。
     final reselect =
