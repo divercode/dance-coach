@@ -1,0 +1,231 @@
+// FEAT-08 接到播放页以后审查出来的问题：分解练习到头。跑真正的 PlayerScreen。
+
+import 'package:dance_coach/models.dart';
+import 'package:dance_coach/practice_engine.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'support/feat07_play.dart';
+import 'support/feat08_remote.dart';
+import 'support/player_harness.dart';
+
+const _enter = LogicalKeyboardKey.enter;
+const _next = LogicalKeyboardKey.pageDown;
+const _previous = LogicalKeyboardKey.pageUp;
+const _again = LogicalKeyboardKey.f5;
+
+void main() {
+  /// 马上按一下，不像 [Remote.press] 那样先等 1 秒。
+  Future<void> pressNow(Remote r, LogicalKeyboardKey key) async {
+    await r.tester.sendKeyEvent(key);
+    await r.tester.pump();
+  }
+
+  group('分解练习到头', () {
+    // 逐个练两个八拍，一共 3 步：8～12、12～16、连起来 8～16。
+    const each = DrillMode.each;
+    final drill = noCountdown.copyWith(drillMode: each, repeatCount: 2);
+    final drillCountdown = countdown3.copyWith(
+      drillMode: each,
+      countdownTrigger: CountdownTrigger.everyLoop,
+    );
+    const first = '已经是第一步了';
+    const last = '已经是最后一步了';
+
+    Future<Remote> openDrill(WidgetTester tester, PracticeConfig config) async {
+      final r = await openRemote(tester, a: 8, b: 16, config: config);
+      expect(r.p.engine.drillPlan, hasLength(3));
+      return r;
+    }
+
+    /// 停着换到最后一步。
+    Future<void> parkAtLast(Remote r) async {
+      await r.press(_next);
+      await r.press(_next);
+      await r.p.advance(ms(300));
+      expect(r.p.engine.drillStepIndex, 2);
+      expect(r.p.engine.phase, PracticePhase.idle);
+    }
+
+    /// 按了（点了）以后只出 [notice]，别的都没动。
+    Future<void> expectOnlyNotice(
+      Remote r,
+      Future<void> Function() act,
+      String notice,
+    ) async {
+      final p = r.p;
+      final e = p.engine;
+      final (phase, step, loop) = (e.phase, e.drillStepIndex, e.loopIndex);
+      final (seeks, playing) = (p.player.seeks.length, p.player.playing);
+      await act();
+      expect(noticeOf(r.tester), notice);
+      await p.advance(ms(300));
+      expect(noticeOf(r.tester), notice);
+      expect((e.phase, e.drillStepIndex, e.loopIndex), (phase, step, loop));
+      expect((p.player.seeks.length, p.player.playing), (seeks, playing));
+    }
+
+    testWidgets('练完停住后按下一个、停在最后一步按下一个：说已经是最后一步', (tester) async {
+      final r = await openDrill(tester, drill);
+      await r.press(_enter);
+      await r.p.advanceUntil(
+        () => r.p.engine.phase == PracticePhase.finished,
+        timeout: const Duration(minutes: 1),
+      );
+      expect(r.p.engine.drillStepIndex, 2);
+      await expectOnlyNotice(r, () => r.press(_next), last);
+      expect(r.flash, '下一步', reason: '按键收到了，和换段到头一样');
+
+      await tester.pumpWidget(const SizedBox());
+      final r2 = await openDrill(tester, drill);
+      await parkAtLast(r2);
+      await expectOnlyNotice(r2, () => r2.press(_next), last);
+    });
+
+    testWidgets('停在第一步、正在练第一步时按上一个：说已经是第一步，练着的不断', (tester) async {
+      final r = await openDrill(tester, drill);
+      await expectOnlyNotice(r, () => r.press(_previous), first);
+      await playTo(r.p, 8.5);
+      await expectOnlyNotice(r, () => r.press(_previous), first);
+      expect(r.p.engine.phase, PracticePhase.playing);
+      expect(r.p.position, greaterThan(sec(9.5)));
+    });
+
+    testWidgets('全屏顶栏的两个按钮也一样', (tester) async {
+      final r = await openDrill(tester, drill);
+      await r.p.enterFullscreen();
+      await expectOnlyNotice(r, () => r.p.tapTooltip('上一步'), first);
+      await parkAtLast(r);
+      await expectOnlyNotice(r, () => r.p.tapTooltip('下一步'), last);
+    });
+
+    for (final fullscreen in [false, true]) {
+      testWidgets('最后一步的倒计时、休息里按下一个：不结束，接着等'
+          '${fullscreen ? '（全屏）' : ''}', (tester) async {
+        final r = await openDrill(
+          tester,
+          drillCountdown.copyWith(restSeconds: 5),
+        );
+        final p = r.p;
+        if (fullscreen) await p.enterFullscreen();
+        // 播过 3 秒控件就藏了，休息里没有按钮可点，只能按遥控器。
+        Future<void> next() => fullscreen && p.chromeVisible
+            ? p.tapTooltip('下一步')
+            : r.press(_next);
+
+        await parkAtLast(r);
+        await r.press(_enter);
+        await p.advance(ms(300));
+        expect(p.engine.phase, PracticePhase.countdown);
+        if (!fullscreen) {
+          final button = tester.widget<IconButton>(
+            find.ancestor(
+              of: find.byIcon(Icons.chevron_right),
+              matching: find.byType(IconButton),
+            ),
+          );
+          expect(button.onPressed, isNull, reason: '竖屏的下一步是灰的');
+        }
+        await expectOnlyNotice(r, next, last);
+        await p.advanceUntil(() => p.engine.phase == PracticePhase.playing);
+        expectAt(p, 8);
+        expect(p.engine.loopIndex, 1);
+
+        await p.advanceUntil(() => p.engine.phase == PracticePhase.resting);
+        await p.advance(ms(500));
+        await expectOnlyNotice(r, next, last);
+        await p.advanceUntil(() => p.engine.phase == PracticePhase.playing);
+        expect(p.engine.loopIndex, 2);
+      });
+    }
+
+    testWidgets('最后一步正在播、练够了在等时按下一个：照旧算练完', (tester) async {
+      final r = await openDrill(tester, noCountdown.copyWith(drillMode: each));
+      final p = r.p;
+      await parkAtLast(r);
+      await playTo(p, 9);
+      await r.press(_next);
+      await p.advance(ms(300));
+      expect(p.engine.phase, PracticePhase.finished);
+      expect(noticeOf(tester), '这段练完了');
+
+      await tester.pumpWidget(const SizedBox());
+      final r2 = await openDrill(tester, noCountdown.copyWith(drillMode: each));
+      await parkAtLast(r2);
+      await r2.press(_enter);
+      await r2.p.advanceUntil(() => r2.p.engine.waitingNextStep);
+      await r2.press(_next);
+      await r2.p.advance(ms(300));
+      expect(r2.p.engine.phase, PracticePhase.finished);
+      expect(noticeOf(tester), '这段练完了');
+    });
+
+    testWidgets('连着按三下下一个，换到最后一步还没换完：停在最后一步的倒计时', (tester) async {
+      for (final gap in [20, 60, 100, 200]) {
+        final r = await openDrill(tester, drillCountdown);
+        final p = r.p;
+        await r.press(_enter);
+        await p.advanceUntil(() => p.engine.phase == PracticePhase.playing);
+        for (var i = 0; i < 3; i++) {
+          await pressNow(r, _next);
+          await p.advance(ms(gap), step: ms(10));
+        }
+        expect(noticeOf(tester), last, reason: '隔 $gap 毫秒');
+        await p.advance(ms(600));
+        expect(p.engine.drillStepIndex, 2, reason: '隔 $gap 毫秒');
+        expect(p.engine.phase, PracticePhase.countdown, reason: '隔 $gap 毫秒');
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
+
+    testWidgets('停在最后一步，从头再来还没做完就按下一个：换到第 2 步', (tester) async {
+      final r = await openDrill(tester, drillCountdown);
+      final p = r.p;
+      await parkAtLast(r);
+      await r.press(_enter);
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.playing);
+      await p.advance(ms(500));
+      await pressNow(r, _enter); // 暂停还没做完，从头再来排在后面
+      await p.advance(ms(20), step: ms(10));
+      await pressNow(r, _again);
+      await p.advance(ms(10), step: ms(10));
+      await pressNow(r, _next);
+      expect(noticeOf(tester), isNull);
+      await p.advance(ms(600));
+      expect(p.engine.drillStepIndex, 1);
+      expect(p.engine.phase, PracticePhase.countdown);
+    });
+
+    for (final config in [drill, drillCountdown]) {
+      testWidgets('练完了按播放，还没做完就按下一个：从第 1 步换到第 2 步'
+          '${config == drill ? '' : '（有倒计时）'}', (tester) async {
+        for (final gap in [20, 60]) {
+          final r = await openDrill(tester, config.copyWith(repeatCount: 1));
+          final p = r.p;
+          await parkAtLast(r);
+          await r.press(_enter);
+          await p.advanceUntil(
+            () => p.engine.phase == PracticePhase.finished,
+            timeout: const Duration(minutes: 1),
+          );
+          await r.press(_enter);
+          await p.advance(ms(gap), step: ms(10));
+          await pressNow(r, _next);
+          expect(noticeOf(tester), isNot(last), reason: '隔 $gap 毫秒');
+          await p.advance(ms(20), step: ms(10));
+          await pressNow(r, _previous);
+          expect(noticeOf(tester), isNot(first), reason: '隔 $gap 毫秒');
+          await p.advance(ms(600));
+          expect(p.engine.drillStepIndex, 0, reason: '隔 $gap 毫秒');
+          expect(
+            p.engine.phase,
+            config == drill ? PracticePhase.playing : PracticePhase.countdown,
+            reason: '隔 $gap 毫秒',
+          );
+          await tester.pumpWidget(const SizedBox());
+        }
+      });
+    }
+  });
+}

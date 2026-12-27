@@ -185,8 +185,8 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 刚要求引擎做、还没做完的事，做完了是 null。命令要过一会儿才做完（声音要提前时，起播前
   /// 还得多等），这期间引擎报的状态、位置都是旧的，紧接着再点别的按钮照这个算（FEAT-07 4.6）。
   /// practicing：做完以后是不是在练；waiting：是不是先倒计时、休息；from：从哪里开始，
-  /// null 是位置不变。
-  ({bool practicing, bool waiting, Duration? from})? _asked;
+  /// null 是位置不变；step：分解练习的第几步，null 是不变。
+  ({bool practicing, bool waiting, Duration? from, int? step})? _asked;
 
   /// 上面这些还有几件没做完。
   int _asks = 0;
@@ -607,6 +607,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     required bool practicing,
     bool waiting = false,
     Duration? from,
+    int? step,
   }) {
     _metro.jumped();
     _cancelCountdown();
@@ -617,6 +618,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       practicing: practicing,
       waiting: waiting,
       from: from,
+      step: step,
     );
   }
 
@@ -626,9 +628,15 @@ class _PlayerScreenState extends State<PlayerScreen>
     required bool practicing,
     bool waiting = false,
     Duration? from,
+    int? step,
   }) {
     _asks++;
-    _asked = (practicing: practicing, waiting: waiting, from: from);
+    _asked = (
+      practicing: practicing,
+      waiting: waiting,
+      from: from,
+      step: step ?? _asked?.step,
+    );
     command.whenComplete(() {
       if (--_asks == 0) _asked = null;
     });
@@ -636,6 +644,9 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 点过的都做完以后，是不是在练。
   bool get _willPractice => _asked?.practicing ?? _practicing;
+
+  /// 点过的都做完以后，是不是在倒计时、休息。
+  bool _willWait(PracticeEngine engine) => _asked?.waiting ?? _counting(engine);
 
   /// 点过的都做完以后，视频在哪里。
   Duration _positionAfter(PracticeEngine engine) =>
@@ -653,6 +664,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       practicing: true,
       waiting: _startsWithCountdown(engine),
       from: engine.practiceMode ? engine.startPoint : Duration.zero,
+      step: 0,
     );
   }
 
@@ -660,17 +672,14 @@ class _PlayerScreenState extends State<PlayerScreen>
   void _moveEight(int direction) {
     final engine = _engine;
     if (engine == null) return;
-    final asked = _asked;
-    if (asked?.waiting ??
-        (engine.phase == PracticePhase.countdown ||
-            engine.phase == PracticePhase.resting)) {
+    if (_willWait(engine)) {
       // 人还没开始跳：退是这一遍重新等一次，进没有意义。
       if (direction < 0) {
         _jump(
           engine.rewait,
           practicing: true,
           waiting: true,
-          from: asked?.from,
+          from: _asked?.from,
         );
       }
       return;
@@ -762,18 +771,25 @@ class _PlayerScreenState extends State<PlayerScreen>
     _toastUndoable(engine, UndoableAction.practiceHere, before, r.label);
   }
 
+  /// 上一步（−1）、下一步（+1）。最后一步正在播，或者练够了在等，“下一步”是练完了；
+  /// 停着、倒计时、休息时还没练，不能算练完，只说到头了（FEAT-08 2.1）。
   void _jumpStep(PracticeEngine engine, int direction) {
-    final index = engine.drillStepIndex + direction;
-    if (index < 0 && _asked == null) return; // 已经是第一步，引擎什么都不会做
+    final step = _asked?.step ?? engine.drillStepIndex;
+    final index = step + direction;
+    final past = index >= engine.drillPlan.length;
+    final waiting = _willWait(engine);
+    final running = _willPractice || engine.waitingNextStep;
+    if (index < 0 || (past && (waiting || !running))) {
+      _toast(index < 0 ? kFirstStepText : kLastStepText);
+      return;
+    }
     _mover.reset();
-    // 最后一步点“下一步”是练完了。
-    final practicing =
-        (_willPractice || engine.waitingNextStep) &&
-        index < engine.drillPlan.length;
+    final practicing = running && !past;
     _jump(
       () => engine.jumpStep(direction),
       practicing: practicing,
       waiting: practicing && _startsWithCountdown(engine),
+      step: past ? step : index,
     );
   }
 

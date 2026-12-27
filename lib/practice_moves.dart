@@ -27,6 +27,8 @@ const Duration kMaxOverrun = Duration(milliseconds: 500);
 const String kNoMoreRoomText = '这一段到头了';
 const String kFirstSegmentText = '已经是第一段了';
 const String kLastSegmentText = '已经是最后一段了';
+const String kFirstStepText = '已经是第一步了';
+const String kLastStepText = '已经是最后一步了';
 
 String _groupName(BeatGrid grid) => grid.beatsPerBar == 8 ? '八拍' : '四拍';
 
