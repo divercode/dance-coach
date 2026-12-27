@@ -1549,6 +1549,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   /// 说识别节拍的结果，参数同 [_toast]。提示条上有“撤销”时不顶掉它，等它没了再说。
+  /// “这段练完了”也一样：练着时识别完的，停下来才用，会和这句同时出来（BUG-06 2.5）。
   void _sayDetect(
     String message, {
     String? actionLabel,
@@ -1561,7 +1562,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       onAction: onAction,
       long: long,
     );
-    _detectNote = _undoShown ? say : null;
+    final wait = _undoShown || _notice.current?.message == kPracticeDoneText;
+    _detectNote = wait ? say : null;
     if (_detectNote == null) say();
   }
 

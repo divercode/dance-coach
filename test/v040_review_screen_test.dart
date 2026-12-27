@@ -109,6 +109,53 @@ void main() {
       }
     });
 
+    testWidgets('最后一遍里识别完：“这段练完了”看得到，没了再说识别那句', (tester) async {
+      final v = await _Undetected.open(tester, repeat: 1);
+      final p = v.p;
+      await playTo(p, 10);
+      v.sound.complete(_music);
+      await v.untilHeld();
+      await practiseToEnd(p);
+      await p.advance(ms(20));
+      expect(_gridOf(tester)?.bpm, closeTo(120, 0.5), reason: '识别结果照常用');
+      expect(noticeOf(tester), kPracticeDoneText);
+      await p.advance(ms(3500));
+      expect(noticeOf(tester), kPracticeDoneText);
+      await p.advance(ms(600));
+      expect(noticeOf(tester), startsWith('已自动识别节拍'));
+      await p.advance(ms(9000));
+      expect(noticeOf(tester), isNull, reason: '只说一次');
+    });
+
+    testWidgets('“这段练完了”显示着时识别完，没有声音：也等它没了再说', (tester) async {
+      final v = await _Undetected.open(tester, repeat: 1);
+      final p = v.p;
+      await playTo(p, 10);
+      await practiseToEnd(p);
+      v.sound.complete(null);
+      await p.settle(rounds: 200);
+      await p.advance(ms(500));
+      expect(noticeOf(tester), kPracticeDoneText);
+      await p.advance(ms(3600));
+      expect(noticeOf(tester), startsWith('视频里几乎没有声音'));
+    });
+
+    testWidgets('“这段练完了”显示着时马上再练：识别那句接着就说', (tester) async {
+      final v = await _Undetected.open(tester, repeat: 1);
+      final p = v.p;
+      await playTo(p, 10);
+      v.sound.complete(_music);
+      await v.untilHeld();
+      await practiseToEnd(p);
+      await p.advance(ms(500));
+      expect(noticeOf(tester), kPracticeDoneText);
+      await p.engine.updateConfig(countdown3);
+      await pressPlay(p);
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.countdown);
+      await p.advance(ms(200));
+      expect(noticeOf(tester), startsWith('已自动识别节拍'));
+    });
+
     testWidgets('提示条上没有“撤销”：照常马上说', (tester) async {
       final v = await _Undetected.open(tester);
       final p = v.p;
@@ -575,8 +622,12 @@ class _Undetected {
   final PlayerHarness p;
   final Completer<Uint8List?> sound;
 
-  /// [old]：旧版本只存了速度的网格，识别出来要先问。
-  static Future<_Undetected> open(WidgetTester tester, {BeatGrid? old}) async {
+  /// [old]：旧版本只存了速度的网格，识别出来要先问。[repeat]：练几遍，0 是一直练。
+  static Future<_Undetected> open(
+    WidgetTester tester, {
+    BeatGrid? old,
+    int repeat = 0,
+  }) async {
     final sound = Completer<Uint8List?>();
     var asked = 0;
     final p = await pumpPlayer(
@@ -600,7 +651,7 @@ class _Undetected {
       state: PracticeState(
         a: sec(8.3),
         b: sec(16.2),
-        config: noCountdown,
+        config: noCountdown.copyWith(repeatCount: repeat),
         beatGrid: old,
         beatGridLegacy: old != null,
       ),
