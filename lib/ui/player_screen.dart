@@ -157,6 +157,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   final StartLatencyTracker _latency = StartLatencyTracker.instance;
   PracticePhase? _lastPhase;
 
+  /// 点播放键点出来的说明（分解练习用不了……），接着的倒计时不收它。
+  Notice? _startNote;
+
   /// 最近一次开始播放（进入播放、倒计时、休息）到现在多久；没在播放时停着（OPT-06 TC-09）。
   final Stopwatch _sincePlayStart = Stopwatch();
 
@@ -509,12 +512,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     final starting =
         engine.phase == PracticePhase.idle ||
         engine.phase == PracticePhase.finished;
-    // 小屏、横屏上提示条会压在倒计时的大数字上：没有按钮的先收起来。
-    if (starting &&
+    // 旧的提示先收起来，留下的就是这一下点出来的说明，开始倒计时时不收它（见 [_onEngineChanged]）。
+    final counting =
+        starting &&
         engine.practiceMode &&
-        engine.config.countdownType != CountdownType.off) {
-      _notice.hidePlain();
-    }
+        engine.config.countdownType != CountdownType.off;
+    if (counting) _notice.hidePlain();
     if (starting &&
         engine.practiceMode &&
         engine.config.drillMode != DrillMode.off) {
@@ -529,13 +532,14 @@ class _PlayerScreenState extends State<PlayerScreen>
         _toast('段落较长，建议拆成几段');
       }
     }
+    if (counting) _startNote = _notice.current;
     engine.togglePlay();
   }
 
   /// 分解练习的进度："第 2/4 步 · 1～2 八拍 · 第 1/3 遍"（2.5）。
   String? _drillProgress(PracticeEngine engine, {bool short = false}) {
     final plan = engine.drillPlan;
-    if (plan.isEmpty) return null;
+    if (plan.isEmpty || !_drillShown(engine)) return null;
     final i = engine.drillStepIndex.clamp(0, plan.length - 1);
     final parts = [
       '第 ${i + 1}/${plan.length} 步',
@@ -550,8 +554,17 @@ class _PlayerScreenState extends State<PlayerScreen>
   //
   // 屏幕上的按钮和遥控器（FEAT-08）都调用这里的方法。
 
+  /// 要不要显示分解练习。A、B 没有都设好、又在自由播放（包括暂停）时不显示：没有在按步练，
+  /// 写"第 1/19 步"会看不懂（BUG-06 2.10）。
+  bool _drillShown(PracticeEngine engine) =>
+      engine.looping ||
+      (engine.a != null && engine.b != null) ||
+      engine.phase == PracticePhase.idle ||
+      engine.phase == PracticePhase.finished;
+
   /// 分解成 2 步以上。只有 1 步的按不分解显示：那时要的是换段，不是上一步、下一步（2.2）。
-  bool _multiStep(PracticeEngine engine) => engine.drillPlan.length > 1;
+  bool _multiStep(PracticeEngine engine) =>
+      engine.drillPlan.length > 1 && _drillShown(engine);
 
   /// 界面上显示第几遍，0 是不显示。
   int _shownLoop(PracticeEngine engine) => _parked ? 0 : engine.loopIndex;
@@ -1130,6 +1143,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (engine.phase != _lastPhase) {
       _lastPhase = engine.phase;
       _latency.refreshOutput();
+      // 开始倒计时，不管是怎么进来的，都收起没有按钮的提示：小屏、横屏上它会压在大数字上
+      // （BUG-06 2.3）。点播放键点出来的说明留着。
+      if (engine.phase == PracticePhase.countdown) {
+        if (_notice.current != _startNote) _notice.hidePlain();
+        _startNote = null;
+      }
       // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
       if (_fullscreen) _scheduleHide();
       // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
@@ -1947,7 +1966,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final grid = _beat.settings.showBeat ? _beat.grid : null;
     BigBoardContent? board() => bigBoardContent(
       phase: engine.phase,
-      beat: grid?.at(engine.position.value).number,
+      beat: grid?.shownAt(engine.position.value).number,
       practiceMode: engine.practiceMode,
       loopIndex: loopIndex,
       loopLabel: loopLabel,
@@ -2174,7 +2193,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               a: engine.a,
               b: engine.b,
               grid: _beat.grid,
-              highlight: engine.drillRange,
+              highlight: _drillShown(engine) ? engine.drillRange : null,
               onSeek: (t) => _seek(engine, t),
             ),
             if (narrow) ...[
@@ -2623,7 +2642,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             a: engine.a,
             b: engine.b,
             grid: _beat.grid,
-            highlight: engine.drillRange,
+            highlight: _drillShown(engine) ? engine.drillRange : null,
             onSeek: (t) => _seek(engine, t),
           ),
           Padding(
@@ -2803,7 +2822,11 @@ class _PlayerScreenState extends State<PlayerScreen>
             padding: EdgeInsets.zero,
             minimumSize: const Size(0, 38),
           ),
-          child: Text(label, maxLines: 1, softWrap: false),
+          // 窄屏、大字体放不下时缩小，不能截断：−0.5 和 −0.1 会看不出来（BUG-06 2.11）。
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(label, maxLines: 1, softWrap: false),
+          ),
         ),
       ),
     );

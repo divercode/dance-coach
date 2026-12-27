@@ -75,6 +75,11 @@ class BeatGrid {
   BeatInfo at(Duration position) =>
       beat((beatIndexAt(position) + 1e-4).floor());
 
+  /// 只用来显示拍号：放宽 1 毫秒。A 存成整毫秒，停在"1"上时可能比它早不到 1 毫秒，
+  /// 照 [at] 算会写成前一拍的"8"（BUG-06）。
+  BeatInfo shownAt(Duration position) =>
+      at(position + const Duration(milliseconds: 1));
+
   /// 离 [position] 最近的一拍。
   BeatInfo nearest(Duration position) => beat(beatIndexAt(position).round());
 

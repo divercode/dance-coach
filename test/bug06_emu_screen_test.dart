@@ -1,12 +1,20 @@
-// BUG-06 模拟器走查后补的播放页用例：A、B 对齐到同一个"1"（测试文档 UT-17）。
+// BUG-06 模拟器走查后补的播放页用例：A、B 对齐到同一个"1"、进入倒计时收起提示、自由播放时的分解步数、
+// 停在"1"上的拍号、微调行的字（测试文档 UT-17～UT-21）。
 
 import 'package:dance_coach/beat/beat_grid.dart';
+import 'package:dance_coach/beat/beat_widgets.dart';
 import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
+import 'package:dance_coach/skin/skin_widgets.dart';
+import 'package:dance_coach/ui/big_board.dart';
+import 'package:dance_coach/ui/timeline_bar.dart';
+import 'package:flutter/rendering.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'support/feat07_play.dart';
+import 'support/feat08_remote.dart';
 import 'support/player_harness.dart';
 
 /// 走查时的视频：120 BPM，"1"在 2.9966、6.9966、10.9966……秒，不是整毫秒。
@@ -239,5 +247,214 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       }
     });
+  });
+
+  group('UT-18 进入倒计时先收起普通提示', () {
+    testWidgets('边播边设好 A、B，自动回到 A 倒计时', (tester) async {
+      final p = await open(tester, config: countdown3);
+      await setWhenAt(p, 'A', 4.1);
+      await setWhenAt(p, 'B', 7.5);
+      expect(noticeOf(tester), '已对齐到第 3 个八拍');
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.countdown);
+      await tester.pump();
+      expect(find.byType(CountdownOverlay), findsOneWidget);
+      expect(noticeOf(tester), isNull);
+    });
+
+    testWidgets('休息完开始倒计时', (tester) async {
+      final p = await open(
+        tester,
+        a: 4,
+        b: 8,
+        config: const PracticeConfig(countdownSeconds: 3, restSeconds: 3),
+      );
+      await pressPlay(p);
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.resting);
+      await p.advance(ms(1000));
+      await p.tapTooltip('打开节拍器');
+      expect(noticeOf(tester), isNotNull);
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.countdown);
+      await tester.pump();
+      expect(noticeOf(tester), isNull);
+    });
+
+    testWidgets('重来、换段', (tester) async {
+      for (final tip in ['从 A 点重来', '换到下一个八拍']) {
+        final p = await open(tester, a: 4, b: 8, config: countdown3);
+        await pressPlay(p);
+        await p.advanceUntil(() => p.engine.phase == PracticePhase.playing);
+        await p.tapTooltip('打开节拍器');
+        expect(noticeOf(tester), isNotNull);
+        await p.tapTooltip(tip);
+        await p.advance(ms(200));
+        expect(p.engine.phase, PracticePhase.countdown);
+        expect(noticeOf(tester), isNull, reason: tip);
+        await tester.pumpWidget(const SizedBox());
+      }
+    });
+
+    testWidgets('带按钮的留着', (tester) async {
+      final p = await open(tester, a: 4, b: 16, config: countdown3);
+      await playTo(p, 7);
+      await setPoint(p, 'B');
+      expect(undoButton, findsOneWidget);
+      await p.advanceUntil(() => p.engine.phase == PracticePhase.countdown);
+      await tester.pump();
+      expect(undoButton, findsOneWidget);
+    });
+  });
+
+  group('UT-19 自由播放时不写"第 1/19 步"', () {
+    const drill = PracticeConfig(
+      countdownType: CountdownType.off,
+      drillMode: DrillMode.each,
+    );
+    final step = find.textContaining(RegExp(r'第 \d+/\d+ 步'));
+
+    TimelineBar timeline(WidgetTester tester) =>
+        tester.widget(find.byType(TimelineBar));
+
+    testWidgets('边播边设了 A，还没设 B：不写；设好 B 才写', (tester) async {
+      final p = await open(tester, config: drill);
+      await setWhenAt(p, 'A', 4.1);
+      await p.advance(ms(200));
+      expect(p.engine.looping, isFalse);
+      expect(step, findsNothing);
+      expect(find.byTooltip('下一步'), findsNothing);
+      expect(timeline(tester).highlight, isNull);
+
+      await p.enterFullscreen();
+      expect(step, findsNothing);
+      expect(find.byTooltip('下一步'), findsNothing);
+      expect(timeline(tester).highlight, isNull);
+      await p.exitFullscreen();
+
+      // 暂停了也还是自由播放。
+      await pressPlay(p);
+      expect(p.engine.phase, PracticePhase.paused);
+      expect(step, findsNothing);
+      await pressPlay(p);
+
+      await setWhenAt(p, 'B', 11.9);
+      await p.advance(ms(200));
+      expectRange(p, 4, 12);
+      expect(step, findsWidgets);
+      expect(find.byTooltip('下一步'), findsOneWidget);
+      expect(timeline(tester).highlight, isNotNull);
+    });
+
+    testWidgets('只设了 B 也一样', (tester) async {
+      final p = await open(tester, config: drill);
+      await setWhenAt(p, 'B', 12);
+      await p.advance(ms(200));
+      expect(step, findsNothing);
+    });
+
+    testWidgets('遥控器的下一个这时是进一个八拍', (tester) async {
+      final r = await openRemote(tester, config: drill);
+      final p = r.p;
+      await setWhenAt(p, 'A', 4.1);
+      await r.press(LogicalKeyboardKey.arrowRight);
+      await p.advance(ms(300));
+      expect(p.position, greaterThan(sec(8)));
+      expect(step, findsNothing);
+      expect(find.textContaining('下一步'), findsNothing);
+    });
+
+    testWidgets('只有 A、从 A 开始按步练：照旧写', (tester) async {
+      final p = await open(tester, a: 4, config: drill);
+      expect(step, findsWidgets);
+      await pressPlay(p);
+      await p.advance(ms(500));
+      expect(p.engine.looping, isTrue);
+      expect(step, findsWidgets);
+    });
+  });
+
+  group('UT-20 停在"1"上，拍号是 1', () {
+    testWidgets('A 存成整毫秒，重开视频停在 A 点、倒计时期间都写 1', (tester) async {
+      // 6.996 秒，比"1"早 0.6 毫秒。
+      final p = await open(
+        tester,
+        a: 6.996,
+        b: 10.996,
+        grid: emuGrid,
+        config: countdown3,
+      );
+      int shown() => int.parse(
+        tester
+            .widget<Text>(
+              find
+                  .descendant(
+                    of: find.byType(BeatBadge),
+                    matching: find.byType(Text),
+                  )
+                  .first,
+            )
+            .data!,
+      );
+      await dragTo(p, 6.996);
+      expect(p.engine.position.value, sec(6.996));
+      expect(shown(), 1);
+      await pressPlay(p);
+      await p.advance(ms(500));
+      expect(p.engine.phase, PracticePhase.countdown);
+      expect(shown(), 1);
+    });
+
+    testWidgets('全屏大字板也一样', (tester) async {
+      final p = await open(
+        tester,
+        a: 6.996,
+        b: 10.996,
+        grid: emuGrid,
+        config: countdown3,
+      );
+      await dragTo(p, 6.996);
+      await p.enterFullscreen();
+      await p.advance(ms(300));
+      expect(
+        find.descendant(of: find.byType(BigBoard), matching: find.text('1')),
+        findsOneWidget,
+      );
+    });
+  });
+
+  group('UT-21 微调行的字', () {
+    for (final (size, scale) in [
+      (PhoneSize.small, 1.0),
+      (PhoneSize.small, 1.3),
+      (PhoneSize.narrow, 1.3),
+      (PhoneSize.normal, 1.0),
+      (PhoneSize.normal, 1.3),
+    ]) {
+      testWidgets('看得全：${size.width.round()} 宽，字体 $scale', (tester) async {
+        await open(tester, a: 4, b: 8, size: size, textScale: scale);
+        for (final label in ['−0.5', '−0.1', '−帧', '+帧', '+0.1', '+0.5']) {
+          final text = find.text(label);
+          final button = find.ancestor(
+            of: text,
+            matching: find.byType(TextButton),
+          );
+          final box = tester.renderObject<RenderParagraph>(
+            find.descendant(of: text, matching: find.byType(RichText)),
+          );
+          // 排版的宽度够放下整个字，画出来的又没超出按钮。
+          expect(
+            box.size.width,
+            greaterThanOrEqualTo(box.getMaxIntrinsicWidth(double.infinity)),
+            reason: '$label 被截断了',
+          );
+          final drawn = tester.getRect(text);
+          final room = tester.getRect(button);
+          expect(drawn.left, greaterThanOrEqualTo(room.left - 0.01));
+          expect(drawn.right, lessThanOrEqualTo(room.right + 0.01));
+          // 缩小以后还看得清：画出来的字号，没缩时是 14 乘字体倍数。
+          final shrink = drawn.height / box.size.height;
+          final font = box.text.style!.fontSize! * scale * shrink;
+          expect(font, greaterThanOrEqualTo(12), reason: '$label 太小了');
+        }
+      });
+    }
   });
 }
