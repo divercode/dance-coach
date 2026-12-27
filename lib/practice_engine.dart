@@ -1122,14 +1122,17 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 整段换掉：A、B 一次设好，不经过中间状态（分两次设会被 [_normalizeAB] 交换或压短，BUG-06 2.2）。
   /// 传 null 就是没有这个点。
-  void setRange(Duration? a, Duration? b) {
+  ///
+  /// [byUser] 为 false：只是网格换了，A、B 跟着对过去，不是用户在选段。正在自由播放的不转成
+  /// 循环练习（[_loopIfReady]），不然跟拍完、练完接着放时会突然跳回 A（FEAT-07 2.2 第 7 条）。
+  void setRange(Duration? a, Duration? b, {bool byUser = true}) {
     _cancelJump();
     _resetDrill();
     _a = a == null ? null : _clamp(a);
     _b = b == null ? null : _clamp(b);
     _normalizeAB();
     _leaveLoop();
-    _loopIfReady();
+    if (byUser) _loopIfReady();
     _notify();
   }
 

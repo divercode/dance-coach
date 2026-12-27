@@ -8,6 +8,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:dance_coach/beat/beat_grid.dart';
+import 'package:dance_coach/beat/beat_widgets.dart';
 import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
 import 'package:dance_coach/ui/segment_nav_row.dart';
@@ -1048,6 +1049,59 @@ void main() {
       expect(p.engine.phase, PracticePhase.playing);
       expect(p.engine.loopIndex, 1);
       expect(p.player.seeks.length, seeks);
+    });
+
+    for (final loop in [true, false]) {
+      testWidgets('跟拍得到新网格：对过去，接着放，不会自己变成循环'
+          '（循环${loop ? '开' : '关'}着）', (tester) async {
+        final p = await open(tester, a: 8, b: 12, loop: loop);
+        await openSettings(p);
+        await tapInSheet(p, find.text('重新跟拍'));
+        await p.advance(ms(500));
+        expect(find.byType(TapAlongPanel), findsOneWidget);
+        // 从第 4 个八拍的“1”开始每拍敲一下，都比原来的网格晚 0.1 秒。
+        for (var i = 0; i < 9; i++) {
+          final at = sec(12.1 + i * 0.5);
+          await p.advanceUntil(() => p.position >= at, step: ms(5));
+          await p.tap(find.text(i == 0 ? '敲这里' : '$i'));
+        }
+        final seeks = p.player.seeks.length;
+        await p.tapText('完成');
+        expect(find.byType(TapAlongPanel), findsNothing);
+        final grid = gridOf(tester)!;
+        expect(grid, isNot(grid120));
+        expect(grid.bpm, closeTo(120, 1));
+        final k = (grid.beatIndexAt(sec(8)) / 8).round();
+        expect(p.engine.a, grid.beatTime(8 * k));
+        expect(p.engine.b, grid.beatTime(8 * k + 8));
+        expect(p.engine.a, isNot(sec(8)));
+        await p.advance(ms(1500));
+        expect(p.engine.phase, PracticePhase.playing);
+        expect(p.engine.looping, isFalse);
+        expect(p.engine.loopEnabled, loop);
+        expect(p.player.seeks.length, seeks);
+      });
+    }
+
+    testWidgets('练完接着放的时候改网格：对过去，不会自己变成循环', (tester) async {
+      final p = await open(
+        tester,
+        a: 8,
+        b: 12,
+        config: noCountdown.copyWith(
+          repeatCount: 1,
+          endAction: EndAction.continuePlaying,
+        ),
+      );
+      await playTo(p, 13);
+      expect(p.engine.looping, isFalse);
+      await openSettings(p);
+      await tapInSheet(p, find.text('+50ms'));
+      await closeSheet(p);
+      expectRange(p, 8.05, 12.05);
+      await p.advance(ms(1000));
+      expect(p.engine.looping, isFalse);
+      expect(p.position, greaterThan(sec(14)));
     });
 
     testWidgets('设置里关掉渐进加速：速度马上回到设置里的', (tester) async {

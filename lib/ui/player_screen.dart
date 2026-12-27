@@ -879,7 +879,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       last: _lastRange,
     );
     if (r == null) return;
-    engine.setRange(r.a, r.b);
+    // 不是用户在选段：正在自由播放（跟拍、练完接着放）的，不因为这个变成循环练习。
+    engine.setRange(r.a, r.b, byUser: false);
     _lastRange = r;
   }
 
@@ -1489,7 +1490,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   void _finishTapAlong(BeatGrid grid) {
+    final old = _beat.grid;
     _beat.setGrid(grid);
+    if (_engine case final engine?) _realign(engine, old);
     _setTapAlong(false);
     _toast('节拍已设置：BPM ${grid.bpm.toStringAsFixed(1)}');
   }
