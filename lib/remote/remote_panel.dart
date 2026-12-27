@@ -36,7 +36,10 @@ String remoteTrialText(RemoteTrialKey pressed, RemoteSettings settings) {
     case RemotePressKind.localKey:
       if (pressed.key == LogicalKeyboardKey.camera ||
           pressed.key == LogicalKeyboardKey.cameraFocus) {
-        return '手机自带的拍照键，不当遥控';
+        // 分不清来源时可能是外接自拍器按的，拍照键也跟着开关走（2.3 第 4 条）。
+        return settings.externalSupported || settings.volumeKeys
+            ? '手机自带的拍照键，不当遥控'
+            : '拍照键现在不当遥控，打开下面的开关才能用';
       }
       return settings.volumeKeys
           ? '手机或耳机上的音量键，只调音量'

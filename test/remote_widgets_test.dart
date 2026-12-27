@@ -113,9 +113,14 @@ void main() {
   }
 
   /// 按一下，和前一下隔 1 秒，不算连按。
-  Future<void> press(WidgetTester tester, LogicalKeyboardKey key) async {
+  /// [physicalKey]：测试框架查不到位置的键（拍照键）要自己给一个，用不到它。
+  Future<void> press(
+    WidgetTester tester,
+    LogicalKeyboardKey key, {
+    PhysicalKeyboardKey? physicalKey,
+  }) async {
     now += const Duration(seconds: 1);
-    await tester.sendKeyEvent(key);
+    await tester.sendKeyEvent(key, physicalKey: physicalKey);
     await tester.pump();
   }
 
@@ -603,6 +608,45 @@ void main() {
       await page.remote.settings.setVolumeKeys(false);
       await tester.pump();
       expect(find.textContaining('打开下面的开关'), findsOneWidget);
+    });
+
+    testWidgets('没拦下来的拍照键：分不清来源又没开开关时，说要打开开关', (tester) async {
+      const closed = '拍照键现在不当遥控，打开下面的开关才能用';
+      const own = '手机自带的拍照键，不当遥控';
+
+      // Android 9 及以下，开关默认关着：外接自拍器的拍照键也到这里。
+      mock(externalSupported: false);
+      var page = await openPanel(tester);
+      expect(page.remote.settings.volumeKeys, isFalse);
+      for (final key in [
+        LogicalKeyboardKey.camera,
+        LogicalKeyboardKey.cameraFocus,
+      ]) {
+        await press(tester, key, physicalKey: PhysicalKeyboardKey.f12);
+        expect(find.text(closed), findsOneWidget);
+        expect(find.text(own), findsNothing);
+      }
+      // 按它说的打开开关，就能用了。
+      await page.remote.settings.setVolumeKeys(true);
+      await tester.pump();
+      expect(find.text(closed), findsNothing);
+      await nativeKey(27, external: null);
+      await tester.pump();
+      expect(_trialText('播放 / 暂停'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+
+      // Android 10 及以上分得清，拍照键不看开关。
+      mock();
+      page = await openPanel(tester);
+      await press(
+        tester,
+        LogicalKeyboardKey.camera,
+        physicalKey: PhysicalKeyboardKey.f12,
+      );
+      expect(find.text(own), findsOneWidget);
+      await page.remote.settings.setVolumeKeys(false);
+      await tester.pump();
+      expect(find.text(own), findsOneWidget);
     });
 
     testWidgets('横屏、字体 1.3 倍：不滚动就能看到键名和动作', (tester) async {
