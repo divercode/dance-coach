@@ -726,6 +726,14 @@ class MetronomeDriver {
     _lastPos = null;
   }
 
+  /// 用户要跳到别处接着练（FEAT-07）：排好的都不要了，刚念过的那一拍也忘掉。
+  /// 不忘的话，往回跳一两拍时会把跳到的那几拍当成刚念过的，漏掉不念。
+  void jumped() {
+    reset();
+    cancelPrime();
+    _recentIndex = null;
+  }
+
   /// 不再开始了（暂停、取消、停下）：提前安排的第一拍也取消。
   void cancelPrime() {
     _primeTimer?.cancel();
