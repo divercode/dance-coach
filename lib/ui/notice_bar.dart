@@ -3,6 +3,7 @@
 // 不用 SnackBar：它贴底，压住播放键和全屏底栏；带按钮时 material_ui 默认一直不消失。
 
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/rendering.dart';
@@ -95,6 +96,7 @@ class NoticeBar extends StatelessWidget {
     this.top = 12,
     this.bottom = 12,
     this.maxWidth = 480,
+    this.compact = false,
   });
 
   final NoticeController controller;
@@ -106,6 +108,11 @@ class NoticeBar extends StatelessWidget {
   final double bottom;
 
   final double maxWidth;
+
+  /// 倒计时、休息时挪到最上面，给大数字让地方（FEAT-07 2.3）：最多两行，长的省略，按钮还在。
+  /// 这时它盖着顶上那排按钮。带按钮的，点在字上什么都不做，免得点偏了点到底下看不见的；
+  /// 没有按钮的照旧不拦点击（BUG-06 2.3 第 2 条）。
+  final bool compact;
 
   static const double _fontSize = 14;
   static const double _lineHeight = 1.35;
@@ -154,14 +161,16 @@ class NoticeBar extends StatelessWidget {
     // 排版时每行会取整，往大了算，不然行数多时最后一行被切掉半截。
     final line = (MediaQuery.textScalerOf(context).scale(_fontSize) * _lineHeight)
         .ceilToDouble();
-    final lines = maxHeight.isFinite
+    final fits = maxHeight.isFinite
         ? ((maxHeight - 2 * _textPad) / line).floor()
         : 6;
+    final lines = compact ? math.min(fits, 2) : fits;
     return Stack(
       key: const ValueKey('notice-card'),
       children: [
         Positioned.fill(
           child: IgnorePointer(
+            ignoring: !compact || notice.actionLabel == null,
             child: DecoratedBox(
               decoration: BoxDecoration(
                 color: background,

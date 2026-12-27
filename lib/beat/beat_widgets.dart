@@ -40,7 +40,7 @@ class BeatBadge extends StatelessWidget {
       child: ValueListenableBuilder<Duration>(
         valueListenable: position,
         builder: (context, pos, _) {
-          final b = grid.at(pos);
+          final b = grid.shownAt(pos);
           final number = countdown ?? b.number;
           final one = number == 1;
           final groupName = grid.beatsPerBar == 8 ? '八拍' : '四拍';

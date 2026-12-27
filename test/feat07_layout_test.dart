@@ -8,6 +8,7 @@ import 'package:dance_coach/skin/skin.dart';
 import 'package:dance_coach/skin/skin_widgets.dart';
 import 'package:dance_coach/store.dart';
 import 'package:dance_coach/ui/segment_nav_row.dart';
+import 'package:dance_coach/ui/timeline_bar.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -52,6 +53,35 @@ String _name(Size size, EdgeInsets padding, double textScale) => [
   '字体 $textScale',
 ].join('，');
 
+/// 控制区里可以上下滚动的那一块：时间轴到换段（分解练习进度）这几行。
+Finder get _scroll => find
+    .ancestor(
+      of: find.byType(TimelineBar),
+      matching: find.byType(SingleChildScrollView),
+    )
+    .first;
+
+/// 上面那几行还差多少没露出来，0 是不用滚动。
+double _hidden(WidgetTester tester) => tester
+    .state<ScrollableState>(
+      find.descendant(of: _scroll, matching: find.byType(Scrollable)).first,
+    )
+    .position
+    .maxScrollExtent;
+
+/// 播放键一整个都露着，上中下都点得到。
+void _expectPlayShown(PlayerHarness p, {required String reason}) {
+  final play = find.byType(SkinPlayButton);
+  final rect = p.tester.getRect(play);
+  for (final at in [
+    rect.topCenter + const Offset(0, 4),
+    rect.center,
+    rect.bottomCenter - const Offset(0, 4),
+  ]) {
+    expect(p.canHit(play, at: at), isTrue, reason: '$reason：播放键 $rect 点不到 $at');
+  }
+}
+
 void main() {
   group('AC-9 竖屏：不用滚动就看得到、点得到播放键', () {
     void check(PlayerHarness p, {required bool drill}) {
@@ -60,19 +90,8 @@ void main() {
       expect(find.byType(SegmentNavRow), drill ? findsNothing : findsOneWidget);
       expect(find.byTooltip('下一步'), drill ? findsOneWidget : findsNothing);
 
-      final play = find.byType(SkinPlayButton);
-      final scroll = find
-          .ancestor(of: play, matching: find.byType(SingleChildScrollView))
-          .first;
-      final state = tester.state<ScrollableState>(
-        find.descendant(of: scroll, matching: find.byType(Scrollable)).first,
-      );
-      expect(state.position.maxScrollExtent, 0, reason: '控制区要滚动');
-      expect(
-        tester.getRect(play).bottom,
-        lessThanOrEqualTo(tester.getRect(scroll).bottom),
-      );
-      expect(p.canHit(play), isTrue);
+      expect(_hidden(tester), 0, reason: '控制区要滚动');
+      _expectPlayShown(p, reason: '静止');
       for (final tip in [
         '段落',
         '上一帧',
@@ -91,7 +110,7 @@ void main() {
       }
       // 画面再小就看不清了。
       expect(
-        tester.getRect(scroll).top - tester.view.padding.top,
+        tester.getRect(_scroll).top - tester.view.padding.top,
         greaterThanOrEqualTo(200),
       );
     }
@@ -164,6 +183,117 @@ void main() {
         expect(play().height, greaterThanOrEqualTo(72), reason: '$size');
       }
       expect(small, const Size(60, 60));
+    });
+  });
+
+  // 产品决定点名的尺寸。放不下时上面几行可以滚动，播放键这一行一直在。
+  group('AC-9 横屏和 700 上下的竖屏：播放键完整露出，不用先滚动', () {
+    Future<void> checkAll(
+      WidgetTester tester,
+      Size size,
+      EdgeInsets padding, {
+      required Skin skin,
+      required List<double> textScales,
+    }) async {
+      for (final textScale in textScales) {
+        for (final trainer in [false, true]) {
+          for (final drill in [false, true]) {
+            final reason =
+                '${skin.id.name}，字体 $textScale，渐进加速 $trainer，分解练习 $drill';
+            final p = await _open(
+              tester,
+              size: size,
+              padding: padding,
+              textScale: textScale,
+              drill: drill,
+              trainer: trainer,
+              skin: skin,
+            );
+            await tester.pump();
+            _expectPlayShown(p, reason: reason);
+            for (final tip in ['段落', '上一帧', '从 A 点重来', '下一帧', '练习设置']) {
+              expect(p.canHit(find.byTooltip(tip)), isTrue, reason: reason);
+            }
+            // 播放键不能把上面几行挤没了：拉到底，最后一行点得到。
+            final last = drill ? find.byTooltip('下一步') : find.text('练这个八拍');
+            await tester.drag(_scroll, const Offset(0, -400));
+            await p.advance(ms(600));
+            expect(p.canHit(last), isTrue, reason: '$reason：最后一行点不到');
+            expect(
+              tester.getRect(_scroll).height,
+              greaterThan(120),
+              reason: '$reason：上面剩得太少',
+            );
+            if (size.height > size.width) {
+              expect(_hidden(tester), 0, reason: '$reason：竖屏不该要滚动');
+              expect(
+                tester.getRect(_scroll).top - padding.top,
+                greaterThanOrEqualTo(200),
+                reason: '$reason：画面太小',
+              );
+            }
+            await tester.pumpWidget(const SizedBox());
+            await p.advance(ms(100));
+          }
+        }
+      }
+    }
+
+    for (final (size, padding) in [
+      for (final width in [640.0, 780.0, 800.0])
+        for (final top in [24.0, 32.0])
+          (Size(width, 360), EdgeInsets.only(top: top)),
+      for (final height in [700.0, 720.0, 740.0]) ...[
+        (Size(360, height), const EdgeInsets.only(top: 24, bottom: 24)),
+        (Size(360, height), const EdgeInsets.only(top: 24, bottom: 48)),
+      ],
+    ]) {
+      testWidgets(_name(size, padding, 1).replaceFirst('，字体 1.0', ''), (
+        tester,
+      ) async {
+        await checkAll(
+          tester,
+          size,
+          padding,
+          skin: Skin.classic,
+          textScales: const [1.0, 1.3],
+        );
+        for (final skin in Skin.all.where((s) => s != Skin.classic)) {
+          await checkAll(
+            tester,
+            size,
+            padding,
+            skin: skin,
+            textScales: const [1.3],
+          );
+        }
+      });
+    }
+
+    testWidgets('放得下就和以前一样大，按放不放得下算，不按屏高', (tester) async {
+      Size play() => tester.getSize(find.byType(SkinPlayButton));
+      Future<PlayerHarness> open(EdgeInsets padding, double textScale) => _open(
+        tester,
+        size: const Size(360, 700),
+        padding: padding,
+        textScale: textScale,
+        trainer: textScale > 1,
+      );
+      // 同样是 700 高：没有状态栏放得下；字大了、有状态栏就收紧。
+      final p = await open(EdgeInsets.zero, 1);
+      await tester.pump();
+      expect(play(), const Size(72, 72));
+      await tester.pumpWidget(const SizedBox());
+      await p.advance(ms(100));
+      await open(const EdgeInsets.only(top: 24, bottom: 48), 1.3);
+      await tester.pump();
+      expect(play(), const Size(60, 60));
+      // 排好以后不来回变。
+      for (var i = 0; i < 5; i++) {
+        final before = tester.getRect(find.byType(SkinPlayButton));
+        await tester.pump(ms(100));
+        expect(tester.getRect(find.byType(SkinPlayButton)), before);
+      }
     });
   });
 

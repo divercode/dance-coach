@@ -16,6 +16,7 @@ import 'package:dance_coach/ui/player_screen.dart';
 import 'package:dance_coach/ui/settings_sheet.dart';
 import 'package:dance_coach/ui/timeline_bar.dart';
 import 'package:dance_coach/ui/view_framing.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
@@ -274,6 +275,69 @@ void main() {
           }
           expect(_onBoard('第 1 / 3 遍'), findsOneWidget);
         });
+      }
+    }
+
+    // 没有节拍网格时大数字写第几遍，练到第 10 遍就是两位数了。
+    for (final (name, size, padding) in [
+      ('真机 853×394，挖孔在左', _phone, _notchLeft),
+      ('914×411', PhoneSize.normal.flipped, EdgeInsets.zero),
+      ('800×360', PhoneSize.narrow.flipped, EdgeInsets.zero),
+    ]) {
+      for (final large in [false, true]) {
+        for (final skin in [Skin.classic, Skin.stage]) {
+          testWidgets('大数字写遍数，到第 10 遍也不突然变小：$name，${skin.name}'
+              '${large ? '，全屏大字' : ''}', (tester) async {
+            final p = await _practice(
+              tester,
+              size: size,
+              padding: padding,
+              video: _wide,
+              skin: skin,
+              b: const Duration(seconds: 6),
+              config: const PracticeConfig(
+                countdownType: CountdownType.off,
+                repeatCount: 0,
+              ),
+              grid: null,
+              large: large,
+            );
+            await p.enterFullscreen();
+            await p.tapTooltip('播放');
+            await p.advanceUntil(() => p.engine.loopIndex == 9);
+            await p.advance(ms(500));
+            expect(p.chromeVisible, isFalse);
+            expect(_number(tester), 9);
+            // 文字的高度会取整，留半个像素。
+            final full = size.shortestSide * (large ? 0.32 : 0.2);
+            expect(
+              _numberRect(tester).height,
+              inInclusiveRange(full * (large ? 0.85 : 1) - 0.5, full + 0.5),
+            );
+
+            // 第 10 遍换好位置以后，第 11 遍不再动。
+            final boards = <Rect>{};
+            for (final i in [10, 11]) {
+              await p.advanceUntil(() => p.engine.loopIndex == i);
+              await p.advance(ms(500));
+              expect(_number(tester), i);
+              expect(
+                _numberRect(tester).height,
+                inInclusiveRange(full * 0.85 - 0.5, full + 0.5),
+                reason: '第 $i 遍',
+              );
+              boards.add(_boardRect(tester));
+            }
+            expect(boards, hasLength(1));
+
+            final board = boards.single;
+            if (board.overlaps(videoRectIn(size, 16 / 9).deflate(0.01))) {
+              final corner = board.topLeft - padding.topLeft;
+              expect(corner.dx, closeTo(12, 0.1), reason: '画面左上角');
+              expect(corner.dy, closeTo(12, 0.1), reason: '画面左上角');
+            }
+          });
+        }
       }
     }
   });
@@ -735,6 +799,37 @@ void main() {
       expect(p.engine.phase, PracticePhase.paused);
     });
 
+    testWidgets('双指缩放松手以后，读屏、语音控制点画面也有反应', (tester) async {
+      final p = await _practice(tester);
+      final semantics = tester.ensureSemantics();
+      await p.enterFullscreen();
+      final center = _viewport(tester).center;
+      await _pinch(tester, center);
+      expect(_looking(tester).scale, greaterThan(1.5));
+      expect(p.engine.phase, PracticePhase.idle);
+
+      // 读屏软件的点击不带手指按下的事件，直接执行节点上的动作。
+      Future<void> semanticTap() async {
+        bool canTap(SemanticsNode? n) =>
+            n != null && n.getSemanticsData().hasAction(SemanticsAction.tap);
+        RenderObject r = tester.renderObject(find.byType(VideoPlayer));
+        while (!canTap(r.debugSemantics)) {
+          r = r.parent!;
+        }
+        tester.semantics.performAction(
+          find.semantics.byPredicate((n) => n == r.debugSemantics),
+          SemanticsAction.tap,
+        );
+        await p.advance(ms(100));
+      }
+
+      await semanticTap();
+      expect(p.engine.phase, PracticePhase.playing);
+      await semanticTap();
+      expect(p.engine.phase, PracticePhase.paused);
+      semantics.dispose();
+    });
+
     testWidgets('点控件上的按钮只做按钮的事，灰掉的也不算点画面', (tester) async {
       final p = await _practice(tester);
       await p.enterFullscreen();
@@ -938,6 +1033,7 @@ Future<PlayerHarness> _practice(
   MetronomeSettings metronome = _metronome,
   bool large = false,
   bool review = false,
+  Duration b = const Duration(seconds: 12),
 }) async {
   final p = await pumpPlayer(
     tester,
@@ -947,7 +1043,7 @@ Future<PlayerHarness> _practice(
     skin: skin,
     state: PracticeState(
       a: const Duration(seconds: 4),
-      b: const Duration(seconds: 12),
+      b: b,
       config: config,
       beatGrid: grid,
       beatDetected: review ? 'medium' : 'silent',
@@ -974,6 +1070,14 @@ int _number(WidgetTester tester) =>
     int.parse(tester.widget<Text>(_numberText).data!);
 
 Rect _numberRect(WidgetTester tester) => tester.getRect(_numberText);
+
+/// 大字板的底板（数字加小字）。
+Rect _boardRect(WidgetTester tester) => tester.getRect(
+  find.descendant(
+    of: find.byType(BigBoard),
+    matching: find.byWidgetPredicate((w) => w.runtimeType == Flex),
+  ),
+);
 
 /// 大字板里正好是 [text] 的小字（写短了也按完整的文案找）。
 Finder _onBoard(String text) =>

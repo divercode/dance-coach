@@ -5,6 +5,8 @@ import '../beat/eights.dart';
 import '../beat/metronome.dart';
 import '../models.dart';
 import '../practice_engine.dart';
+import '../remote/remote_controller.dart';
+import '../remote/remote_panel.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
 
@@ -16,6 +18,7 @@ class SettingsSheet extends StatefulWidget {
     required this.beat,
     required this.click,
     required this.bigBoard,
+    required this.remote,
     required this.onStartTapAlong,
     required this.onAutoDetect,
     required this.onCancelDetect,
@@ -29,6 +32,9 @@ class SettingsSheet extends StatefulWidget {
 
   /// 全屏大字板用特大号（FEAT-06 2.4），改了马上生效。
   final ValueNotifier<bool> bigBoard;
+
+  /// 遥控器（FEAT-08 2.6）：点“遥控器”打开的面板用它试键、改音量键开关。
+  final RemoteController remote;
 
   /// 关掉设置面板，开始跟拍。
   final VoidCallback onStartTapAlong;
@@ -75,6 +81,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       Store.saveBigBoard(v);
                     },
                   ),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('遥控器'),
+                  subtitle: const Text('用自拍器、翻页笔、键盘控制，不用走回来点屏幕'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => showRemotePanel(context, widget.remote),
                 ),
                 const SizedBox(height: 8),
                 const _SectionTitle('节拍'),

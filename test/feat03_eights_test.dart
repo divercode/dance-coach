@@ -212,6 +212,38 @@ void main() {
       // 结尾：最近的"1"在 59 秒之后的 63 秒超出，改用 59 秒
       expect(snapPoint(g, sec(61.5), SnapMode.one, sec(62))!.time, sec(59));
     });
+
+    test('之后的第一个对齐点（BUG-06 2.2）：正好在点上算这一个，超出视频末尾就没有', () {
+      Duration? next(
+        double from,
+        SnapMode mode, {
+        BeatGrid grid = grid120,
+        double duration = 60,
+      }) => nextSnapPoint(grid, sec(from), mode, sec(duration))?.time;
+
+      expect(next(4.5, SnapMode.one), sec(8));
+      expect(next(8, SnapMode.one), sec(8));
+      expect(next(8.001, SnapMode.one), sec(12));
+      expect(next(4.6, SnapMode.beat), sec(5));
+      expect(next(4.5, SnapMode.beat), sec(4.5));
+      // 四拍一组的网格，"1"就是半个八拍。
+      const four = BeatGrid(bpm: 120, beatsPerBar: 4);
+      expect(next(4.5, SnapMode.one, grid: four), sec(6));
+      // 视频末尾。
+      expect(next(8.5, SnapMode.one, duration: 12), sec(12));
+      expect(next(8.5, SnapMode.one, duration: 11.9), isNull);
+      expect(next(11.8, SnapMode.beat, duration: 11.9), isNull);
+      expect(next(4.5, SnapMode.off), isNull);
+
+      // 一拍的长度不是整毫秒：从对齐点自己找，找到的还是它，不会被舍入误差推到下一个。
+      const g = BeatGrid(bpm: 128.3, downbeat: Duration(milliseconds: 1234));
+      for (var i = 1; i < 300; i++) {
+        expect(
+          nextSnapPoint(g, g.beatTime(i), SnapMode.beat, sec(600))!.beat.index,
+          i,
+        );
+      }
+    });
   });
 
   // ------------------------------------------------------------ UT-04 按拍移动

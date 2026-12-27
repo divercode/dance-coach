@@ -61,6 +61,7 @@ const PracticeState kOpenedBefore = PracticeState(beatDetected: 'silent');
 /// - [defaults]：上次用过的练习设置（新视频沿用）；null 表示还没有存过。
 /// - [metronome]：节拍器设置（开着、念数等）。
 /// - [bigBoard]：设置里打开过“全屏大字”。
+/// - [prefs]：另外存过的设置，原样写进去。
 /// - [withVideo] 为 false：没有上次的视频，停在"选择一个视频"的空状态。
 Future<PlayerHarness> pumpPlayer(
   WidgetTester tester, {
@@ -75,6 +76,7 @@ Future<PlayerHarness> pumpPlayer(
   PracticeConfig? defaults,
   MetronomeSettings? metronome,
   bool bigBoard = false,
+  Map<String, Object> prefs = const {},
   Skin skin = Skin.classic,
   Color videoColor = const Color(0xFF888888),
   bool withVideo = true,
@@ -101,6 +103,7 @@ Future<PlayerHarness> pumpPlayer(
     if (defaults != null) 'defaultConfig': jsonEncode(defaults.toJson()),
     if (metronome != null) 'metronome': jsonEncode(metronome.toJson()),
     if (bigBoard) 'bigBoard': true,
+    ...prefs,
   });
 
   p.video = HarnessVideo(
@@ -176,6 +179,9 @@ class PlayerHarness {
 
   /// 发给原生端 `dance_coach/native` 的调用。
   final List<MethodCall> nativeCalls = [];
+
+  /// 系统说声音从哪里出，见 [AudioOutput]。
+  String audioOutput = AudioOutput.speaker;
 
   /// 发给系统的调用（全屏时的系统栏、屏幕方向，震动等）。
   final List<MethodCall> systemCalls = [];
@@ -362,7 +368,7 @@ class PlayerHarness {
         case 'frameRate':
           return fps;
         case 'audioOutput':
-          return AudioOutput.speaker;
+          return audioOutput;
         case 'clickLoad':
           return {'ok': true, 'engine': (call.arguments as Map)['mode']};
         case 'clickPlay':

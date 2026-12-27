@@ -64,6 +64,7 @@ BigBoardLayout? _layout(
   EdgeInsets insets = EdgeInsets.zero,
   EdgeInsets safeArea = EdgeInsets.zero,
   double digitWidth = 0.6,
+  int digits = 1,
   int noteRows = 3,
 }) => bigBoardLayout(
   viewport: viewport,
@@ -72,6 +73,7 @@ BigBoardLayout? _layout(
   insets: insets,
   safeArea: safeArea,
   digitWidth: digitWidth,
+  digits: digits,
   noteRows: noteRows,
 );
 
@@ -498,7 +500,7 @@ void main() {
       final seen = <BigBoardSpot>{};
       for (final size in [_phone, _landscape, const Size(1280, 800)]) {
         for (final digitWidth in _digitWidths.values.toSet()) {
-          for (final large in [false, true]) {
+          for (final (large, digits) in [(false, 1), (true, 1), (false, 2)]) {
             void check(
               String what,
               Iterable<double> values,
@@ -513,6 +515,7 @@ void main() {
                   large: large,
                   safeArea: safeArea,
                   digitWidth: digitWidth,
+                  digits: digits,
                 )!.spot;
                 if (spot == last) continue;
                 expect(
@@ -520,7 +523,7 @@ void main() {
                       (last == BigBoardSpot.left && spot == BigBoardSpot.right),
                   isTrue,
                   reason:
-                      '$size 数字宽 $digitWidth 特大 $large $what '
+                      '$size 数字宽 $digitWidth 共 $digits 位 特大 $large $what '
                       '到 $value 时从 $last 换到 $spot',
                 );
                 seen.add(last = spot);
@@ -572,6 +575,61 @@ void main() {
       )!;
       expect(l.spot, BigBoardSpot.onVideo);
       expect(l.numberSize, closeTo(78.8, 1e-9));
+    });
+
+    test('写遍数到了两位数：按两位的宽度选地方，缩到 0.85 倍以下才放得下就原样压在画面上', () {
+      const roboto = 0.579;
+      const huangYou = 0.509;
+      // (屏幕, 安全区, 数字宽, 特大号) → 放哪里、几号字。
+      final cases = {
+        // 两位连留空要 99 宽，黑边 76，缩到 0.75 倍才放得下。
+        (_phone, _holeLeft, roboto, false): (BigBoardSpot.onVideo, 78.8),
+        // 黄油体窄，缩到 0.851 倍正好放得下。
+        (_phone, _holeLeft, huangYou, false): (BigBoardSpot.right, 67.07),
+        (_phone, _holeRight, huangYou, false): (BigBoardSpot.left, 67.07),
+        // 黑边 91.7，缩到 0.88 倍。
+        (_landscape, EdgeInsets.zero, roboto, false): (
+          BigBoardSpot.left,
+          72.25,
+        ),
+        // 特大号两位都放不进去，按原来的大小，不能和没开一样大。
+        for (final width in [roboto, huangYou]) ...{
+          (_phone, _holeLeft, width, true): (BigBoardSpot.onVideo, 126.08),
+          (_landscape, EdgeInsets.zero, width, true): (
+            BigBoardSpot.onVideo,
+            131.52,
+          ),
+        },
+        // 竖屏的黑边在上面，宽度足够。
+        (_portrait, EdgeInsets.zero, roboto, false): (BigBoardSpot.top, 82.2),
+        (_portrait, EdgeInsets.zero, roboto, true): (BigBoardSpot.top, 131.52),
+      };
+      for (final MapEntry(key: (size, safeArea, width, large), value: expected)
+          in cases.entries) {
+        BigBoardLayout at(int digits) => _layout(
+          size,
+          16 / 9,
+          large: large,
+          safeArea: safeArea,
+          digitWidth: width,
+          digits: digits,
+          noteRows: 0,
+        )!;
+        final reason = '$size 数字宽 $width 特大 $large';
+        final l = at(2);
+        expect(l.spot, expected.$1, reason: reason);
+        expect(l.numberSize, closeTo(expected.$2, 0.01), reason: reason);
+        expect(
+          l.numberSize,
+          greaterThanOrEqualTo(at(1).numberSize * 0.85),
+          reason: '$reason 和一位数比',
+        );
+        expect(
+          l.numberSize * width * 2 + 8,
+          lessThanOrEqualTo(l.area.width + 1e-9),
+          reason: '$reason 两位数加留空放得下',
+        );
+      }
     });
 
     test('特大号按宽度缩过以后高度又不够：从缩过的大小算，再缩掉一半以上才换到画面上', () {

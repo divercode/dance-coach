@@ -22,6 +22,9 @@ import '../models.dart';
 import '../native_bridge.dart';
 import '../practice_engine.dart';
 import '../practice_moves.dart';
+import '../remote/remote_controller.dart';
+import '../remote/remote_flash.dart';
+import '../remote/remote_keys.dart';
 import '../skin/skin.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
@@ -41,11 +44,14 @@ enum _NudgeTarget { a, b }
 /// 拍号（[BeatBadge]）的高度。字体放大也不变，提示条照着往下让。
 const double _kBadgeHeight = 58;
 
-/// 比这矮的竖屏手机，播放页控制区收紧（FEAT-07 AC-9）。
-const double _kShortScreen = 700;
+/// 竖屏上给画面留这么高，控制区还放得下，就不用收紧（FEAT-07 4.5）。
+const double _kGoodVideoHeight = 300;
 
-/// 控制区再放宽，也给画面留这么高。
+/// 控制区收紧了也放不下，再高也要给画面留这么高。
 const double _kMinVideoHeight = 200;
+
+/// 播放键这一行下面的留白；收紧时是 4。
+const double _kControlsBottom = 10;
 
 /// 撤销按钮上的字（FEAT-07 2.3）。
 const String _kUndo = '撤销';
@@ -154,6 +160,16 @@ class _PlayerScreenState extends State<PlayerScreen>
   final StartLatencyTracker _latency = StartLatencyTracker.instance;
   PracticePhase? _lastPhase;
 
+  /// 点播放键点出来的说明（分解练习用不了……），接着的倒计时不收它。
+  Notice? _startNote;
+
+  /// 这次倒计时写在大数字上面的话，例如“第 4 个八拍”，见 [_sayRange]。
+  String? _countNote;
+
+  /// 控制区除了播放键那一行，其余几行不算留白有多高（见 [_fitControls]）。排好以后量；
+  /// 第一次还没量，先按经典皮肤、字体不放大算。
+  double _rowsHeight = 262;
+
   /// 最近一次开始播放（进入播放、倒计时、休息）到现在多久；没在播放时停着（OPT-06 TC-09）。
   final Stopwatch _sincePlayStart = Stopwatch();
 
@@ -166,6 +182,15 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 退、进、换段、重来的命令还有几个没做完，见 [_jump]。
   int _jumps = 0;
 
+  /// 刚要求引擎做、还没做完的事，做完了是 null。命令要过一会儿才做完（声音要提前时，起播前
+  /// 还得多等），这期间引擎报的状态、位置都是旧的，紧接着再点别的按钮照这个算（FEAT-07 4.6）。
+  /// practicing：做完以后是不是在练；waiting：是不是先倒计时、休息；from：从哪里开始，
+  /// null 是位置不变；step：分解练习的第几步，null 是不变。
+  ({bool practicing, bool waiting, Duration? from, int? step})? _asked;
+
+  /// 上面这些还有几件没做完。
+  int _asks = 0;
+
   /// 上一次换段（或“练这个八拍”、改网格后对齐）的结果，接着换时用。
   SegmentRange? _lastRange;
 
@@ -174,6 +199,33 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 设置面板开着时，A、B 是照哪个网格设的。
   BeatGrid? _settingsGrid;
+
+  /// 自拍器、翻页笔、键盘（FEAT-08）。跟拍面板开着、被别的页面盖着时不响应；
+  /// 正在输入文字由它自己判断。这几样变了要调 [RemoteController.sync]。
+  late final RemoteController _remote = RemoteController(
+    canRespond: () =>
+        mounted &&
+        _engine != null &&
+        !_tapAlong &&
+        ModalRoute.of(context)?.isCurrent == true,
+    onAction: _onRemote,
+    onFirstKey: () {
+      _remoteHintDue = true;
+      _maybeRemoteHint();
+    },
+  );
+
+  /// 画面中间闪一下遥控的动作。
+  final RemoteFlashController _flash = RemoteFlashController();
+
+  /// 第一次收到遥控器的按键了，“遥控器已连上”还没说，见 [_maybeRemoteHint]。
+  bool _remoteHintDue = false;
+
+  /// 正显示着的“遥控器已连上”和它出来的时刻。没显示够就没了，还要再说一次。
+  (Notice?, Duration)? _remoteHintShown;
+
+  /// 全屏的控件是遥控器按了暂停才出来的，没有用手碰过。
+  bool _chromeByRemote = false;
 
   /// 当前发声方式、当前输出方式（外放 / 有线 / 蓝牙）的声音提前量（OPT-07 3.2）。
   /// 每帧现取：插拔耳机、连上蓝牙后，下一拍起就用新方式的值。
@@ -242,11 +294,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     final onTop = ModalRoute.of(context)?.isCurrent ?? true;
     if (onTop == _onTop) return;
     _onTop = onTop;
+    _remote.sync();
     if (onTop) {
       // 现在正在重建，提示要等这一帧画完再出。
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _maybePromptCalibrate(),
-      );
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _maybePromptCalibrate();
+        _maybeRemoteHint();
+      });
     }
   }
 
@@ -283,11 +337,16 @@ class _PlayerScreenState extends State<PlayerScreen>
     NativeBridge.takeSharedText().then((text) {
       if (text != null) _openBili(text);
     });
+    _notice.addListener(_maybeRemoteHint);
+    _flash.addListener(_maybeRemoteHint);
+    _remote.attach();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _remote.detach();
+    _flash.dispose();
     _flushSave();
     _ticker.dispose();
     _engine?.removeListener(_onEngineChanged);
@@ -405,17 +464,35 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 设 A/B 点：有节拍网格时按设置对齐到"1"或拍子，并提示对齐到了哪里（2.2）。
   void _setPoint(PracticeEngine engine, _NudgeTarget target) {
     final before = _segmentNow(engine);
-    var t = engine.position.value;
+    final here = engine.position.value;
     final grid = _beat.grid;
-    final snap = grid == null
+    final mode = engine.config.snapMode;
+    var snap = grid == null
         ? null
-        : snapPoint(grid, t, engine.config.snapMode, engine.player.duration);
-    if (snap != null) t = snap.time;
-    // 在 B 或 B 之后设 A：开始选新的一段，旧的 B 不要了（BUG-06 2.2）。照旧交换的话，
-    // 得到的是一段没想要的。
+        : snapPoint(grid, here, mode, engine.player.duration);
+    // 对齐以后 A、B 至少要隔这么远，不然引擎会拉成 0.5 秒，B 就不在拍子上了。
+    // 存下的 A 是整毫秒，按拍对齐、一拍正好 0.5 秒时留 1 毫秒余量。
+    final minGap = kMinSegment - const Duration(milliseconds: 1);
+    final a = engine.a;
     final b = engine.b;
+    // B 对齐到了 A 的同一个"1"上（或者 A 前面，可点的地方在 A 后面）：改用 A 后面的
+    // 下一个对齐点，没有了就用实际位置（BUG-06 2.2）。明确点在 A 前面另一个"1"上的照旧交换。
+    final pushed =
+        target == _NudgeTarget.b &&
+        snap != null &&
+        a != null &&
+        snap.time - a < minGap &&
+        (here >= a || a - snap.time < minGap);
+    if (pushed) {
+      snap = nextSnapPoint(grid!, a + minGap, mode, engine.player.duration);
+    }
+    final t = snap?.time ?? here;
+    // 在 B 或 B 之后设 A：开始选新的一段，旧的 B 不要了（BUG-06 2.2）。照旧交换的话，
+    // 得到的是一段没想要的。对齐以后离 B 不到 0.5 秒的也算。
     final reselect =
-        target == _NudgeTarget.a && engine.a != null && b != null && t >= b;
+        target == _NudgeTarget.a &&
+        b != null &&
+        (snap != null ? b - t < minGap : a != null && t >= b);
     if (reselect) {
       engine.setRange(t, null);
     } else if (target == _NudgeTarget.a) {
@@ -430,9 +507,12 @@ class _PlayerScreenState extends State<PlayerScreen>
       before,
       reselect
           ? 'A 已设好，听到结尾再点设 B'
+          : pushed
+          ? _pushedMessage(engine, aligned: snap != null)
           : snap != null
           ? snapMessage(snap, grid!)
           : null,
+      always: pushed,
     );
     // 没在播放时跳到对齐后的位置，能看到那一帧。
     if (snap != null && engine.phase != PracticePhase.playing) {
@@ -441,17 +521,23 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
+  /// B 没有设在最近的对齐点上时，说清楚设到了哪里、现在是哪一段。
+  String _pushedMessage(PracticeEngine engine, {required bool aligned}) {
+    final range = segmentLabel(engine.a!, engine.b!, _beat.grid);
+    if (aligned) return 'B 离 A 太近，改到了后面：$range';
+    final what = engine.config.snapMode == SnapMode.one ? '"1"' : '拍子';
+    return '后面没有$what了，B 没有对齐：$range';
+  }
+
   /// 主播放键。从头开始练时，分解练习用不了就说明原因（第 4 节）。
   void _onPlayPressed(PracticeEngine engine) {
     final starting =
-        engine.phase == PracticePhase.idle ||
-        engine.phase == PracticePhase.finished;
-    // 小屏、横屏上提示条会压在倒计时的大数字上：没有按钮的先收起来。
-    if (starting &&
-        engine.practiceMode &&
-        engine.config.countdownType != CountdownType.off) {
-      _notice.hidePlain();
-    }
+        _asked?.practicing != true && // 刚点过、还没开始：这一下是停下
+        (engine.phase == PracticePhase.idle ||
+            engine.phase == PracticePhase.finished);
+    // 旧的提示先收起来，留下的就是这一下点出来的说明，开始倒计时时不收它（见 [_onEngineChanged]）。
+    final counting = starting && _startsWithCountdown(engine);
+    if (counting) _notice.hidePlain();
     if (starting &&
         engine.practiceMode &&
         engine.config.drillMode != DrillMode.off) {
@@ -466,13 +552,19 @@ class _PlayerScreenState extends State<PlayerScreen>
         _toast('段落较长，建议拆成几段');
       }
     }
-    engine.togglePlay();
+    if (counting) _startNote = _notice.current;
+    _ask(
+      engine.togglePlay(),
+      practicing: !_willPractice,
+      waiting: counting,
+      from: starting && engine.practiceMode ? engine.startPoint : _asked?.from,
+    );
   }
 
   /// 分解练习的进度："第 2/4 步 · 1～2 八拍 · 第 1/3 遍"（2.5）。
   String? _drillProgress(PracticeEngine engine, {bool short = false}) {
     final plan = engine.drillPlan;
-    if (plan.isEmpty) return null;
+    if (plan.isEmpty || !_drillShown(engine)) return null;
     final i = engine.drillStepIndex.clamp(0, plan.length - 1);
     final parts = [
       '第 ${i + 1}/${plan.length} 步',
@@ -487,8 +579,17 @@ class _PlayerScreenState extends State<PlayerScreen>
   //
   // 屏幕上的按钮和遥控器（FEAT-08）都调用这里的方法。
 
+  /// 要不要显示分解练习。A、B 没有都设好、又在自由播放（包括暂停）时不显示：没有在按步练，
+  /// 写"第 1/19 步"会看不懂（BUG-06 2.10）。
+  bool _drillShown(PracticeEngine engine) =>
+      engine.looping ||
+      (engine.a != null && engine.b != null) ||
+      engine.phase == PracticePhase.idle ||
+      engine.phase == PracticePhase.finished;
+
   /// 分解成 2 步以上。只有 1 步的按不分解显示：那时要的是换段，不是上一步、下一步（2.2）。
-  bool _multiStep(PracticeEngine engine) => engine.drillPlan.length > 1;
+  bool _multiStep(PracticeEngine engine) =>
+      engine.drillPlan.length > 1 && _drillShown(engine);
 
   /// 界面上显示第几遍，0 是不显示。
   int _shownLoop(PracticeEngine engine) => _parked ? 0 : engine.loopIndex;
@@ -502,46 +603,95 @@ class _PlayerScreenState extends State<PlayerScreen>
   ///
   /// 命令要过一会儿才做完，这期间引擎报的还是旧位置、旧计划，节拍器照着排会多念一声，
   /// 所以先把排好的都清掉，做完之前 [_onFrame] 不排新的。
-  void _jump(Future<void> Function() command) {
+  ///
+  /// 其余的参数见 [_asked]。
+  void _jump(
+    Future<void> Function() command, {
+    required bool practicing,
+    bool waiting = false,
+    Duration? from,
+    int? step,
+  }) {
     _metro.jumped();
+    _cancelCountdown();
+    _countNote = null;
     _jumps++;
-    command().whenComplete(() => _jumps--);
+    _ask(
+      command().whenComplete(() => _jumps--),
+      practicing: practicing,
+      waiting: waiting,
+      from: from,
+      step: step,
+    );
   }
+
+  /// 记下刚要求引擎做的 [command]，见 [_asked]。
+  void _ask(
+    Future<void> command, {
+    required bool practicing,
+    bool waiting = false,
+    Duration? from,
+    int? step,
+  }) {
+    _asks++;
+    _asked = (
+      practicing: practicing,
+      waiting: waiting,
+      from: from,
+      step: step ?? _asked?.step,
+    );
+    command.whenComplete(() {
+      if (--_asks == 0) _asked = null;
+    });
+  }
+
+  /// 点过的都做完以后，是不是在练。
+  bool get _willPractice => _asked?.practicing ?? _practicing;
+
+  /// 点过的都做完以后，是不是在倒计时、休息。
+  bool _willWait(PracticeEngine engine) => _asked?.waiting ?? _counting(engine);
+
+  /// 点过的都做完以后，视频在哪里。
+  Duration _positionAfter(PracticeEngine engine) =>
+      _asked?.from ?? engine.positionNow;
+
+  /// 从头开始练要先倒计时。
+  bool _startsWithCountdown(PracticeEngine engine) =>
+      engine.practiceMode && engine.config.countdownType != CountdownType.off;
 
   /// 从 A 点重新开始练，遍数从 1 算；不在练习模式时从头播放。
   void _restart(PracticeEngine engine) {
     _mover.reset();
-    final waiting =
-        engine.phase == PracticePhase.countdown ||
-        engine.phase == PracticePhase.resting;
-    _jump(() {
-      if (waiting) {
-        // 倒计时、休息快完时视频可能已经提前起播了，先停好，不然重来以后视频会停着不走。
-        engine.stop();
-      } else {
-        // 快到 B 点时引擎已经排好了跳回，重来时不会取消，节拍器会照着那个旧的时刻等，漏念第一拍。
-        // 换练习设置会取消；这里设置没变，只是借它取消。
-        engine.updateConfig(engine.config);
-      }
-      return engine.restart();
-    });
+    _jump(
+      engine.restart,
+      practicing: true,
+      waiting: _startsWithCountdown(engine),
+      from: engine.practiceMode ? engine.startPoint : Duration.zero,
+      step: 0,
+    );
   }
 
   /// 退（−1）、进（+1）一个八拍；没有网格是 3 秒。
   void _moveEight(int direction) {
     final engine = _engine;
     if (engine == null) return;
-    if (engine.phase == PracticePhase.countdown ||
-        engine.phase == PracticePhase.resting) {
+    if (_willWait(engine)) {
       // 人还没开始跳：退是这一遍重新等一次，进没有意义。
-      if (direction < 0) _jump(engine.rewait);
+      if (direction < 0) {
+        _jump(
+          engine.rewait,
+          practicing: true,
+          waiting: true,
+          from: _asked?.from,
+        );
+      }
       return;
     }
     if (engine.startSerial != _moverSerial) _mover.reset();
     _moverSerial = engine.startSerial;
     final now = _clock.elapsed;
     final target = _mover.move(
-      position: engine.positionNow,
+      position: _positionAfter(engine),
       direction: direction,
       duration: engine.player.duration,
       now: now,
@@ -552,7 +702,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast(kNoMoreRoomText);
       return;
     }
-    _jump(() => engine.seek(target));
+    _jump(() => engine.seek(target), practicing: _willPractice, from: target);
     if (engine.phase != PracticePhase.playing) return;
     // 跳过去的第一拍马上就到，等视频走起来再排就晚了。
     _metro.prime(
@@ -587,7 +737,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast(direction < 0 ? kFirstSegmentText : kLastSegmentText);
       return;
     }
-    if (_practicing) {
+    if (_willPractice) {
       _setSegment(engine, r);
       _restart(engine);
     } else {
@@ -595,10 +745,10 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 不用 loadSegment：它排队以后才换 A、B，连着点时下一次读到的还是旧的。
       engine.stop();
       _setSegment(engine, r);
-      engine.seek(r.a);
+      _ask(engine.seek(r.a), practicing: false, from: r.a);
       setState(() => _parked = true);
     }
-    _toast(r.label);
+    _sayRange(r.label);
   }
 
   void _setSegment(PracticeEngine engine, SegmentRange r) {
@@ -615,7 +765,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final before = _segmentNow(engine);
     final r = eightAt(
       grid,
-      engine.positionNow,
+      _positionAfter(engine),
       engine.player.duration,
       loop: _loopBounds(engine),
     );
@@ -624,9 +774,26 @@ class _PlayerScreenState extends State<PlayerScreen>
     _toastUndoable(engine, UndoableAction.practiceHere, before, r.label);
   }
 
+  /// 上一步（−1）、下一步（+1）。最后一步正在播，或者练够了在等，“下一步”是练完了；
+  /// 停着、倒计时、休息时还没练，不能算练完，只说到头了（FEAT-08 2.1）。
   void _jumpStep(PracticeEngine engine, int direction) {
+    final step = _asked?.step ?? engine.drillStepIndex;
+    final index = step + direction;
+    final past = index >= engine.drillPlan.length;
+    final waiting = _willWait(engine);
+    final running = _willPractice || engine.waitingNextStep;
+    if (index < 0 || (past && (waiting || !running))) {
+      _toast(index < 0 ? kFirstStepText : kLastStepText);
+      return;
+    }
     _mover.reset();
-    engine.jumpStep(direction);
+    final practicing = running && !past;
+    _jump(
+      () => engine.jumpStep(direction),
+      practicing: practicing,
+      waiting: practicing && _startsWithCountdown(engine),
+      step: past ? step : index,
+    );
   }
 
   /// 拖时间轴。
@@ -654,6 +821,101 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
+  // ------------------------------------------------------------ 免手遥控（FEAT-08）
+
+  /// 遥控器、键盘按了一下：做的事和点屏幕上的按钮完全一样，画面中间闪一下做了什么。
+  ///
+  /// 人在远处用不着控件，全屏时不把它们带出来；只有停下来时例外，和点画面停下一样（FEAT-06 2.2）。
+  void _onRemote(RemoteAction action) {
+    final engine = _engine;
+    if (engine == null) return;
+    switch (action) {
+      case RemoteAction.playPause:
+        // 命令要过一会儿才做完，做之前先看清是暂停、取消还是播放。上一下可能也还没做完，
+        // 按它做完以后的样子算。
+        final stopping = _willPractice;
+        final (IconData icon, String label) = _playIcon(
+          !stopping
+              ? PracticePhase.paused
+              : _willWait(engine)
+              ? PracticePhase.countdown
+              : PracticePhase.playing,
+        );
+        _onPlayPressed(engine);
+        if (stopping && _fullscreen && !_chromeVisible) {
+          _chromeByRemote = true;
+          setState(() => _chromeVisible = true);
+        }
+        _flash.show(action, label: label, icon: icon);
+      case RemoteAction.restart:
+        _restart(engine);
+        // 只有一个键的自拍器：第一下是暂停，把控件带出来了，第二下从头再来要收回去。
+        if (_chromeByRemote && _fullscreen && _chromeVisible) {
+          setState(() => _chromeVisible = false);
+        }
+        _flash.show(action);
+      case RemoteAction.next || RemoteAction.previous:
+        final direction = action == RemoteAction.next ? 1 : -1;
+        final (String label, IconData? icon) = _remoteMoveLabel(
+          engine,
+          direction,
+        );
+        _remoteNext(direction);
+        _flash.show(action, label: label, icon: icon);
+    }
+  }
+
+  /// [_remoteNext] 这时做的是什么，用词和图标跟屏幕上的按钮一样。只有倒计时、休息里的
+  /// 退、进例外：这时退是重新等一次，进什么都不做（[_moveEight]），照按钮写会以为真的动了。
+  (String, IconData?) _remoteMoveLabel(PracticeEngine engine, int direction) {
+    if (_multiStep(engine)) return (direction < 0 ? '上一步' : '下一步', null);
+    if (engine.a != null && engine.b != null) {
+      return (direction < 0 ? '上一段' : '下一段', null);
+    }
+    if (_willWait(engine)) {
+      return direction < 0
+          ? ('重新等一次', Icons.replay_rounded)
+          : ('还没开始', Icons.hourglass_empty_rounded);
+    }
+    final side = sideButton(
+      direction: direction,
+      phase: engine.phase,
+      grid: _beat.grid,
+      fullscreen: true,
+    );
+    return (side.tooltip, side.icon);
+  }
+
+  /// 第一次收到遥控器的按键后说一次“遥控器已连上”（2.5）。
+  ///
+  /// 等画面空下来再说：别的提示（声音载入失败、撤销……）更要紧，不能顶掉；动作名、
+  /// 倒计时和休息的大数字正显示着时，小屏上会叠在一起。这几样没了都会再来问一次。
+  ///
+  /// 刚出来就被下一次按键的提示换掉、被倒计时收起来，人还没看清，等画面空了再说一次。
+  void _maybeRemoteHint() {
+    if (_remoteHintShown case (final hint, final since)
+        when !identical(_notice.current, hint)) {
+      _remoteHintShown = null;
+      _remoteHintDue = _clock.elapsed - since < const Duration(seconds: 3);
+    }
+    if (!_remoteHintDue) return;
+    // 收起一条提示后往往马上接着出下一条，等手头的事做完再看。
+    scheduleMicrotask(() {
+      if (!mounted ||
+          !_remoteHintDue ||
+          !_onTop ||
+          _flash.visible ||
+          _notice.current != null ||
+          _engine?.phase == PracticePhase.countdown ||
+          _engine?.phase == PracticePhase.resting) {
+        return;
+      }
+      _remoteHintDue = false;
+      _toast(remoteFirstHint);
+      _remoteHintShown = (_notice.current, _clock.elapsed);
+    });
+  }
+
   SegmentUndo _segmentNow(PracticeEngine engine, {bool withConfig = false}) =>
       SegmentUndo(
         a: engine.a,
@@ -665,12 +927,14 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 做完 [action] 说一句 [message]；原来的 A、B 没了就带上“撤销”。
   ///
   /// 能撤销的只有提示条上这个按钮，记录跟着它走：到时间、被别的提示换掉，就都没了。
+  /// [always]：上一次的还能撤销时也要说，按钮跟着换到这一句上。
   void _toastUndoable(
     PracticeEngine engine,
     UndoableAction action,
     SegmentUndo before,
-    String? message,
-  ) {
+    String? message, {
+    bool always = false,
+  }) {
     final a = engine.a;
     final b = engine.b;
     final key = _videoKey;
@@ -684,9 +948,24 @@ class _PlayerScreenState extends State<PlayerScreen>
         actionLabel: _kUndo,
         onAction: () => _undoSegment(slot),
       );
-    } else if (message != null && _notice.current?.actionLabel != _kUndo) {
-      // 上一次的还能撤销时不说这句：顶掉那个按钮，原来的 A、B 就找不回来了。
-      _toast(message);
+    } else if (message != null) {
+      final shown = _notice.current;
+      if (shown?.actionLabel != _kUndo) {
+        _sayRange(message);
+      } else if (always) {
+        _toast(message, actionLabel: _kUndo, onAction: shown!.onAction);
+      }
+      // 上一次的还能撤销时，别的话不说：顶掉那个按钮，原来的 A、B 就找不回来了。
+    }
+  }
+
+  /// 说一句现在练的是哪一段。接着要倒计时的，写在倒计时的大数字上面，不另弹提示（2.3）。
+  void _sayRange(String label) {
+    if (_asked?.waiting == true) {
+      _notice.hide();
+      _countNote = label;
+    } else {
+      _toast(label);
     }
   }
 
@@ -696,11 +975,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     final old = slot.take(_videoKey);
     if (engine == null || old == null) return;
     _mover.reset();
-    engine.stop();
+    var last = engine.stop();
     engine.setRange(old.a, old.b);
     engine.setLoopEnabled(old.loopEnabled);
-    if (old.config case final config?) engine.updateConfig(config);
-    if (old.a case final a?) engine.seek(a);
+    if (old.config case final config?) last = engine.updateConfig(config);
+    if (old.a case final a?) last = engine.seek(a);
+    _ask(last, practicing: false, from: old.a);
     setState(() => _parked = true);
   }
 
@@ -722,7 +1002,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       last: _lastRange,
     );
     if (r == null) return;
-    engine.setRange(r.a, r.b);
+    // 不是用户在选段：正在自由播放（跟拍、练完接着放）的，不因为这个变成循环练习。
+    engine.setRange(r.a, r.b, byUser: false);
     _lastRange = r;
   }
 
@@ -878,6 +1159,7 @@ class _PlayerScreenState extends State<PlayerScreen>
         _mirrored = saved?.mirrored ?? !preMirrored;
         _savedSnapshot = _snapshot();
       });
+      _remote.sync();
       _applyMusicVolume();
       // FEAT-04：没有网格、也没识别过的视频，后台自动识别一次。
       // 修订 V6：旧版本只存了 BPM 的网格（起拍点不可信）也识别，识别出来先问再替换。
@@ -947,6 +1229,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 第一拍按那个时刻排；起播延迟够长时就不用再等。
   Duration _preRoll(Duration from, double speed, int serial, Duration latency) {
     if (!_beat.active) return Duration.zero;
+    if (_asks > 1) return Duration.zero; // 又点了别的，这一次马上作废：不等，也不念
     final leadMs = _leadMs;
     final d = _metro.startDelay(
       grid: _beat.grid,
@@ -981,12 +1264,29 @@ class _PlayerScreenState extends State<PlayerScreen>
       _ticker.stop();
     }
     if (_practicing) _parked = false;
+    if (engine.phase != PracticePhase.countdown && _asked?.waiting != true) {
+      _countNote = null;
+    }
     // 换了状态（开始倒计时、休息、播放、停下）时顺便看一下声音从哪里出（OPT-05 E3）。
     if (engine.phase != _lastPhase) {
       _lastPhase = engine.phase;
       _latency.refreshOutput();
-      // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
-      if (_fullscreen) _scheduleHide();
+      // 开始倒计时，不管是怎么进来的，都收起没有按钮的提示：小屏、横屏上它会压在大数字上
+      // （BUG-06 2.3）。点播放键点出来的说明留着。
+      if (engine.phase == PracticePhase.countdown) {
+        if (_notice.current != _startNote) _notice.hidePlain();
+        _startNote = null;
+      }
+      if (_fullscreen) {
+        // 练完停下时控件自己出来：看得到练完了，也点得到重来（FEAT-06 2.2）。
+        // 分解练习一步练够了停下也一样，提示让人点的“下一步”就在顶栏里。
+        if (engine.phase == PracticePhase.finished || engine.waitingNextStep) {
+          _chromeByRemote = false;
+          if (!_chromeVisible) setState(() => _chromeVisible = true);
+        }
+        // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
+        _scheduleHide();
+      }
       // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
       if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
       if (!_practicing) {
@@ -1009,6 +1309,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _checkPendingDetect();
     _updateClickActive();
     _scheduleSave();
+    _maybeRemoteHint();
   }
 
   /// 节拍网格或节拍器设置变了：同步给按拍倒计时，保存。
@@ -1308,12 +1609,19 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_engine == null) return;
     if (_fullscreen) await _exitFullscreen();
     if (!mounted) return;
-    setState(() => _tapAlong = true);
+    _setTapAlong(true);
+  }
+
+  void _setTapAlong(bool open) {
+    setState(() => _tapAlong = open);
+    _remote.sync();
   }
 
   void _finishTapAlong(BeatGrid grid) {
+    final old = _beat.grid;
     _beat.setGrid(grid);
-    setState(() => _tapAlong = false);
+    if (_engine case final engine?) _realign(engine, old);
+    _setTapAlong(false);
     _toast('节拍已设置：BPM ${grid.bpm.toStringAsFixed(1)}');
   }
 
@@ -1583,6 +1891,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             beat: _beat,
             click: _click,
             bigBoard: _bigBoard,
+            remote: _remote,
             onStartTapAlong: () {
               Navigator.pop(context);
               _startTapAlong();
@@ -1636,6 +1945,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   Future<void> _enterFullscreen() async {
     final aspect = _controller?.value.aspectRatio ?? 16 / 9;
+    _chromeByRemote = false;
     setState(() {
       _fullscreen = true;
       _chromeVisible = true;
@@ -1665,23 +1975,33 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   /// 播放中连续 3 秒没有触摸就把控件藏起来；暂停、倒计时、休息时一直显示。
-  /// 进入播放、手指离开屏幕、控件点出来时都从头计时。
+  /// 进入播放、手指离开屏幕、控件点出来时都从头计时。遥控器不碰屏幕，会正好在到时间前按下
+  /// 暂停：引擎还没停下来，也不能藏。
   void _scheduleHide() {
     _hideTimer?.cancel();
     if (_engine?.phase != PracticePhase.playing || _fingers.isNotEmpty) return;
     _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (!mounted || !_fullscreen || !_chromeVisible) return;
+      final engine = _engine;
+      if (!mounted || !_fullscreen || !_chromeVisible || engine == null) return;
+      if (!_willPractice || _willWait(engine)) return;
       setState(() => _chromeVisible = false);
     });
   }
 
   void _onFullscreenTouch(PointerEvent e) {
     if (e is PointerDownEvent) {
-      if (_fingers.isEmpty) _pinched = false;
+      _chromeByRemote = false;
       _fingers.add(e.pointer);
       if (_fingers.length > 1) _pinched = true;
     } else {
       _fingers.remove(e.pointer);
+      // 都抬起了，等这一下的手势判完再清：当场清掉，两根手指轻点又会算成点画面。
+      // 不清的话，读屏、语音控制点画面没有反应：它们的点击不带手指按下的事件。
+      if (_fingers.isEmpty) {
+        scheduleMicrotask(() {
+          if (_fingers.isEmpty) _pinched = false;
+        });
+      }
     }
     if (_fullscreen) _scheduleHide();
   }
@@ -1738,7 +2058,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   ) {
     final skin = SkinScope.of(context);
     const white = Colors.white;
-    final (IconData playIcon, String playTip) = _playIcon(engine);
+    final (IconData playIcon, String playTip) = _playIcon(engine.phase);
     final speed = engine.currentSpeed;
     final trainer = engine.config.trainerEnabled;
     final duration = engine.player.duration;
@@ -1749,6 +2069,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final narrow = room < 600;
     // 一行也不宽裕（小手机横屏）：按钮收窄一点，给时间留地方。
     final tight = room < 800;
+    final overBar = _counting(engine) && screen.width > screen.height;
     final labelStyle = TextStyle(
       color: white,
       fontSize: 15,
@@ -1793,7 +2114,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final grid = _beat.settings.showBeat ? _beat.grid : null;
     BigBoardContent? board() => bigBoardContent(
       phase: engine.phase,
-      beat: grid?.at(engine.position.value).number,
+      beat: grid?.shownAt(engine.position.value).number,
       practiceMode: engine.practiceMode,
       loopIndex: loopIndex,
       loopLabel: loopLabel,
@@ -2020,7 +2341,7 @@ class _PlayerScreenState extends State<PlayerScreen>
               a: engine.a,
               b: engine.b,
               grid: _beat.grid,
-              highlight: engine.drillRange,
+              highlight: _drillShown(engine) ? engine.drillRange : null,
               onSeek: (t) => _seek(engine, t),
             ),
             if (narrow) ...[
@@ -2078,12 +2399,15 @@ class _PlayerScreenState extends State<PlayerScreen>
               ),
             ),
             // 从屏幕边量起：上面让开顶栏，下面让开进度条和按钮；大字板再让开它。
+            // 横屏上倒计时、休息时盖住顶栏，再往下就压到大数字了（FEAT-07 2.3）。
             NoticeBar(
               controller: _notice,
-              top: insets.top + (_chromeVisible ? 72 : 12),
+              top: insets.top + (_chromeVisible && !overBar ? 72 : 12),
               bottom:
                   insets.bottom + (!_chromeVisible ? 12 : (narrow ? 158 : 110)),
+              compact: overBar,
             ),
+            Positioned.fill(child: RemoteFlash(controller: _flash)),
           ],
         ),
       ),
@@ -2108,7 +2432,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
-  (IconData, String) _playIcon(PracticeEngine engine) => switch (engine.phase) {
+  (IconData, String) _playIcon(PracticePhase phase) => switch (phase) {
     PracticePhase.playing => (Icons.pause, '暂停'),
     PracticePhase.countdown || PracticePhase.resting => (Icons.close, '取消'),
     _ => (Icons.play_arrow, '播放'),
@@ -2155,48 +2479,44 @@ class _PlayerScreenState extends State<PlayerScreen>
         child: SafeArea(
           child: ListenableBuilder(
             listenable: Listenable.merge([engine, _beat]),
-            builder: (context, _) => OrientationBuilder(
-              builder: (context, orientation) {
-                final screenHeight = MediaQuery.sizeOf(context).height;
-                // 矮屏：控制区收紧，也让它多占一点，不滚动就够得着播放键（FEAT-07 AC-9）。
-                final dense =
-                    orientation == Orientation.portrait &&
-                    screenHeight < _kShortScreen;
-                final video = _videoArea(engine, controller, dense: dense);
+            builder: (context, _) => LayoutBuilder(
+              builder: (context, box) {
+                final portrait = box.maxWidth <= box.maxHeight;
+                final (:dense, :limit) = _fitControls(
+                  box.maxHeight,
+                  portrait: portrait,
+                );
+                final video = _videoArea(
+                  engine,
+                  controller,
+                  dense: portrait && dense,
+                );
                 final controls = _tapAlong
-                    ? TapAlongPanel(
-                        engine: engine,
-                        beatsPerBar: _beat.grid?.beatsPerBar ?? 8,
-                        onDone: _finishTapAlong,
-                        onCancel: () => setState(() => _tapAlong = false),
+                    ? SingleChildScrollView(
+                        child: TapAlongPanel(
+                          engine: engine,
+                          beatsPerBar: _beat.grid?.beatsPerBar ?? 8,
+                          onDone: _finishTapAlong,
+                          onCancel: () => _setTapAlong(false),
+                        ),
                       )
                     : _controls(engine, dense: dense);
-                if (orientation == Orientation.landscape) {
+                if (!portrait) {
                   return Row(
                     children: [
                       Expanded(child: video),
-                      SizedBox(
-                        width: 380,
-                        child: SingleChildScrollView(child: controls),
-                      ),
+                      SizedBox(width: 380, child: controls),
                     ],
                   );
                 }
-                return LayoutBuilder(
-                  builder: (context, box) => Column(
-                    children: [
-                      Expanded(child: video),
-                      ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxHeight: math.max(
-                            screenHeight * 0.52,
-                            dense ? box.maxHeight - _kMinVideoHeight : 0,
-                          ),
-                        ),
-                        child: SingleChildScrollView(child: controls),
-                      ),
-                    ],
-                  ),
+                return Column(
+                  children: [
+                    Expanded(child: video),
+                    ConstrainedBox(
+                      constraints: BoxConstraints(maxHeight: limit),
+                      child: controls,
+                    ),
+                  ],
                 );
               },
             ),
@@ -2384,11 +2704,16 @@ class _PlayerScreenState extends State<PlayerScreen>
           if (_loading) const Center(child: CircularProgressIndicator()),
           // 上面让开一排按钮和拍号，下面让开右下角那排按钮。矮屏上画面只剩两百多高，
           // 都让开就放不下了：长的提示可以伸到那排按钮上，点上去还是点按钮。
+          // 倒计时、休息时挪到最上面，盖住那排按钮，给大数字让地方（FEAT-07 2.3）。
           NoticeBar(
             controller: _notice,
-            top: _beatBadge(engine) == null ? 60 : 60 + _kBadgeHeight + 4,
+            top: _counting(engine)
+                ? 8
+                : (_beatBadge(engine) == null ? 60 : 60 + _kBadgeHeight + 4),
             bottom: dense ? 12 : 60,
+            compact: _counting(engine),
           ),
+          Positioned.fill(child: RemoteFlash(controller: _flash)),
         ],
       ),
     );
@@ -2429,17 +2754,30 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 倒计时、休息的大数字。
   List<Widget> _phaseOverlays(PracticeEngine engine, Skin skin) => [
     if (engine.phase == PracticePhase.countdown && !engine.countdownWaiting)
-      CountdownOverlay(
+      _bigNumber(
         // 按拍倒计时显示念的数（五六七八），和报数、左上角拍号一致（FEAT-03 2.4）。
-        number: '${engine.countdownNumber ?? engine.countdownRemaining}',
-        caption: skin.countdownCaption,
+        '${engine.countdownNumber ?? engine.countdownRemaining}',
+        _countNote ?? skin.countdownCaption,
       ),
     if (engine.phase == PracticePhase.resting)
-      CountdownOverlay(
-        number: '${engine.restRemaining}',
-        caption: skin.restCaption,
-      ),
+      _bigNumber('${engine.restRemaining}', skin.restCaption),
   ];
+
+  /// 提示条在的时候，大数字让到它下面（FEAT-07 2.3）。
+  Widget _bigNumber(String number, String caption) =>
+      ValueListenableBuilder<double>(
+        valueListenable: _notice.extent,
+        builder: (context, extent, _) => CountdownOverlay(
+          number: number,
+          caption: caption,
+          clearTop: extent == 0 ? 0 : extent + 4,
+        ),
+      );
+
+  /// 在倒计时或休息，画面中间是大数字。
+  bool _counting(PracticeEngine engine) =>
+      engine.phase == PracticePhase.countdown ||
+      engine.phase == PracticePhase.resting;
 
   String? _loopLabel(PracticeEngine engine, Skin skin) {
     if (_drillProgress(engine, short: true) case final p?) return p;
@@ -2448,16 +2786,62 @@ class _PlayerScreenState extends State<PlayerScreen>
     return skin.loopLabel(loop, engine.config.repeatCount);
   }
 
-  /// [dense]：矮屏上把行距和播放键收小，按钮的点击范围不变。
-  Widget _controls(PracticeEngine engine, {required bool dense}) {
+  /// 控制区要不要收紧（[_controls] 的 dense）、最高多少。[room] 是状态栏和导航条中间这么高。
+  ///
+  /// 按量出来的高度算放不放得下，不看屏幕有多高：字体放大、换皮肤、开渐进加速，控制区都会变高。
+  ({bool dense, double limit}) _fitControls(
+    double room, {
+    required bool portrait,
+  }) {
+    final full =
+        _rowsHeight +
+        _rowSpace(dense: false) +
+        SkinPlayButton.fullSize(SkinScope.of(context)) +
+        _kControlsBottom;
+    // 横屏在画面旁边，整个高度都能用。
+    if (!portrait) return (dense: full > room, limit: room);
+    // 平常半屏多一点；画面够大时可以再高一点。
+    final usual = MediaQuery.sizeOf(context).height * 0.52;
+    final roomy = math.max(usual, room - _kGoodVideoHeight);
+    if (full <= roomy) return (dense: false, limit: roomy);
+    return (dense: true, limit: math.max(usual, room - _kMinVideoHeight));
+  }
+
+  /// [_controlRows] 里的留白一共多高：最上面、三处 gap、两处 rowTop。
+  double _rowSpace({required bool dense}) =>
+      dense ? 4 + 3 * 2 : 6 + 3 * 6 + 2 * 4;
+
+  /// 播放键这一行固定在最下面，任何屏幕上都不用先滚动；上面几行放不下时自己滚动（FEAT-07 AC-9）。
+  /// [dense]：放不下时把行距和播放键收小，按钮的点击范围不变。
+  Widget _controls(PracticeEngine engine, {required bool dense}) => Column(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      Flexible(
+        child: SingleChildScrollView(
+          child: ReportHeight(
+            onHeight: (h) {
+              final rows = h - _rowSpace(dense: dense);
+              if (!mounted || (rows - _rowsHeight).abs() < 0.5) return;
+              setState(() => _rowsHeight = rows);
+            },
+            child: _controlRows(engine, dense: dense),
+          ),
+        ),
+      ),
+      Padding(
+        padding: EdgeInsets.fromLTRB(12, 0, 12, dense ? 4 : _kControlsBottom),
+        child: _transportRow(engine, dense: dense),
+      ),
+    ],
+  );
+
+  Widget _controlRows(PracticeEngine engine, {required bool dense}) {
     final theme = Theme.of(context);
     final duration = engine.player.duration;
     final gap = SizedBox(height: dense ? 2 : 6);
     final rowTop = dense ? 0.0 : 4.0;
     return Padding(
-      padding: dense
-          ? const EdgeInsets.fromLTRB(12, 4, 12, 4)
-          : const EdgeInsets.fromLTRB(12, 6, 12, 10),
+      padding: EdgeInsets.fromLTRB(12, dense ? 4 : 6, 12, 0),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -2467,7 +2851,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             a: engine.a,
             b: engine.b,
             grid: _beat.grid,
-            highlight: engine.drillRange,
+            highlight: _drillShown(engine) ? engine.drillRange : null,
             onSeek: (t) => _seek(engine, t),
           ),
           Padding(
@@ -2516,7 +2900,6 @@ class _PlayerScreenState extends State<PlayerScreen>
               topPadding: rowTop,
             ),
           gap,
-          _transportRow(engine, dense: dense),
         ],
       ),
     );
@@ -2647,7 +3030,11 @@ class _PlayerScreenState extends State<PlayerScreen>
             padding: EdgeInsets.zero,
             minimumSize: const Size(0, 38),
           ),
-          child: Text(label, maxLines: 1, softWrap: false),
+          // 窄屏、大字体放不下时缩小，不能截断：−0.5 和 −0.1 会看不出来（BUG-06 2.11）。
+          child: FittedBox(
+            fit: BoxFit.scaleDown,
+            child: Text(label, maxLines: 1, softWrap: false),
+          ),
         ),
       ),
     );
@@ -2831,7 +3218,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   Widget _transportRow(PracticeEngine engine, {required bool dense}) {
-    final (IconData icon, String tip) = _playIcon(engine);
+    final (IconData icon, String tip) = _playIcon(engine.phase);
     // 每个小按钮平分剩下的宽度，窄屏（360dp）上也不会挤出屏幕。
     Widget slot(Widget button) => Expanded(child: Center(child: button));
     // 练着的时候是退、进一个八拍，停着时是逐帧（FEAT-07 2.1）。

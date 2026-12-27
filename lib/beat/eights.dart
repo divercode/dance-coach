@@ -37,6 +37,22 @@ SnapResult? snapPoint(
   return null;
 }
 
+/// [from]（含）之后的第一个对齐点；超出视频末尾或不吸附时返回 null。
+/// B 对齐后和 A 离得太近时用（BUG-06 2.2）。
+SnapResult? nextSnapPoint(
+  BeatGrid grid,
+  Duration from,
+  SnapMode mode,
+  Duration duration,
+) {
+  if (mode == SnapMode.off) return null;
+  final step = mode == SnapMode.one ? grid.beatsPerBar : 1;
+  // 正好在对齐点上时，换算的舍入误差不能把它跳过去。
+  final k = (grid.beatIndexAt(from) / step - 1e-4).ceil();
+  final b = grid.beat(k * step);
+  return b.time <= duration ? SnapResult(b.time, b) : null;
+}
+
 /// 吸附后的提示文字。
 String snapMessage(SnapResult r, BeatGrid grid) {
   final group = grid.beatsPerBar == 8 ? '八拍' : '四拍';

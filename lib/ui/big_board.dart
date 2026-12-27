@@ -17,7 +17,7 @@ import 'view_framing.dart';
 const double kBigBoardScale = 0.2;
 const double kBigBoardLargeScale = 0.32;
 
-/// 特大号为了放进左右黑边最多缩到原来的几倍（约是短边的 0.27 倍）。
+/// 特大号、两位数以上的遍数为了放进左右黑边最多缩到原来的几倍（特大号约是短边的 0.27 倍）。
 const double kBigBoardMinFit = 0.85;
 
 /// 小字是数字的 0.3 倍，最小 16。
@@ -171,6 +171,7 @@ class BigBoardLayout {
 /// [safeArea] 是刘海、圆角，[insets] 是控件显示时顶栏、底栏、提示条占掉的地方。
 /// 两个都从屏幕边缘量起，同一边取大的。
 /// [digitWidth] 是最宽的数字有几个字号宽，各皮肤字体不同，由界面量出来。
+/// [digits] 是大数字有几位：拍号总是一位，没有拍号写遍数时可能有两三位。
 /// [noteRows] 是竖排时小字有几行，最多三行：第几步、第几遍、速度。
 BigBoardLayout? bigBoardLayout({
   required Size viewport,
@@ -179,6 +180,7 @@ BigBoardLayout? bigBoardLayout({
   EdgeInsets safeArea = EdgeInsets.zero,
   EdgeInsets insets = EdgeInsets.zero,
   double digitWidth = 0.6,
+  int digits = 1,
   int noteRows = 3,
 }) {
   final free = Rect.fromLTRB(
@@ -189,7 +191,8 @@ BigBoardLayout? bigBoardLayout({
   );
   final number =
       viewport.shortestSide * (large ? kBigBoardLargeScale : kBigBoardScale);
-  final width = number * digitWidth + 2 * _pad;
+  final numberWidth = digits * digitWidth; // 整个数字有几个字号宽
+  final width = number * numberWidth + 2 * _pad;
   final height = number + 2 * _pad;
   final notes = noteRows == 0 ? 0.0 : noteRows * _noteRow + 2 * _pad;
 
@@ -198,7 +201,7 @@ BigBoardLayout? bigBoardLayout({
     final size = [
       number,
       area.height - 2 * _pad - (axis == Axis.vertical ? notes : 0),
-      (area.width - 2 * _pad) / digitWidth,
+      (area.width - 2 * _pad) / numberWidth,
     ].reduce(math.min);
     if (!(size >= kBigBoardMinNote)) return null;
     return BigBoardLayout(
@@ -222,7 +225,11 @@ BigBoardLayout? bigBoardLayout({
   // 所以缩到 0.85 倍或以上就放得下的也算放得下，place 里缩到刚好放得下。
   // 两侧各看一次就定，左侧要缩一点、右侧能原样放下时也用左侧：要是先找能原样放下的，
   // 左侧稍窄几个 dp 时，黑边一点点变窄会左、右、左、右来回换。
-  final needed = number * (large ? kBigBoardMinFit : 1) * digitWidth + 2 * _pad;
+  //
+  // 遍数到了两位数也一样算。只按一位数选地方的话，练到第 10 遍数字会突然缩掉一半，
+  // 站远了正好看不清，所以宁可换一次位置。
+  final fit = large || digits > 1 ? kBigBoardMinFit : 1.0;
+  final needed = number * fit * numberWidth + 2 * _pad;
   final left = Rect.fromLTRB(free.left, free.top, video.left, free.bottom);
   final right = Rect.fromLTRB(video.right, free.top, free.right, free.bottom);
   final (spot, side) = left.width >= needed
@@ -232,7 +239,7 @@ BigBoardLayout? bigBoardLayout({
     final layout = place(spot, side, Axis.vertical);
     // 控件一显示高度可能就不够了，宁可缩小一点也留在黑边里，不跳到画面上；
     // 比按宽度定好的大小再缩掉一半以上才换地方。
-    final fitted = math.min(number, (side.width - 2 * _pad) / digitWidth);
+    final fitted = math.min(number, (side.width - 2 * _pad) / numberWidth);
     if (layout != null && layout.numberSize >= fitted / 2) return layout;
   }
   final top = Rect.fromLTRB(
@@ -245,7 +252,7 @@ BigBoardLayout? bigBoardLayout({
   if (top.height >= height && top.width >= width + 4 * kBigBoardMinNote) {
     return place(BigBoardSpot.top, top, Axis.horizontal);
   }
-  // 特大号到这里还没放下，就按原来的大小压在画面上，不再为了塞进黑边缩得更小：
+  // 到这里还没放下，就按原来的大小压在画面上，不再为了塞进黑边缩得更小：
   // 打开"全屏大字"就是为了站得更远也看得清，挡住一点画面是说好的。
   final area = Rect.fromLTRB(
     free.left + _margin,
@@ -360,6 +367,7 @@ class _BigBoardState extends State<BigBoard> {
             safeArea: safeArea,
             insets: widget.insets,
             digitWidth: digitWidth,
+            digits: '${content.number}'.length,
             noteRows: _rows(content.notes).length,
           );
           if (layout == null) return const SizedBox.shrink();
@@ -406,13 +414,12 @@ class _BigBoardState extends State<BigBoard> {
   ) {
     final vertical = layout.axis == Axis.vertical;
     final area = layout.area.size;
-    // 遍数可能有两三位，黑边里放不下就只缩小数字，不换地方。
+    // 字号是按这几位数算出来的，一定放得下。
     final digits = '${content.number}';
-    final numberWidth = math.min(
-      digits.length * digitWidth * layout.numberSize,
-      area.width - 2 * _pad,
+    final cell = Size(
+      digits.length * digitWidth * layout.numberSize + 2 * _pad,
+      layout.numberSize + 2 * _pad,
     );
-    final cell = Size(numberWidth + 2 * _pad, layout.numberSize + 2 * _pad);
     final number = Container(
       width: cell.width,
       height: cell.height,

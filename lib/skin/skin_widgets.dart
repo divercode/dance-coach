@@ -173,16 +173,42 @@ void paintHeart(Canvas canvas, Offset c, double r, Paint paint) {
 
 // ================================================================ 倒计时
 
+/// 居中摆放；居中会碰到顶上 [clearTop] 高的提示条时往下让，还放不下就缩小。
+class _BelowNotice extends SingleChildLayoutDelegate {
+  const _BelowNotice(this.clearTop);
+
+  final double clearTop;
+
+  @override
+  BoxConstraints getConstraintsForChild(BoxConstraints box) =>
+      BoxConstraints.loose(
+        Size(box.maxWidth, math.max(0, box.maxHeight - clearTop)),
+      );
+
+  @override
+  Offset getPositionForChild(Size size, Size child) => Offset(
+    (size.width - child.width) / 2,
+    math.max((size.height - child.height) / 2, clearTop),
+  );
+
+  @override
+  bool shouldRelayout(_BelowNotice old) => old.clearTop != clearTop;
+}
+
 /// 盖在视频上的大数字：倒计时和休息共用。
 class CountdownOverlay extends StatelessWidget {
   const CountdownOverlay({
     super.key,
     required this.number,
     required this.caption,
+    this.clearTop = 0,
   });
 
   final String number;
   final String caption;
+
+  /// 顶上这么高被提示条占着，字要让开；没有提示时是 0。
+  final double clearTop;
 
   @override
   Widget build(BuildContext context) {
@@ -197,11 +223,16 @@ class CountdownOverlay extends StatelessWidget {
     );
   }
 
+  Widget _centered(Widget words) => CustomSingleChildLayout(
+    delegate: _BelowNotice(clearTop),
+    child: FittedBox(fit: BoxFit.scaleDown, child: words),
+  );
+
   Widget _classic() {
     return ColoredBox(
       color: Colors.black.withValues(alpha: 0.55),
-      child: Center(
-        child: Column(
+      child: _centered(
+        Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             if (caption.isNotEmpty)
@@ -239,8 +270,8 @@ class CountdownOverlay extends StatelessWidget {
           radius: 0.8,
         ),
       ),
-      child: Center(
-        child: Column(
+      child: _centered(
+        Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Text(
@@ -286,8 +317,8 @@ class CountdownOverlay extends StatelessWidget {
   Widget _manga(Skin skin) {
     return ColoredBox(
       color: Colors.white.withValues(alpha: 0.25),
-      child: Center(
-        child: Column(
+      child: _centered(
+        Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             // 旁白框
@@ -342,8 +373,8 @@ class CountdownOverlay extends StatelessWidget {
   Widget _candy(Skin skin) {
     return ColoredBox(
       color: skin.videoBackground.withValues(alpha: 0.5),
-      child: Center(
-        child: Column(
+      child: _centered(
+        Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             Container(
@@ -652,17 +683,20 @@ class SkinPlayButton extends StatelessWidget {
   final String tooltip;
   final VoidCallback onPressed;
 
-  /// 矮屏上用小一号的（60dp），给其他几行让地方。
+  /// 屏幕上放不下时用小一号的（60dp），给其他几行让地方。
   final bool compact;
 
   static const double _compactSize = 60;
+
+  /// 平常的大小。
+  static double fullSize(Skin skin) => skin.id == SkinId.classic ? 72 : 76;
 
   @override
   Widget build(BuildContext context) {
     final skin = SkinScope.of(context);
     if (skin.id == SkinId.classic) {
       final scheme = Theme.of(context).colorScheme;
-      final size = compact ? _compactSize : 72.0;
+      final size = compact ? _compactSize : fullSize(skin);
       return SizedBox(
         width: size,
         height: size,
@@ -678,7 +712,7 @@ class SkinPlayButton extends StatelessWidget {
         ),
       );
     }
-    final size = compact ? _compactSize : 76.0;
+    final size = compact ? _compactSize : fullSize(skin);
     final BoxDecoration deco = switch (skin.id) {
       SkinId.classic => const BoxDecoration(), // 上面已经处理
       SkinId.stage => BoxDecoration(
