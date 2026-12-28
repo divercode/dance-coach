@@ -23,6 +23,12 @@ abstract class PlayerPort {
   Future<void> setSpeed(double speed);
 }
 
+/// 播放器在这次起播时额外跳转过（BUG-07：停着改的速度没来得及生效，开始播时才让它生效）。
+/// 这次量到的起播延迟包含了跳转和解码，不记进估计值。
+abstract interface class StartSeekHint {
+  bool get startSeeked;
+}
+
 enum PracticePhase { idle, countdown, playing, paused, resting, finished }
 
 /// 练习状态机：AB 循环、重复次数、休息、倒计时、渐进加速。
@@ -175,6 +181,16 @@ class PracticeEngine extends ChangeNotifier {
     _settleTarget = target;
     _settleSince = at ?? _now;
     _settleKind = kind;
+    _sampleOk = true;
+  }
+
+  /// 这次起播量到的延迟能不能记（BUG-07 2.6：播放器开始播时兜底跳转过就不记）。
+  bool _sampleOk = true;
+
+  /// 发完播放命令以后调用。
+  void _afterPlayCommand() {
+    final p = player;
+    if (p is StartSeekHint && (p as StartSeekHint).startSeeked) _sampleOk = false;
   }
 
   // ---------------------------------------------------------------- 起播延迟（OPT-05）
@@ -208,6 +224,7 @@ class PracticeEngine extends ChangeNotifier {
       kind: StartKind.resume,
     );
     await player.play();
+    _afterPlayCommand();
   }
 
   // 离 B 点这么近时每帧精确查位置。至少比跳回延迟长一点，跳回延迟接近 1 秒时也来得及按时刻
@@ -588,7 +605,7 @@ class PracticeEngine extends ChangeNotifier {
         _settling = false;
         final kind = _settleKind;
         _settleKind = null;
-        if (ok && kind != null && _currentSpeed > 0) {
+        if (ok && kind != null && _currentSpeed > 0 && _sampleOk) {
           final measured =
               since -
               Duration(
@@ -777,6 +794,7 @@ class PracticeEngine extends ChangeNotifier {
         kind: StartKind.resume,
       );
       await player.play();
+      _afterPlayCommand();
     }
     _notify();
   }

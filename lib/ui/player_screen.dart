@@ -1236,6 +1236,9 @@ class _PlayerScreenState extends State<PlayerScreen>
           bpm: saved.beatGrid?.bpm ?? saved.bpm,
           grid: saved.beatGrid,
         );
+      } else if (engine.config.speed != 1) {
+        // 新视频用的默认速度不是 1×：打开时就让它生效，第一次开始不用再跳（BUG-07 2.6）。
+        await engine.setSpeed(engine.config.speed);
       }
       engine.addListener(_onEngineChanged);
       _metro.reset();
