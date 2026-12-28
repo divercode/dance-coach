@@ -75,6 +75,13 @@ ComparePage _comparePage({Widget Function()? retake}) {
 int _recStart(Map<Object?, Object?> export) =>
     export['recordingStartMs']! as int;
 
+/// 画 20 帧、走 2 秒（确认框关掉、页面切换要好几帧）。
+Future<void> _frames(WidgetTester tester) async {
+  for (var i = 0; i < 20; i++) {
+    await tester.pump(const Duration(milliseconds: 100));
+  }
+}
+
 void main() {
   tearDown(() => StartLatencyTracker.instance.setOutput(AudioOutput.speaker));
 
@@ -214,5 +221,158 @@ void main() {
         await tester.pumpWidget(const SizedBox());
       }
     });
+  });
+
+  group('UT-03 合成失败（AC-3）', () {
+    testWidgets('有"重试""重录""保存我的录像"；存录像调了存相册；重试成功后正常播放', (tester) async {
+      final f = installFakes(tester);
+      f.native.exportError = 'Codec failure';
+      final page = _comparePage();
+      await tester.pumpWidget(_app(page));
+      await _pumpUntil(
+        tester,
+        () => find.text('没能生成对比视频').evaluate().isNotEmpty,
+      );
+      expect(
+        f.native.exports.length,
+        2,
+        reason: '1080×1920 失败后降到 720×1280 再试一次',
+      );
+      expect(find.text('合成失败：Codec failure'), findsOneWidget);
+      expect(find.text('重试'), findsOneWidget);
+      expect(find.text('重录'), findsOneWidget);
+
+      await tester.tap(find.text('保存我的录像'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(f.native.saved, [page.recordingPath]);
+
+      f.native.exportError = null;
+      await tester.tap(find.text('重试'));
+      await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      expect(find.text('没能生成对比视频'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('HDR 报错换成看得懂的话', (tester) async {
+      final f = installFakes(tester);
+      f.native.exportError = 'HDR input is not supported';
+      await tester.pumpWidget(_app(_comparePage()));
+      await _pumpUntil(
+        tester,
+        () => find.text('没能生成对比视频').evaluate().isNotEmpty,
+      );
+      expect(find.textContaining('原视频是 HDR（高动态范围）格式'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+
+  group('UT-04 没保存时离开要确认（AC-4）', () {
+    /// 从一个首页推进对比页，这样有返回键。
+    Future<ComparePage> push(WidgetTester tester, FakeNative native) async {
+      final page = _comparePage(retake: () => const Text('重录页'));
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => TextButton(
+              onPressed: () =>
+                  Navigator.of(context)
+                      .push(MaterialPageRoute<void>(builder: (_) => page)),
+              child: const Text('打开'),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('打开'));
+      await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      await tester.pump(const Duration(seconds: 1));
+      return page;
+    }
+
+    Future<bool> exists(WidgetTester tester, String path) async =>
+        (await tester.runAsync(() async {
+          await Future<void>.delayed(const Duration(milliseconds: 200));
+          return File(path).existsSync();
+        }))!;
+
+    testWidgets('按返回：先问；取消后录像还在；不要了才删', (tester) async {
+      final f = installFakes(tester);
+      final page = await push(tester, f.native);
+      expect(find.text('还没保存：离开或重录会删掉这条录像'), findsOneWidget);
+
+      await tester.pageBack();
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('这条录像还没保存'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.byType(ComparePage), findsOneWidget);
+      expect(await exists(tester, page.recordingPath), isTrue);
+
+      await tester.pageBack();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text('不要了'));
+      await _frames(tester);
+      expect(find.byType(ComparePage), findsNothing);
+      expect(find.text('打开'), findsOneWidget);
+      expect(await exists(tester, page.recordingPath), isFalse);
+    });
+
+    testWidgets('点重录：先问；选"保存录像"存了对比视频再去重录', (tester) async {
+      final f = installFakes(tester);
+      await push(tester, f.native);
+      await tester.tap(find.text('重录'));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text('取消'));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('重录页'), findsNothing);
+      expect(f.native.saved, isEmpty);
+
+      await tester.tap(find.text('重录'));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text('保存录像'));
+      await _frames(tester);
+      expect(f.native.saved, hasLength(1));
+      expect(
+        f.native.saved.single,
+        contains('compare_'),
+        reason: '存的是合成好的对比视频',
+      );
+      expect(find.text('重录页'), findsOneWidget);
+    });
+
+    testWidgets('已经保存过：直接离开，不再问', (tester) async {
+      final f = installFakes(tester);
+      await push(tester, f.native);
+      await tester.tap(find.text('保存到相册'));
+      await tester.pump(const Duration(milliseconds: 500));
+      expect(find.text('保存的视频就是上面播放的这个'), findsOneWidget);
+      await tester.pageBack();
+      await _frames(tester);
+      expect(find.text('这条录像还没保存'), findsNothing);
+      expect(find.text('打开'), findsOneWidget);
+    });
+  });
+
+  testWidgets('窄屏、字号放大 1.3 倍：对比页的"重录"不贴边、不被切', (tester) async {
+    installFakes(tester);
+    tester.view.physicalSize = const Size(320, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 900),
+            textScaler: TextScaler.linear(1.3),
+          ),
+          child: _comparePage(),
+        ),
+      ),
+    );
+    await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+    expect(tester.takeException(), isNull);
+    final r = tester.getRect(find.text('重录'));
+    expect(r.right, lessThanOrEqualTo(320 - 12), reason: '至少留出页面边距');
+    expect(r.left, greaterThanOrEqualTo(0));
+    await tester.pumpWidget(const SizedBox());
   });
 }

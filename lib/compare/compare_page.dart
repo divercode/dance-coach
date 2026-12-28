@@ -406,16 +406,34 @@ class _ComparePageState extends State<ComparePage> {
 
   Future<void> _leave() async {
     if (!await _confirmLeave() || !mounted) return;
+    // PopScope 要按 canPop = true 重建，确认框也要真正关掉，再返回：
+    // 不然这次返回又会被拦下来，或者落在还没关完的确认框上。
     setState(() => _leaving = true);
-    Navigator.of(context).pop();
+    await _untilOnTop();
+    if (mounted) Navigator.of(context).pop();
   }
 
   Future<void> _retake() async {
     if (!await _confirmLeave() || !mounted) return;
     _leaving = true;
+    await _untilOnTop();
+    if (!mounted) return;
     await Navigator.of(
       context,
     ).pushReplacement(MaterialPageRoute<void>(builder: (_) => widget.retake()));
+  }
+
+  /// 等到这一页重新在最上面（盖在上面的确认框关完了）。
+  Future<void> _untilOnTop() async {
+    final route = ModalRoute.of(context);
+    for (
+      var i = 0;
+      i < 120 && mounted && route != null && !route.isCurrent;
+      i++
+    ) {
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    if (mounted) await WidgetsBinding.instance.endOfFrame;
   }
 
   void _retry() {
@@ -666,7 +684,11 @@ class _ComparePageState extends State<ComparePage> {
                 );
               },
             ),
-            Row(
+            // 窄屏、字号放大时换行，不把"重录"挤出去（BUG-04）。
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 FilterChip(
                   label: const Text('原视频镜像'),
@@ -676,7 +698,6 @@ class _ComparePageState extends State<ComparePage> {
                     _settingsChanged();
                   },
                 ),
-                const SizedBox(width: 8),
                 FilterChip(
                   label: const Text('录像镜像'),
                   selected: _recMirrored,
@@ -685,7 +706,6 @@ class _ComparePageState extends State<ComparePage> {
                     _settingsChanged();
                   },
                 ),
-                const Spacer(),
                 TextButton.icon(
                   onPressed: _retake,
                   icon: const Icon(Icons.replay),
@@ -753,10 +773,11 @@ class _ComparePageState extends State<ComparePage> {
             Row(
               children: [
                 Expanded(
+                  // 没存过时常驻提醒：离开或重录会删掉这条录像（BUG-04 2.2）。
                   child: Text(
-                    '保存的视频就是上面播放的这个',
+                    _everSaved ? '保存的视频就是上面播放的这个' : '还没保存：离开或重录会删掉这条录像',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: skin.muted,
+                      color: _everSaved ? skin.muted : theme.colorScheme.error,
                     ),
                   ),
                 ),
