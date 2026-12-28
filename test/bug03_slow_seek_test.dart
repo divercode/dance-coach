@@ -147,6 +147,58 @@ void main() {
     }
   });
 
+  // BUG-09 复查第 7 条：段短时还在量这一次就要排下一次跳回。这次特别慢（卡了一下）也不能马上
+  // 拿它提前下一次跳回（这一段已经有 3 个以上样本时只信估计），不然下一圈只放一点点。
+  for (final seg in [1.0, 1.5]) {
+    test('AC-3 段长 $seg 秒、平时 264ms、第 7 次 900ms：只影响那一遍', () {
+      final t = tracker();
+      final gaps = <int>[];
+      fakeAsync((async) {
+        final s = o3.Sim(
+          async,
+          grid: const BeatGrid(bpm: 120),
+          config: const PracticeConfig(
+            countdownType: CountdownType.off,
+            repeatCount: 14,
+          ),
+        );
+        int jumpNo() => s.player.seekCalls.where((c) => c.$2 == sec(8)).length;
+        int latOf(int n) => n == 7 ? 900 : 264;
+        s.player.latency = ms(120);
+        s.player.seekLatencyFor = (_) => ms(latOf(jumpNo()));
+        s.engine
+          ..startLatency = ((k) => t.estimate(k, a: s.engine.nextStartPoint))
+          ..latencySettled = ((k) => t.settled(k, a: s.engine.nextStartPoint))
+          ..onStartLatency = ((k, d) =>
+              t.record(k, d, a: s.engine.measuredStart))
+          ..setA(sec(8))
+          ..setB(sec(8 + seg));
+        s.engine.togglePlay();
+        s.run(sec((seg + 1) * 14 + 3));
+        final arrivals = [
+          for (final (i, (at, _))
+              in s.player.seekCalls.where((c) => c.$2 == sec(8)).indexed)
+            at.inMilliseconds + latOf(i + 1),
+        ];
+        for (var i = 1; i < arrivals.length; i++) {
+          gaps.add(arrivals[i] - arrivals[i - 1]);
+        }
+      });
+      final want = (seg * 1000).round();
+      // 前两圈在学；之后只有慢的那一次本身（晚 636ms）。
+      final bad = [
+        for (final g in gaps.skip(2))
+          if ((g - want).abs() > 20) g,
+      ];
+      expect(bad, hasLength(1), reason: '圈与圈的间隔 $gaps');
+      expect(
+        (bad.single - want - 636).abs(),
+        lessThanOrEqualTo(20),
+        reason: '$gaps',
+      );
+    });
+  }
+
   test('AC-4 真的变慢了（第 4 次起一直 500ms）：最多 3 遍跟上', () {
     final offs = loopSeg(tracker(), 8, (k) => k >= 4 ? 500 : 150, 9);
     expectFrom(offs.sublist(0, 3), 2, what: '变慢前');
@@ -325,14 +377,35 @@ void drillTests() {
     final m = StartLatencyModel();
     const o = 'speaker';
     const v = 'vid';
-    m.record(o, StartKind.seek, 380, video: v, segment: StartLatencyModel.segmentOf(v, sec(8.10)));
-    m.record(o, StartKind.seek, 120, video: 'other', segment: StartLatencyModel.segmentOf('other', sec(3)));
+    m.record(
+      o,
+      StartKind.seek,
+      380,
+      video: v,
+      segment: StartLatencyModel.segmentOf(v, sec(8.10)),
+    );
+    m.record(
+      o,
+      StartKind.seek,
+      120,
+      video: 'other',
+      segment: StartLatencyModel.segmentOf('other', sec(3)),
+    );
     final moved = StartLatencyModel.segmentOf(v, sec(8.15));
     expect(moved, isNot(StartLatencyModel.segmentOf(v, sec(8.10))));
     expect(m.estimateMs(o, StartKind.seek, video: v, segment: moved), 380);
     // 差两格（0.5 秒）以上就不算同一段，退到这个视频的。
-    m.record(o, StartKind.seek, 200, video: v, segment: StartLatencyModel.segmentOf(v, sec(20)));
+    m.record(
+      o,
+      StartKind.seek,
+      200,
+      video: v,
+      segment: StartLatencyModel.segmentOf(v, sec(20)),
+    );
     final far = StartLatencyModel.segmentOf(v, sec(9));
-    expect(m.estimateMs(o, StartKind.seek, video: v, segment: far), 290); // 这个视频的中位数
+    expect(
+      m.estimateMs(o, StartKind.seek, video: v, segment: far),
+      290,
+    ); // 这个视频的中位数
   });
 }

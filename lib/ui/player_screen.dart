@@ -1218,6 +1218,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 估计值按要跳去的那一段取（分解练习换步时是下一步），实测记进刚跳到的这一段。
       engine.startLatency = (k) =>
           _latency.estimate(k, a: engine.nextStartPoint);
+      engine.latencySettled = (k) =>
+          _latency.settled(k, a: engine.nextStartPoint);
       engine.onStartLatency = (k, d) =>
           _latency.record(k, d, a: engine.measuredStart);
       // 停着跳到一段起点用了多久，当这一段第一次跳回的估计（BUG-08 2.4）。
@@ -1324,7 +1326,8 @@ class _PlayerScreenState extends State<PlayerScreen>
     _metro.onFrame(
       grid: _beat.grid,
       settings: _beat.settings,
-      position: engine.positionNow,
+      position: engine.beatPosition,
+      notBefore: engine.beatFloor,
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing && engine.positionSettled,
       // 跳转后还没确认走起来：已排好的那一声照常响（OPT-07 3.1）。

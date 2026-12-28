@@ -465,6 +465,16 @@ class StartLatencyTracker extends ChangeNotifier {
 
   int count(StartKind kind) => _model.count(_output, kind);
 
+  /// 估计已经有 3 个以上样本（跳回按这一段 [a] 的）：离群的单次不会改动它（BUG-09）。
+  bool settled(StartKind kind, {Duration? a}) =>
+      _model.count(
+        _output,
+        kind,
+        video: kind == StartKind.seek ? _video : null,
+        segment: kind == StartKind.seek ? _segment(a) : null,
+      ) >=
+      3;
+
   /// 这一段（起点 [a]）还没有跳回的估计，值得趁倒计时真的跳一次来量（BUG-08 2.4）。
   bool needsSeekProbe(Duration a) {
     final seg = _segment(a);
