@@ -662,11 +662,24 @@ class MetronomeDriver {
   final List<(int, Duration)> _startAts = [];
   static const Duration _recentFor = Duration(milliseconds: 400);
 
-  void _remember(BeatGrid grid, int index) {
+  /// 记下刚念过第 [index] 拍。[serial] 是它所属的那次开始（第一拍和跟着排的几拍）：它们常常在那次
+  /// 开始的计划时刻之前就念出来了（声音提前量、字的起点），要记成"那次开始之后"的，否则计划时刻
+  /// 一过就不算刚念过，跳转后又念一遍（合并 v0.4.0 时发现，FEAT-07"1"只念一次）。
+  void _remember(BeatGrid grid, int index, {int? serial}) {
     _recentIndex = index;
     _recentGrid = grid;
     _recentWall = _lastWall;
-    _recentStart = _startsFired;
+    var start = _startsFired;
+    if (serial != null) {
+      Duration? own;
+      for (final e in _startAts) {
+        if (e.$1 == serial) own = e.$2;
+      }
+      if (own != null) {
+        start += _startAts.where((e) => e.$2 <= own!).length;
+      }
+    }
+    _recentStart = start;
   }
 
   Duration? _lastPos;
@@ -889,7 +902,7 @@ class MetronomeDriver {
       // 记下念过了，后面不再念一次。分解练习换到下一步时起点就是上一步的 B，位置是连着的，
       // 不会当成跳转，要在这里接上。
       if (_lastFired == beat.index - 1) _lastFired = beat.index;
-      _remember(grid, beat.index);
+      _remember(grid, beat.index, serial: serial);
       _firedSerial = serial;
       play(level, volume, beat.number);
     });
@@ -924,7 +937,7 @@ class MetronomeDriver {
         Timer(d.isNegative ? Duration.zero : d, () {
           final last = _lastFired;
           if (last == null || k > last) _lastFired = k;
-          _remember(grid, k);
+          _remember(grid, k, serial: serial);
           play(lv, volume, b.number);
         }),
       ));

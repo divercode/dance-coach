@@ -257,16 +257,11 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (_shortLoopWarned == key || !mounted) return;
     _shortLoopWarned = key;
     final bt = AudioOutput.isBluetooth(_latency.output);
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(
-        SnackBar(
-          content: Text(
-            '这一段太短，${bt ? '蓝牙下' : ''}报数对不上（每遍的“一”会晚一点）',
-          ),
-          duration: const Duration(seconds: 6),
-        ),
-      );
+    // 用顶部的提示条，不用贴底的 SnackBar（BUG-06 1.2：会挡住播放键）。
+    _toast(
+      '这一段太短，${bt ? '蓝牙下' : ''}报数对不上（每遍的“一”会晚一点）',
+      long: true,
+    );
   }
 
   /// 第一次用某种输出方式开节拍器、这种方式还没校准过：提示一次"自动校准一次"（FEAT-05 2.4；

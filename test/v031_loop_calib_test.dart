@@ -1,4 +1,6 @@
 // v0.3.1：短段循环丢拍、提前量不小于段长、跳回延迟 500ms（OPT-08 Y1～Y3）。
+import 'package:dance_coach/beat/beat_grid.dart';
+import 'package:dance_coach/beat/metronome.dart';
 import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
 import 'package:fake_async/fake_async.dart';
@@ -44,6 +46,7 @@ List<int> beatsIn(double a, double seg) => [
 void main() {
   y2y3Tests();
   seamTests();
+  firstBeatRecentTests();
   group('Y1 非整拍短段：每一遍听到的数都等于段里的拍子', () {
     for (final a in [8.0, 8.5, 8.3]) {
       for (final speed in [1.0, 1.5, 0.5]) {
@@ -265,5 +268,58 @@ void seamTests() {
         });
       }
     }
+  });
+}
+
+void firstBeatRecentTests() {
+  test('第一拍在开始的计划时刻之前就念了，计划时刻过后跳转、下一次的计划也排上了：不再念一遍', () {
+    fakeAsync((async) {
+      const grid = o3.o3Grid; // 120 BPM，第 24 拍在 12 秒，是"1"
+      final heard = <(Duration, int)>[];
+      final driver = MetronomeDriver(
+        (_, _, n) => heard.add((async.elapsed, n)),
+        soundLead: (_, _) => ms(25), // 字的起点：比计划时刻早 25ms 念
+      );
+      const settings = MetronomeSettings(enabled: true);
+      final at = async.elapsed + ms(100);
+      driver.prime(
+        grid: grid,
+        settings: settings,
+        from: sec(12),
+        at: at,
+        speed: 1,
+        serial: 5,
+        now: async.elapsed,
+      );
+      async.elapse(ms(100));
+      expect(heard.map((h) => h.$2), [1]);
+      // 下一次开始（另一段，A 在 8 秒）的计划先排上了，第一拍的下标不再是 24。
+      driver.prime(
+        grid: grid,
+        settings: settings,
+        from: sec(8),
+        at: at + sec(5),
+        speed: 1,
+        serial: 6,
+        now: async.elapsed,
+      );
+      // 视频在计划时刻走起来；第一帧时位置还差一点没到 12 秒 + 25ms（被当成刚跳过来）。
+      for (var t = 10; t <= 300; t += 10) {
+        driver.onFrame(
+          grid: grid,
+          settings: settings,
+          position: sec(12) + ms(t - 15),
+          speed: 1,
+          playing: true,
+          wall: at + ms(t),
+        );
+        async.elapse(ms(10));
+      }
+      expect(
+        heard.where((h) => h.$2 == 1).length,
+        1,
+        reason: '$heard',
+      );
+    });
   });
 }
