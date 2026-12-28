@@ -124,8 +124,12 @@ class StackExporter(private val context: Context, private val handler: Handler) 
                 }
         }
 
+        // HDR 视频（iPhone 默认拍的）先转成普通颜色（BUG-04 1.4）。默认"保留 HDR"时，
+        // 手机有 HDR 编码器就会保留，而拼接两路画面的 DefaultVideoCompositor 遇到 HDR 帧
+        // 直接报 "HDR input is not supported."（media3-effect 1.11.1）。普通视频不受影响。
         val composition = Composition.Builder(listOf(top, bottom))
             .setVideoCompositorSettings(layout)
+            .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
             .build()
 
         val t = Transformer.Builder(context)

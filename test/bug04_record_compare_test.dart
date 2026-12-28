@@ -437,4 +437,16 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   });
+
+  test('AC-6 合成时把 HDR 转成普通颜色（检查 StackExporter.kt；安卓端没有单元测试环境）', () {
+    final src = File(
+      'android/app/src/main/kotlin/com/dancecoach/dance_coach/StackExporter.kt',
+    ).readAsStringSync();
+    expect(
+      RegExp(
+        r'Composition\.Builder\([\s\S]*?\.setHdrMode\(\s*Composition\.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL\s*\)[\s\S]*?\.build\(\)',
+      ).hasMatch(src),
+      isTrue,
+    );
+  });
 }
