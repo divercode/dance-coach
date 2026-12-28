@@ -268,6 +268,11 @@ class StartLatencyModel {
     return ok;
   }
 
+  /// 这一段已经有跳回的估计：真正的跳回样本（含相邻一格），或者停着量过（BUG-08 2.4）。
+  bool hasSegmentSeek(String output, String segment) =>
+      _segmentMedian(output, segment) != null ||
+      _median(_samples[_probeKey(output, segment)]) != null;
+
   /// 这一段停着跳到起点量过的（测试、日志用）。
   List<int> probes(String output, String segment) =>
       List.unmodifiable(_samples[_probeKey(output, segment)] ?? const <int>[]);
@@ -445,6 +450,12 @@ class StartLatencyTracker extends ChangeNotifier {
   );
 
   int count(StartKind kind) => _model.count(_output, kind);
+
+  /// 这一段（起点 [a]）还没有跳回的估计，值得趁倒计时真的跳一次来量（BUG-08 2.4）。
+  bool needsSeekProbe(Duration a) {
+    final seg = _segment(a);
+    return seg != null && !_model.hasSegmentSeek(_output, seg);
+  }
 
   /// 记一次"停着跳到这一段起点、到跳好"用的时间（BUG-08 2.4），写一行日志。没有视频时不记。
   void recordProbe(Duration took, {required Duration a}) {

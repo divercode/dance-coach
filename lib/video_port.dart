@@ -82,9 +82,11 @@ class VideoPlayerPort implements PlayerPort, StartSeekHint, SeekAwarePort {
 
   @override
   Future<void> seekTo(Duration position) async {
+    final before = await controller.position ?? controller.value.position;
     await controller.seekTo(position);
     // 播放中跳转也记下：暂停 → 跳转 → 开始（退 / 进）时要等它（播放中 play() 不会清掉）。
-    _seeked = true;
+    // 跳到同一毫秒播放器什么都不做（isBuffering 只闪一下），不算跳过。
+    if (before.inMilliseconds != position.inMilliseconds) _seeked = true;
   }
 
   @override

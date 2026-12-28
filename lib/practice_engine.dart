@@ -218,6 +218,9 @@ class PracticeEngine extends ChangeNotifier {
   /// 刚打开视频时那一跳不算（播放器还在起步）。
   void Function(Duration took, Duration a)? onSeekProbe;
 
+  /// 这一段（起点 [a]）还没有跳回的估计（没有真正的跳回样本、也没停着量过）。
+  bool Function(Duration a)? needSeekProbe;
+
   /// 开始前最多等跳转跳好这么久，还没好就照常开始、这次不记起播延迟（BUG-08 2.1）。
   static const Duration maxSeekWait = Duration(seconds: 2);
 
@@ -514,14 +517,27 @@ class PracticeEngine extends ChangeNotifier {
   /// 正在等跳好：来了会作废它的命令就马上不等了。
   Completer<void>? _waitCancel;
 
+  /// 有一次开始因为后来点的命令作废了（还停在"播放中"、视频没放）。
+  bool _abortedStart = false;
+
   Future<void> _serialStart(Future<void> Function() fn) {
     final mine = ++_startEpoch;
     final cancel = _waitCancel;
     _waitCancel = null;
     if (cancel != null && !cancel.isCompleted) cancel.complete();
-    return _serial(() {
+    return _serial(() async {
       _runEpoch = mine;
-      return fn();
+      await fn();
+      // 让前面那次开始作废的命令自己却什么都没做就返回了（例如已经在自由播放时又叫
+      // playFree、已经是第一步还点上一步）：不能停在"播放中"却不放，重新开始那一次
+      // （第一次验收第 10 条）。
+      if (_abortedStart &&
+          !_disposed &&
+          mine == _startEpoch &&
+          _phase == PracticePhase.playing) {
+        await _play(fresh: true);
+        _notify();
+      }
     });
   }
 
@@ -822,11 +838,15 @@ class PracticeEngine extends ChangeNotifier {
     // 先跳好再开始（BUG-08 2.1）：刚跳过（⟲、换段、退 / 进、自由播放从头、停着改了速度……）
     // 就等播放器解码到目标，再排第一拍、发播放命令。没跳过的不等。
     var ready = true;
+    _abortedStart = false;
     final p = player;
     if (fresh && p is SeekAwarePort && (p as SeekAwarePort).seekBusy) {
       final mine = _runEpoch;
       if (mine != _startEpoch) return; // 还没开始等就已经被后来点的取代了
-      // 点了开始就当场算"播放中"：按钮马上变成暂停，这时再点播放键就是停下。
+      // 点了开始就当场算"播放中"：按钮马上变成暂停，这时再点播放键就是停下。等的时候位置还
+      // 没确认（[positionSettled] 是 false），节拍器不按位置念，第一拍只由 [preRoll] 排一次
+      // （第一次验收第 9 条：暂停改速度马上继续，第一拍的字念了两遍）。
+      _beginSettle(_settling ? _settleTarget : position.value);
       if (_phase != PracticePhase.playing) {
         _phase = PracticePhase.playing;
         _notify();
@@ -841,7 +861,10 @@ class PracticeEngine extends ChangeNotifier {
       if (_disposed) return;
       // 等的时候又点了会决定"放不放、从哪放"的（2.1 第 4 条）：这次作废，不发播放命令、
       // 不出声；后面那个命令按它的意思处理（停下、再跳……）。
-      if (mine != _startEpoch) return;
+      if (mine != _startEpoch) {
+        _abortedStart = true;
+        return;
+      }
     }
     final serial = ++_startSerial;
     final pre = preRoll;
@@ -875,16 +898,48 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   /// 停着跳到这一段的起点，顺便量从发命令到跳好用了多久（BUG-08 2.4）。
-  Future<void> _seekToStart(Duration start) async {
+  ///
+  /// 本来就停在这一毫秒：播放器其实没跳（真插件的 isBuffering 会闪一下 1～3ms），不量，
+  /// 不然会记成"跳好只要 3ms"（第一次验收）。[waiting]：接下来要倒计时 / 休息，这一段又还
+  /// 没有跳回的估计（[needSeekProbe]）时，趁倒计时跳到旁边再跳回来真的量一次；要在提前发
+  /// 播放命令之前量完，没量完就不记。不倒计时的不为了量去跳（会拖慢开始）。
+  Future<bool> _seekToStart(Duration start) async {
+    final before = await player.position();
     final cmd = _now;
     await player.seekTo(start);
-    final p = player;
+    final still = before.inMilliseconds == start.inMilliseconds;
+    if (!still) _watchProbe(cmd, start, forProbe: false);
+    return !still;
+  }
+
+  /// 倒计时 / 休息已经开始了、刚才其实没跳（本来就停在起点），这一段又还没有跳回的估计：
+  /// 趁倒计时跳到旁边再跳回来，真的量一次（第一次验收第 8 条）。要在提前发播放命令之前量完。
+  /// 不倒计时的不为了量去跳（会拖慢开始）。
+  Future<void> _probeWhileWaiting(Duration start, bool moved) async {
+    if (moved || onSeekProbe == null || player is! SeekAwarePort) return;
+    if (!(needSeekProbe?.call(start) ?? false)) return;
+    final aside = start + const Duration(milliseconds: 50) > player.duration
+        ? start - const Duration(milliseconds: 50)
+        : start + const Duration(milliseconds: 50);
+    await player.seekTo(aside < Duration.zero ? Duration.zero : aside);
+    final cmd = _now;
+    await player.seekTo(start);
+    _watchProbe(cmd, start, forProbe: true);
+  }
+
+  void _watchProbe(Duration cmd, Duration start, {required bool forProbe}) {
     final probe = onSeekProbe;
-    if (probe != null && p is SeekAwarePort && (p as SeekAwarePort).seekBusy) {
-      (p as SeekAwarePort).untilSeekDone(maxSeekWait).then((ok) {
-        if (ok && !_disposed) probe(_now - cmd, start);
-      });
-    }
+    final p = player;
+    if (probe == null || p is! SeekAwarePort) return;
+    final port = p as SeekAwarePort;
+    if (!port.seekBusy) return;
+    final epoch = _startEpoch;
+    port.untilSeekDone(maxSeekWait).then((ok) {
+      if (!ok || _disposed) return;
+      // 专门为量而跳的：已经提前起播了、或者用户又点了别的，就不算。
+      if (forProbe && (_launched || epoch != _startEpoch)) return;
+      probe(_now - cmd, start);
+    });
   }
 
   Future<void> _applySpeed(double s) async {
@@ -908,11 +963,12 @@ class PracticeEngine extends ChangeNotifier {
     await player.pause();
     await _applyLoopSpeed();
     final start = startPoint;
-    await _seekToStart(start);
+    final moved = await _seekToStart(start);
     _markSeek(start);
     _ignoreEndUntil = Duration.zero;
     if (_countdownActiveFor(1)) {
       _beginCountdown();
+      await _probeWhileWaiting(start, moved);
     } else {
       await _play(fresh: true);
     }
@@ -994,7 +1050,7 @@ class PracticeEngine extends ChangeNotifier {
     if (_config.restSeconds > 0 || needCountdown) {
       await player.pause();
       await _applyLoopSpeed();
-      await _seekToStart(start);
+      final moved = await _seekToStart(start);
       _markSeek(start);
       if (_config.restSeconds > 0) {
         _phase = PracticePhase.resting;
@@ -1005,6 +1061,7 @@ class PracticeEngine extends ChangeNotifier {
       } else {
         _beginCountdown();
       }
+      await _probeWhileWaiting(start, moved);
       return;
     }
 

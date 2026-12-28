@@ -646,9 +646,21 @@ class HarnessPlayer {
     final target = to < Duration.zero
         ? Duration.zero
         : (to > duration ? duration : to);
-    // 跳到同一毫秒：什么都不做，也不清缓冲（Media3 1.11.1 seekToInternal）。
+    // 跳到同一毫秒：什么都不做，也不清缓冲（Media3 1.11.1 seekToInternal）；真插件的 isBuffering
+    // 还是会闪一下（1～3ms，BUG-08 第一次验收）。
     if (_v.speedBuffer > Duration.zero &&
         target.inMilliseconds == position.inMilliseconds) {
+      // 上一次跳转还在解码：照旧等它解完，这一下什么都不改。没设解码时间的测试不闪（不留计时器）。
+      if (buffering ||
+          (_v.seekDecode <= Duration.zero && _v.seekDecodeFor == null)) {
+        return;
+      }
+      _bufferTimer?.cancel();
+      _setBuffering(true);
+      _bufferTimer = Timer(
+        const Duration(milliseconds: 2),
+        () => _setBuffering(false),
+      );
       return;
     }
     // 跳转清掉缓冲：新速度马上生效。

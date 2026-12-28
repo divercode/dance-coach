@@ -406,4 +406,87 @@ void main() {
     expect(p.player.seeks.length - seeks, lessThanOrEqualTo(1));
     await _done(tester, p);
   });
+
+  group('第一次验收（8c077d8）补：同一毫秒的跳转不量，倒计时里真的跳一次来量', () {
+    List<int> probes(PlayerHarness p, num a) =>
+        StartLatencyTracker.instance.model.probes(
+          StartLatencyTracker.instance.output,
+          StartLatencyModel.segmentOf(
+            StartLatencyModel.videoId(p.videoKey),
+            sec(a),
+          ),
+        );
+
+    testWidgets('打开就停在 A 点、按秒倒计时后开始：倒计时里量到真的 200ms，第一次跳回和以后一样准', (
+      tester,
+    ) async {
+      final p = await _open(
+        tester,
+        a: 13,
+        b: 17,
+        config: const PracticeConfig(
+          countdownType: CountdownType.seconds,
+          countdownSeconds: 3,
+        ),
+      );
+      await p.advance(ms(500));
+      await pressPlay(p);
+      await p.advanceUntil(
+        () => p.engine.phase == PracticePhase.playing,
+        timeout: sec(6),
+      );
+      // ignore: avoid_print
+      print('倒计时里量到：${probes(p, 13)}ms');
+      expect(probes(p, 13), hasLength(1));
+      expect((probes(p, 13).single - 200).abs(), lessThanOrEqualTo(10));
+      Future<int> jumpDiff() async {
+        final loop = p.engine.loopIndex;
+        final d = await _firstBeatDiff(p, (p) async {
+          await p.advanceUntil(
+            () => p.engine.loopIndex > loop,
+            timeout: sec(12),
+          );
+        });
+        return d!;
+      }
+
+      final first = await jumpDiff();
+      final second = await jumpDiff();
+      final third = await jumpDiff();
+      // ignore: avoid_print
+      print('倒计时后的循环跳回：$first、$second、$third ms');
+      expect((first - third).abs(), lessThanOrEqualTo(20));
+      await _done(tester, p);
+    });
+
+    testWidgets('打开就停在 A 点、不倒计时直接开始：不为了量去跳，也不量', (tester) async {
+      final p = await _open(tester, a: 13, b: 17);
+      await p.advance(ms(500));
+      final seeks = p.player.seeks.length;
+      await pressPlay(p);
+      await p.advance(sec(1));
+      expect(
+        p.player.seeks.length - seeks,
+        lessThanOrEqualTo(1),
+        reason: '不多跳',
+      );
+      expect(probes(p, 13), isEmpty, reason: '跳的是同一毫秒，不量');
+      await _done(tester, p);
+    });
+
+    testWidgets('自动跳回刚发出就点 ⟲：跳的是同一毫秒，量到的剩余时间不记', (tester) async {
+      final p = await _open(tester, a: 13, b: 15);
+      await pressPlay(p);
+      await p.advance(sec(1));
+      final seeks = p.player.seeks.length;
+      await p.advanceUntil(() => p.player.seeks.length > seeks, step: ms(5));
+      await p.advance(ms(20), step: ms(5));
+      await p.tapTooltip('从 A 点重来');
+      await p.advance(sec(1));
+      // ignore: avoid_print
+      print('跳回途中点 ⟲：量到 ${probes(p, 13)}');
+      expect(probes(p, 13).where((v) => v < 150), isEmpty);
+      await _done(tester, p);
+    });
+  });
 }

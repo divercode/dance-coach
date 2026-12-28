@@ -114,7 +114,9 @@ void main() {
       expect(p.engine.phase, PracticePhase.countdown);
       expect(p.engine.loopIndex, 1);
       expect(p.player.playing, isFalse, reason: '倒计时的时候画面停着');
-      expect(p.position, sec(a));
+      // BUG-08 2.4：这一段还没有跳回的估计时，倒计时里会跳到 A 点后面 50ms 再跳回来量一次，
+      // 命令慢时这一刻可能正停在 A + 50ms（画面停着，看不出来）。
+      expect((p.position - sec(a)).inMilliseconds, inInclusiveRange(0, 60));
       await p.advanceUntil(() => p.engine.phase == PracticePhase.playing);
       expect(
         (p.now - at).inMilliseconds,
