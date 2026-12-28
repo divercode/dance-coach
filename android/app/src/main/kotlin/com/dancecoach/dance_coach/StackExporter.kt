@@ -41,6 +41,7 @@ import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "DanceCoach"
 
@@ -124,9 +125,29 @@ class StackExporter(private val context: Context, private val handler: Handler) 
                 }
         }
 
+        // HDR 视频（iPhone 默认拍的）先转成普通颜色（BUG-04 1.4）。默认"保留 HDR"时，
+        // 手机有 HDR 编码器就会保留，而拼接两路画面的 DefaultVideoCompositor 遇到 HDR 帧
+        // 直接报 "HDR input is not supported."（media3-effect 1.11.1）。普通视频不受影响。
         val composition = Composition.Builder(listOf(top, bottom))
             .setVideoCompositorSettings(layout)
+            .setHdrMode(Composition.HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_OPEN_GL)
             .build()
+
+        // 每次导出只回一次结果（BUG-04 验收第 5 条）：合成快结束时取消，会先回 CANCELLED，
+        // 随后 Transformer 又回一次完成，第二次回复会抛 "Reply already submitted" 让 App 闪退。
+        val replied = AtomicBoolean(false)
+        fun once(block: () -> Unit) {
+            if (replied.compareAndSet(false, true)) block()
+        }
+        lateinit var self: Transformer
+        // 旧的导出晚到的回调不能把新导出的状态清掉。
+        fun clearIfCurrent() {
+            if (transformer === self) {
+                stopProgress()
+                transformer = null
+                pendingCancel = null
+            }
+        }
 
         val t = Transformer.Builder(context)
             .setVideoMimeType(MimeTypes.VIDEO_H264)
@@ -134,10 +155,8 @@ class StackExporter(private val context: Context, private val handler: Handler) 
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, exportResult: ExportResult) {
                     Log.i(TAG, "stack export done: ${p.out}")
-                    stopProgress()
-                    transformer = null
-                    pendingCancel = null
-                    onDone()
+                    clearIfCurrent()
+                    once { onDone() }
                 }
 
                 override fun onError(
@@ -146,16 +165,17 @@ class StackExporter(private val context: Context, private val handler: Handler) 
                     exportException: ExportException,
                 ) {
                     Log.e(TAG, "stack export failed", exportException)
-                    stopProgress()
-                    transformer = null
-                    pendingCancel = null
-                    File(p.out).delete()
-                    onError(exportException.errorCodeName + ": " + (exportException.message ?: ""))
+                    clearIfCurrent()
+                    once {
+                        File(p.out).delete()
+                        onError(exportException.errorCodeName + ": " + describe(exportException))
+                    }
                 }
             })
             .build()
+        self = t
         transformer = t
-        pendingCancel = { File(p.out).delete(); onError("CANCELLED") }
+        pendingCancel = { once { File(p.out).delete(); onError("CANCELLED") } }
         Log.i(TAG, "stack export start: $p")
         t.start(composition, p.out)
 
@@ -181,6 +201,17 @@ class StackExporter(private val context: Context, private val handler: Handler) 
         pendingCancel?.invoke()
         pendingCancel = null
     }
+
+    /**
+     * 错误信息连同 cause 链上的文字一起带回去（BUG-04 验收第 15 条）：真正的原因（例如
+     * "HDR input is not supported."）在里层，外层只有一句笼统的话。
+     */
+    private fun describe(e: Throwable): String =
+        generateSequence(e) { it.cause }
+            .take(6)
+            .mapNotNull { it.message?.takeIf(String::isNotBlank) }
+            .distinct()
+            .joinToString(" ← ")
 
     private fun stopProgress() {
         progressTask?.let { handler.removeCallbacks(it) }

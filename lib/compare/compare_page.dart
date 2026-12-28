@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
+import '../beat/start_latency.dart';
 import '../models.dart';
 import '../native_bridge.dart';
 import '../skin/skin.dart';
@@ -24,6 +25,9 @@ class ComparePage extends StatefulWidget {
     required this.sourceMirrored,
     required this.recordingPath,
     required this.recordingLead,
+    this.sourceRunUntilStop,
+    this.notice,
+    this.recordingMirrored = true,
     required this.retake,
   });
 
@@ -37,6 +41,16 @@ class ComparePage extends StatefulWidget {
   /// 录像开头多出来的一小段（原视频还没开播），对比和合成时跳过。
   final Duration recordingLead;
 
+  /// 原视频从真正开播到停录走了多久（真实时间）。有它就用录像时长倒推开头多出来的那段，
+  /// 比 [recordingLead] 准（BUG-04 1.1）。
+  final Duration? sourceRunUntilStop;
+
+  /// 进来时提示一下（例如原视频中途停过，只保留了前几秒，BUG-04 1.3）。
+  final String? notice;
+
+  /// 录像默认是否镜像：前置摄像头翻过来（和录的时候看到的一样），后置不翻（BUG-04 1.5 e）。
+  final bool recordingMirrored;
+
   /// 重录时打开的页面。
   final Widget Function() retake;
 
@@ -49,17 +63,28 @@ class _ComparePageState extends State<ComparePage> {
   VideoPlayerController? _player;
   String? _playerPath;
 
+  /// 第一次合成没成功（或录像打不开）时的原因，页面上给"重试""重录""保存我的录像"。
   String? _error;
   CompareTiming? _timing;
 
+  /// 算出来的录像开头多出来的那段（不含手动微调）。
+  Duration _baseLead = Duration.zero;
+
   /// 手动对齐微调：正数表示录像往后挪（原视频相对提前）。
+  /// 按声音输出方式记住，下次录完自动带上（BUG-04 2.1）。
   Duration _offset = Duration.zero;
+
+  /// 进来时沿用的上次的微调（没有为 0）；改过之后不再提示"已沿用"。
+  Duration _inheritedOffset = Duration.zero;
+
+  /// 微调记在哪种声音输出方式下（进页面时的输出方式）。
+  final String _output = StartLatencyTracker.instance.output;
   static const Duration _offsetStep = Duration(milliseconds: 40);
   static const Duration _offsetMax = Duration(seconds: 2);
 
-  /// 录制时的预览是照镜子的样子，但 CameraX 录出来的文件没翻转（别人看你的方向），
-  /// 默认翻过来，和录的时候看到的一致。
-  bool _recMirrored = true;
+  /// 前置摄像头录制时的预览是照镜子的样子，但 CameraX 录出来的文件没翻转（别人看你的方向），
+  /// 默认翻过来，和录的时候看到的一致。后置摄像头本来就不是镜子，不翻。
+  late bool _recMirrored = widget.recordingMirrored;
   late bool _srcMirrored = widget.sourceMirrored;
 
   /// 视频里显示"原视频""我的录像"标签（OPT-01），记住用户的选择。
@@ -86,12 +111,51 @@ class _ComparePageState extends State<ComparePage> {
   bool _saving = false;
   String? _savedWhere;
 
+  /// 改了设置后重新合成失败了：画面还是旧设置的，"保存到相册"不能点，要重试（BUG-04 1.5 c）。
+  bool _updateFailed = false;
+
+  /// 原始录像存过（不合成直接存的）：录像本身不会丢了，离开、重录不再问。
+  bool _recordingSaved = false;
+
+  /// 存过某一版对比视频（之后改了设置、这一版没存时，提示改成"这一版还没保存"）。
+  bool _savedAny = false;
+
+  /// 正在进行的保存（离开时先等它存完，验收第 13 条）。
+  Future<bool>? _savingFuture;
+
+  /// 最近一次存进相册的对比视频文件。和现在播的是同一个才算这一版存过（第二轮验收：
+  /// 存的过程中改了设置，存完时不能把新的一版也当成存过）。
+  String? _savedPath;
+
+  /// 正在离开或正在去重录：后来的返回、重录都不理（第二轮验收：正在保存时连按两下
+  /// 返回会多退一页）。
+  bool _navigating = false;
+
+  /// 现在播的这一版对比视频存过了。
+  bool get _compareSaved =>
+      _savedPath != null &&
+      _savedPath == _playerPath &&
+      !_dirty &&
+      !_composing &&
+      !_updateFailed;
+
+  /// 现在这一版存过了，或者原始录像存过了（BUG-04 2.2、验收第 12 条）：
+  /// 存过一次后又改了设置，新的这一版没存，仍要提醒、离开要问。原始录像存过时录像不会丢，
+  /// 离开不问。
+  bool get _isSaved => _recordingSaved || _compareSaved;
+
+  /// 用户已经确认离开，放行返回。
+  bool _leaving = false;
+
   /// 改完设置停手这么久再合成，连续点 +/− 时不会每下都合成。
   static const Duration _debounceDelay = Duration(milliseconds: 700);
 
   @override
   void initState() {
     super.initState();
+    if (widget.notice case final n?) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _toast(n));
+    }
     _init();
   }
 
@@ -123,27 +187,45 @@ class _ComparePageState extends State<ComparePage> {
       } finally {
         await probe.dispose();
       }
-      final timing = CompareTiming(
+      _baseLead = recordingLeadFromStop(
+        recordingDuration: recDuration,
+        sourceRun: widget.sourceRunUntilStop,
+        fallback: widget.recordingLead,
+      );
+      var timing = CompareTiming(
         sourceStart: widget.sourceStart,
         sourceEnd: widget.sourceEnd,
         speed: widget.speed,
         recordingDuration: recDuration,
-        lead: widget.recordingLead,
+        lead: _baseLead,
       );
       if (timing.length <= Duration.zero) throw Exception('录像太短');
-      final results = await Future.wait([
+      final results = await Future.wait<Object>([
         NativeBridge.canEncode(1080, 1920),
         Store.loadExportLabels(),
+        Store.loadCompareOffset(_output),
       ]);
       if (!mounted) return;
+      // 沿用这种输出方式上次的微调，一进来就按它合成，只合成一次。
+      var saved = Duration(milliseconds: results[2] as int);
+      if (saved > _offsetMax) saved = _offsetMax;
+      if (saved < -_offsetMax) saved = -_offsetMax;
+      if (saved != Duration.zero) {
+        final t = timing.withLead(_baseLead + saved);
+        if (t.length >= const Duration(milliseconds: 500)) {
+          timing = t;
+          _offset = saved;
+          _inheritedOffset = saved;
+        }
+      }
       setState(() {
         _timing = timing;
-        _fullHd = results[0];
-        _labels = results[1];
+        _fullHd = results[0] as bool;
+        _labels = results[1] as bool;
       });
       await _compose();
     } catch (e) {
-      if (mounted) setState(() => _error = '打不开录像：$e');
+      if (mounted) setState(() => _error = '打不开录像：${_reason(e)}');
     }
   }
 
@@ -172,10 +254,12 @@ class _ComparePageState extends State<ComparePage> {
       _composing = true;
       _progress = 0;
       _dirty = false;
+      _updateFailed = false;
     });
 
     final dir = await getTemporaryDirectory();
-    final out = '${dir.path}/compare_${DateTime.now().microsecondsSinceEpoch}.mp4';
+    final out =
+        '${dir.path}/compare_${DateTime.now().microsecondsSinceEpoch}.mp4';
     _tempFiles.add(out);
     try {
       try {
@@ -199,10 +283,13 @@ class _ComparePageState extends State<ComparePage> {
       setState(() {
         _composing = false;
         if (_player == null) {
-          _error = e.toString().replaceFirst('Exception: ', '');
+          _error = _reason(e);
+        } else {
+          // 改了设置后重新合成失败：现在播的是旧设置的视频，不能当成新的存（BUG-04 1.5 c）。
+          _updateFailed = true;
         }
       });
-      if (_player != null) _toast(e.toString().replaceFirst('Exception: ', ''));
+      if (_player != null) _toast('按新设置更新画面失败：${_reason(e)}');
       return;
     }
     if (!mounted || gen != _generation) {
@@ -218,10 +305,17 @@ class _ComparePageState extends State<ComparePage> {
       await next.dispose();
       _deleteQuietly(out);
       if (mounted && gen == _generation) {
+        // 按合成失败处理（验收第 14 条）：第一次就去失败页；改设置后的这一次就标记
+        // "画面没更新"，不能把旧的当成新的存下来。
         setState(() {
           _composing = false;
-          _error ??= _player == null ? '合成的视频打不开：$e' : null;
+          if (_player == null) {
+            _error = '合成的视频打不开：${_reason(e)}';
+          } else {
+            _updateFailed = true;
+          }
         });
+        if (_player != null) _toast('按新设置更新画面失败：合成的视频打不开');
       }
       return;
     }
@@ -251,12 +345,7 @@ class _ComparePageState extends State<ComparePage> {
     }
   }
 
-  Future<void> _export(
-    CompareTiming timing,
-    String out,
-    bool fullHd,
-    int gen,
-  ) {
+  Future<void> _export(CompareTiming timing, String out, bool fullHd, int gen) {
     // 和保存到相册的是同一个视频：9:16 竖屏，上下等分，各自完整显示、居中。
     final layout = stackLayout(16 / 9, 9 / 16, fullHd: fullHd);
     final length = timing.length;
@@ -284,24 +373,167 @@ class _ComparePageState extends State<ComparePage> {
   // ------------------------------------------------------------ 保存
 
   bool get _canSave =>
-      _player != null && _playerPath != null && !_composing && !_dirty;
+      _player != null &&
+      _playerPath != null &&
+      !_composing &&
+      !_dirty &&
+      !_updateFailed;
 
-  Future<void> _save() async {
+  /// 存合成好的对比视频。返回是否存成了。
+  Future<bool> _save() async {
     final path = _playerPath;
-    if (!_canSave || path == null || _saving) return;
+    if (!_canSave || path == null || _saving) return false;
+    return _saveFile(path, '舞蹈对比', compare: true);
+  }
+
+  /// 不合成，直接存自己的录像（合成失败时用，BUG-04 2.2）。
+  Future<bool> _saveRecording() =>
+      _saveFile(widget.recordingPath, '舞蹈录像', compare: false);
+
+  Future<bool> _saveFile(
+    String path,
+    String prefix, {
+    required bool compare,
+  }) async {
+    if (_saving) return false;
     setState(() => _saving = true);
+    final done = _doSave(path, prefix, compare: compare);
+    _savingFuture = done;
+    try {
+      return await done;
+    } finally {
+      if (identical(_savingFuture, done)) _savingFuture = null;
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<bool> _doSave(
+    String path,
+    String prefix, {
+    required bool compare,
+  }) async {
     try {
       final where = await NativeBridge.saveToGallery(
         path,
-        '舞蹈对比_${_stamp(DateTime.now())}.mp4',
+        '${prefix}_${_stamp(DateTime.now())}.mp4',
       );
-      if (!mounted) return;
-      setState(() => _savedWhere = where);
-      _toast('已保存到$where');
+      if (!mounted) return true;
+      setState(() {
+        if (compare) {
+          _savedWhere = where;
+          _savedPath = path;
+          _savedAny = true;
+        } else {
+          _recordingSaved = true;
+        }
+      });
+      _toast(compare ? '已保存到$where' : '录像已保存到$where');
+      return true;
     } catch (e) {
       _toast('保存失败：${e.toString().replaceFirst('Exception: ', '')}');
+      return false;
+    }
+  }
+
+  /// 合成出错的原因，换成看得懂的话。
+  static String _reason(Object e) {
+    final msg = e.toString().replaceFirst('Exception: ', '');
+    if (msg.contains('HDR')) {
+      return '原视频是 HDR（高动态范围）格式，这台手机合成不了。$msg';
+    }
+    if (msg.contains('录像太短')) return '录像太短，请重录。';
+    return msg;
+  }
+
+  // ------------------------------------------------------------ 离开、重录、重试
+
+  /// 没保存时先问一次（BUG-04 2.2）。返回 true 表示可以离开（录像会删）。
+  Future<bool> _confirmLeave() async {
+    // 正在存：等它存完再决定（验收第 13 条），不然点"保存录像"没反应、还可能存出两份。
+    final saving = _savingFuture;
+    if (saving != null) await saving;
+    if (!mounted) return false;
+    if (_isSaved) return true;
+    final choice = await showDialog<String>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(_savedAny ? '改过之后的这一版还没保存' : '这条录像还没保存'),
+        content: const Text('离开就会删除。要先保存吗？'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('取消'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, 'discard'),
+            child: const Text('不要了'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, 'save'),
+            child: const Text('保存录像'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return false;
+    if (choice == 'discard') return true;
+    if (choice == 'save') {
+      // 有合成好的就存对比视频（就是现在看到的），否则存原始录像。
+      return _canSave ? _save() : _saveRecording();
+    }
+    return false;
+  }
+
+  Future<void> _leave() async {
+    if (_navigating) return;
+    _navigating = true;
+    try {
+      if (!await _confirmLeave() || !mounted) return;
+      // PopScope 要按 canPop = true 重建，确认框也要真正关掉，再返回：
+      // 不然这次返回又会被拦下来，或者落在还没关完的确认框上。
+      setState(() => _leaving = true);
+      await _untilOnTop();
+      if (mounted) Navigator.of(context).pop();
     } finally {
-      if (mounted) setState(() => _saving = false);
+      if (!_leaving) _navigating = false;
+    }
+  }
+
+  Future<void> _retake() async {
+    if (_navigating) return;
+    _navigating = true;
+    try {
+      if (!await _confirmLeave() || !mounted) return;
+      _leaving = true;
+      await _untilOnTop();
+      if (!mounted) return;
+      await Navigator.of(context).pushReplacement(
+        MaterialPageRoute<void>(builder: (_) => widget.retake()),
+      );
+    } finally {
+      if (!_leaving) _navigating = false;
+    }
+  }
+
+  /// 等到这一页重新在最上面（盖在上面的确认框关完了）。
+  Future<void> _untilOnTop() async {
+    final route = ModalRoute.of(context);
+    for (
+      var i = 0;
+      i < 120 && mounted && route != null && !route.isCurrent;
+      i++
+    ) {
+      await WidgetsBinding.instance.endOfFrame;
+    }
+    if (mounted) await WidgetsBinding.instance.endOfFrame;
+  }
+
+  void _retry() {
+    setState(() => _error = null);
+    if (_timing == null) {
+      _init();
+    } else {
+      _compose();
     }
   }
 
@@ -327,7 +559,8 @@ class _ComparePageState extends State<ComparePage> {
       await p.pause();
       return;
     }
-    if (p.value.position >= p.value.duration - const Duration(milliseconds: 100)) {
+    if (p.value.position >=
+        p.value.duration - const Duration(milliseconds: 100)) {
       await p.seekTo(Duration.zero);
     }
     await p.play();
@@ -340,44 +573,82 @@ class _ComparePageState extends State<ComparePage> {
     var next = _offset + delta;
     if (next > _offsetMax) next = _offsetMax;
     if (next < -_offsetMax) next = -_offsetMax;
-    final t = timing.withLead(widget.recordingLead + next);
+    final t = timing.withLead(_baseLead + next);
     if (t.length < const Duration(milliseconds: 500)) return;
     _offset = next;
     _timing = t;
+    Store.saveCompareOffset(_output, next.inMilliseconds);
     _settingsChanged();
   }
 
-  /// 正数表示录像跳过更多开头，画面里的动作整体提前。
-  String get _offsetLabel {
-    final ms = _offset.inMilliseconds;
+  /// 微调的显示，例如"+0.12 秒"。
+  static String offsetText(Duration d) {
+    final ms = d.inMilliseconds;
     final sign = ms > 0 ? '+' : (ms < 0 ? '−' : '±');
     return '$sign${(ms.abs() / 1000).toStringAsFixed(2)} 秒';
   }
+
+  /// 正数表示录像跳过更多开头，画面里的动作整体提前。
+  String get _offsetLabel => offsetText(_offset);
 
   // ------------------------------------------------------------ 界面
 
   @override
   Widget build(BuildContext context) {
     final player = _player;
-    return Scaffold(
-      appBar: AppBar(title: const Text('对比')),
-      body: _error != null
-          ? Center(
-              child: Padding(
-                padding: const EdgeInsets.all(32),
-                child: Text(_error!, textAlign: TextAlign.center),
+    return PopScope(
+      // 正在离开 / 去重录时不放行别的返回，免得多退一页。
+      canPop: _leaving || (_isSaved && !_navigating),
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _leave();
+      },
+      child: Scaffold(
+        appBar: AppBar(title: const Text('对比')),
+        body: _error != null
+            ? _failedView(_error!)
+            : Column(
+                children: [
+                  Expanded(
+                    child: player == null
+                        ? _firstComposeView()
+                        : _videoView(player),
+                  ),
+                  if (player != null) _controls(player),
+                ],
               ),
-            )
-          : Column(
+      ),
+    );
+  }
+
+  /// 第一次合成失败（或录像打不开）：说明原因，给"重试""重录""保存我的录像"（BUG-04 2.2）。
+  Widget _failedView(String reason) {
+    final theme = Theme.of(context);
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('没能生成对比视频', style: theme.textTheme.titleMedium),
+            const SizedBox(height: 8),
+            Text(reason, textAlign: TextAlign.center),
+            const SizedBox(height: 20),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
               children: [
-                Expanded(
-                  child: player == null
-                      ? _firstComposeView()
-                      : _videoView(player),
+                FilledButton(onPressed: _retry, child: const Text('重试')),
+                OutlinedButton(onPressed: _retake, child: const Text('重录')),
+                OutlinedButton(
+                  onPressed: _saving ? null : _saveRecording,
+                  child: const Text('保存我的录像'),
                 ),
-                if (player != null) _controls(player),
               ],
             ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -457,6 +728,32 @@ class _ComparePageState extends State<ComparePage> {
                   ),
                 ),
               ),
+            if (_updateFailed && !_composing && !_dirty)
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                child: ColoredBox(
+                  color: Colors.black.withValues(alpha: 0.7),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          child: Text(
+                            '按新设置更新画面失败，现在播的还是改之前的',
+                            style: TextStyle(color: Colors.white),
+                          ),
+                        ),
+                      ),
+                      TextButton(onPressed: _compose, child: const Text('重试')),
+                    ],
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -506,7 +803,11 @@ class _ComparePageState extends State<ComparePage> {
                 );
               },
             ),
-            Row(
+            // 窄屏、字号放大时换行，不把"重录"挤出去（BUG-04）。
+            Wrap(
+              spacing: 8,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 FilterChip(
                   label: const Text('原视频镜像'),
@@ -516,7 +817,6 @@ class _ComparePageState extends State<ComparePage> {
                     _settingsChanged();
                   },
                 ),
-                const SizedBox(width: 8),
                 FilterChip(
                   label: const Text('录像镜像'),
                   selected: _recMirrored,
@@ -525,11 +825,8 @@ class _ComparePageState extends State<ComparePage> {
                     _settingsChanged();
                   },
                 ),
-                const Spacer(),
                 TextButton.icon(
-                  onPressed: () => Navigator.of(context).pushReplacement(
-                    MaterialPageRoute<void>(builder: (_) => widget.retake()),
-                  ),
+                  onPressed: _retake,
                   icon: const Icon(Icons.replay),
                   label: const Text('重录'),
                 ),
@@ -572,13 +869,44 @@ class _ComparePageState extends State<ComparePage> {
                 ),
               ],
             ),
+            if (_offset != Duration.zero)
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _offset == _inheritedOffset
+                          ? '已沿用上次的 ${offsetText(_offset)}'
+                                '（${AudioOutput.label(_output)}）'
+                          : '会记住这次的微调，下次录完自动带上',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: skin.muted,
+                      ),
+                    ),
+                  ),
+                  TextButton(
+                    onPressed: () => _nudgeOffset(-_offset),
+                    child: const Text('归零'),
+                  ),
+                ],
+              ),
             Row(
               children: [
                 Expanded(
+                  // 没存过时常驻提醒：离开或重录会删掉这条录像（BUG-04 2.2）。
                   child: Text(
-                    '保存的视频就是上面播放的这个',
+                    _saving
+                        ? '正在保存…'
+                        : _compareSaved
+                        ? '保存的视频就是上面播放的这个'
+                        : _recordingSaved
+                        ? '你的录像已经存了，这个对比视频还没存'
+                        : _savedAny
+                        ? '改过之后的这一版还没保存：离开或重录前先存'
+                        : '还没保存：离开或重录会删掉这条录像',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: skin.muted,
+                      color: _isSaved || _saving
+                          ? skin.muted
+                          : theme.colorScheme.error,
                     ),
                   ),
                 ),
@@ -597,18 +925,22 @@ class _ComparePageState extends State<ComparePage> {
               width: double.infinity,
               child: FilledButton.icon(
                 onPressed: _canSave && !_saving ? _save : null,
-                icon: Icon(_savedWhere == null ? Icons.download : Icons.check),
+                icon: Icon(_compareSaved ? Icons.check : Icons.download),
                 label: Text(
                   _composing || _dirty
                       ? '正在更新画面…'
-                      : (_savedWhere == null ? '保存到相册' : '已保存，再存一份'),
+                      : _updateFailed
+                      ? '画面没更新，先重试'
+                      : _saving
+                      ? '正在保存…'
+                      : (_compareSaved ? '已保存，再存一份' : '保存到相册'),
                 ),
                 style: FilledButton.styleFrom(
                   padding: const EdgeInsets.symmetric(vertical: 14),
                 ),
               ),
             ),
-            if (_savedWhere case final where?)
+            if (_savedWhere case final where? when _compareSaved)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: Text(
