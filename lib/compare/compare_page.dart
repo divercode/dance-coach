@@ -114,8 +114,20 @@ class _ComparePageState extends State<ComparePage> {
   /// 改了设置后重新合成失败了：画面还是旧设置的，"保存到相册"不能点，要重试（BUG-04 1.5 c）。
   bool _updateFailed = false;
 
-  /// 存过（对比视频或原始录像）。存过的离开、重录不再问（BUG-04 2.2）。
-  bool _everSaved = false;
+  /// 原始录像存过（不合成直接存的）：录像本身不会丢了，离开、重录不再问。
+  bool _recordingSaved = false;
+
+  /// 存过某一版对比视频（之后改了设置、这一版没存时，提示改成"这一版还没保存"）。
+  bool _savedAny = false;
+
+  /// 正在进行的保存（离开时先等它存完，验收第 13 条）。
+  Future<bool>? _savingFuture;
+
+  /// 现在这一版存过了，或者原始录像存过了（BUG-04 2.2、验收第 12 条）：
+  /// 存过一次后又改了设置，新的这一版没存，仍要提醒、离开要问。
+  bool get _isSaved =>
+      _recordingSaved ||
+      (_savedWhere != null && !_dirty && !_composing && !_updateFailed);
 
   /// 用户已经确认离开，放行返回。
   bool _leaving = false;
@@ -278,10 +290,17 @@ class _ComparePageState extends State<ComparePage> {
       await next.dispose();
       _deleteQuietly(out);
       if (mounted && gen == _generation) {
+        // 按合成失败处理（验收第 14 条）：第一次就去失败页；改设置后的这一次就标记
+        // "画面没更新"，不能把旧的当成新的存下来。
         setState(() {
           _composing = false;
-          _error ??= _player == null ? '合成的视频打不开：$e' : null;
+          if (_player == null) {
+            _error = '合成的视频打不开：${_reason(e)}';
+          } else {
+            _updateFailed = true;
+          }
         });
+        if (_player != null) _toast('按新设置更新画面失败：合成的视频打不开');
       }
       return;
     }
@@ -363,6 +382,21 @@ class _ComparePageState extends State<ComparePage> {
   }) async {
     if (_saving) return false;
     setState(() => _saving = true);
+    final done = _doSave(path, prefix, compare: compare);
+    _savingFuture = done;
+    try {
+      return await done;
+    } finally {
+      if (identical(_savingFuture, done)) _savingFuture = null;
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<bool> _doSave(
+    String path,
+    String prefix, {
+    required bool compare,
+  }) async {
     try {
       final where = await NativeBridge.saveToGallery(
         path,
@@ -370,16 +404,18 @@ class _ComparePageState extends State<ComparePage> {
       );
       if (!mounted) return true;
       setState(() {
-        if (compare) _savedWhere = where;
-        _everSaved = true;
+        if (compare) {
+          _savedWhere = where;
+          _savedAny = true;
+        } else {
+          _recordingSaved = true;
+        }
       });
       _toast(compare ? '已保存到$where' : '录像已保存到$where');
       return true;
     } catch (e) {
       _toast('保存失败：${e.toString().replaceFirst('Exception: ', '')}');
       return false;
-    } finally {
-      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -397,11 +433,15 @@ class _ComparePageState extends State<ComparePage> {
 
   /// 没保存时先问一次（BUG-04 2.2）。返回 true 表示可以离开（录像会删）。
   Future<bool> _confirmLeave() async {
-    if (_everSaved) return true;
+    // 正在存：等它存完再决定（验收第 13 条），不然点"保存录像"没反应、还可能存出两份。
+    final saving = _savingFuture;
+    if (saving != null) await saving;
+    if (!mounted) return false;
+    if (_isSaved) return true;
     final choice = await showDialog<String>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('这条录像还没保存'),
+        title: Text(_savedAny ? '改过之后的这一版还没保存' : '这条录像还没保存'),
         content: const Text('离开就会删除。要先保存吗？'),
         actions: [
           TextButton(
@@ -529,7 +569,7 @@ class _ComparePageState extends State<ComparePage> {
   Widget build(BuildContext context) {
     final player = _player;
     return PopScope(
-      canPop: _everSaved || _leaving,
+      canPop: _isSaved || _leaving,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _leave();
       },
@@ -825,9 +865,17 @@ class _ComparePageState extends State<ComparePage> {
                 Expanded(
                   // 没存过时常驻提醒：离开或重录会删掉这条录像（BUG-04 2.2）。
                   child: Text(
-                    _everSaved ? '保存的视频就是上面播放的这个' : '还没保存：离开或重录会删掉这条录像',
+                    _saving
+                        ? '正在保存…'
+                        : _isSaved
+                        ? '保存的视频就是上面播放的这个'
+                        : _savedAny
+                        ? '改过之后的这一版还没保存：离开或重录前先存'
+                        : '还没保存：离开或重录会删掉这条录像',
                     style: theme.textTheme.bodySmall?.copyWith(
-                      color: _everSaved ? skin.muted : theme.colorScheme.error,
+                      color: _isSaved || _saving
+                          ? skin.muted
+                          : theme.colorScheme.error,
                     ),
                   ),
                 ),
@@ -852,6 +900,8 @@ class _ComparePageState extends State<ComparePage> {
                       ? '正在更新画面…'
                       : _updateFailed
                       ? '画面没更新，先重试'
+                      : _saving
+                      ? '正在保存…'
                       : (_savedWhere == null ? '保存到相册' : '已保存，再存一份'),
                 ),
                 style: FilledButton.styleFrom(

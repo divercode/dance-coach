@@ -29,6 +29,9 @@ class FakeCamera extends CameraPlatform {
   Duration firstFrameDelay = const Duration(milliseconds: 60);
   Duration returnDelay = Duration.zero;
 
+  /// 释放要多久（真插件关摄像头要一会儿）。
+  Duration disposeDelay = Duration.zero;
+
   /// 停录后收尾（写完文件）要多久才返回。
   Duration stopDelay = Duration.zero;
 
@@ -157,6 +160,9 @@ class FakeCamera extends CameraPlatform {
   /// 和真插件一样不看编号：拆掉当前所有摄像头（BUG-04 验收第 4 条）。
   Future<void> dispose(int cameraId) async {
     disposed++;
+    if (disposeDelay > Duration.zero) {
+      await Future<void>.delayed(disposeDelay);
+    }
     alive.clear();
   }
 }
@@ -176,6 +182,9 @@ class FakeVideo extends VideoPlayerPlatform {
   /// 放到 [jumpAt] 时自己往前跳 [jumpBy]（验收第 7 条）。
   Duration? jumpAt;
   Duration jumpBy = Duration.zero;
+
+  /// 路径里有这段文字的文件打不开（验收第 14 条）。
+  String? failOpen;
 
   /// 查位置的回包要多久（验收第 6 条）。
   Duration positionDelay = Duration.zero;
@@ -200,7 +209,8 @@ class FakeVideo extends VideoPlayerPlatform {
     final uri = options.dataSource.uri ?? '';
     final path = uri.startsWith('file:') ? Uri.parse(uri).toFilePath() : uri;
     final rec = fakeFileDurations[_norm(File(path).absolute.path)];
-    _players[id] = FakePlayer(this, rec ?? sourceDuration, rec != null);
+    _players[id] = FakePlayer(this, rec ?? sourceDuration, rec != null)
+      ..failOpen = failOpen != null && uri.contains(failOpen!);
     return id;
   }
 
@@ -212,13 +222,16 @@ class FakeVideo extends VideoPlayerPlatform {
       // 返回当前 zone 里的 Future：默认的取消结果属于根 zone，假时钟里 await 不到。
       onCancel: () => Future<void>.value(),
       onListen: () => scheduleMicrotask(
-        () => c.add(
-          VideoEvent(
-            eventType: VideoEventType.initialized,
-            duration: p.duration,
-            size: const Size(1080, 1920),
-          ),
-        ),
+        // 打不开：和真的播放器一样，建好以后从事件流报错。
+        () => p.failOpen
+            ? c.addError(PlatformException(code: 'open', message: '打不开'))
+            : c.add(
+                VideoEvent(
+                  eventType: VideoEventType.initialized,
+                  duration: p.duration,
+                  size: const Size(1080, 1920),
+                ),
+              ),
       ),
     );
     return c.stream;
@@ -270,6 +283,9 @@ class FakePlayer {
   final FakeVideo v;
   final Duration duration;
   final bool isRecording;
+
+  /// 打开时报错（验收第 14 条）。
+  bool failOpen = false;
 
   /// 现在按什么速度放。
   double rate = 1;
@@ -393,7 +409,18 @@ class FakeNative {
 
   /// 合成要报错时设成错误信息。
   String? exportError;
+
+  /// 合成、存相册要多久。
+  Duration exportDelay = Duration.zero;
+  Duration saveDelay = Duration.zero;
   int cancels = 0;
+
+  /// 每次合成回了几次结果（真的原生端只能回一次，验收第 5 条）。
+  final List<int> replies = [];
+
+  /// 正在进行的合成：取消时让它回 CANCELLED。
+  Completer<void>? _running;
+  Timer? _timer;
 
   void install(WidgetTester tester) {
     final m = tester.binding.defaultBinaryMessenger;
@@ -406,17 +433,41 @@ class FakeNative {
         case 'stackExport':
           final args = call.arguments as Map<Object?, Object?>;
           exports.add(args);
+          final index = replies.length;
+          replies.add(0);
+          final running = Completer<void>();
+          _running = running;
+          if (exportDelay > Duration.zero) {
+            _timer = Timer(exportDelay, () {
+              if (!running.isCompleted) running.complete();
+            });
+          } else {
+            running.complete();
+          }
+          try {
+            await running.future;
+          } catch (_) {
+            replies[index]++;
+            throw PlatformException(code: 'EXPORT', message: 'CANCELLED');
+          }
+          replies[index]++;
+          if (identical(_running, running)) _running = null;
           if (exportError != null) {
-            throw PlatformException(code: 'export', message: exportError);
+            throw PlatformException(code: 'EXPORT', message: exportError);
           }
           File(args['out']! as String).writeAsBytesSync([0, 0, 0, 0]);
           fakeFileDurations[_norm(File(args['out']! as String).absolute.path)] =
               const Duration(seconds: 5);
           return null;
-        case 'cancelStackExport':
+        case 'stackCancel':
           cancels++;
+          final r = _running;
+          _running = null;
+          _timer?.cancel();
+          if (r != null && !r.isCompleted) r.completeError('cancelled');
           return null;
         case 'saveToGallery':
+          await Future<void>.delayed(saveDelay);
           saved.add((call.arguments as Map)['path'] as String);
           return '相册/舞蹈跟练';
       }

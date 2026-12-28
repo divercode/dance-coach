@@ -6,6 +6,8 @@ import 'package:dance_coach/compare/compare_math.dart';
 import 'package:dance_coach/compare/compare_page.dart';
 import 'package:dance_coach/compare/record_page.dart';
 import 'package:dance_coach/models.dart';
+import 'package:dance_coach/video_speed.dart';
+import 'package:video_player/video_player.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -279,7 +281,8 @@ void main() {
 
     testWidgets('HDR 报错换成看得懂的话', (tester) async {
       final f = installFakes(tester);
-      f.native.exportError = 'HDR input is not supported';
+      // 真实格式：外层是笼统的错误码和一句话，HDR 在 cause 链里（StackExporter.describe）。
+      f.native.exportError = 'ERROR_CODE_VIDEO_FRAME_PROCESSING_FAILED: Video frame processing error ← HDR input is not supported.';
       await tester.pumpWidget(_app(_comparePage()));
       await _pumpUntil(
         tester,
@@ -584,4 +587,334 @@ void main() {
       );
     }
   });
+
+  group('验收修改（ed8957d 的意见）', () {
+    testWidgets('第 1 条：applySpeedNow 停着时把速度发到原生端，不会开始播', (tester) async {
+      final f = installFakes(tester);
+      final c = VideoPlayerController.file(File('source.mp4'));
+      await c.initialize();
+      await applySpeedNow(c, 0.5, seekTo: _a);
+      final p = f.video.source!;
+      expect(p.rate, 0.5, reason: '跳转清掉了旧速度的缓冲，新速度已经生效');
+      expect(p.startedAt, isNull, reason: '没有为了设速度去播');
+      expect(p.position, _a);
+      await c.dispose();
+    });
+
+    for (final speed in [1.25, 1.5]) {
+      testWidgets('第 2 条：$speed× 没有停顿时第一条就录到 B 点', (tester) async {
+        final f = installFakes(tester);
+        final b = _a + Duration(milliseconds: (4000 * speed).round());
+        await tester.pumpWidget(_app(_recordPage(speed: speed, b: b)));
+        await _startRecording(tester);
+        await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+        final e = f.native.exports.first;
+        expect(
+          ((e['sourceEndMs']! as int) -
+                  (e['sourceStartMs']! as int) -
+                  (b - _a).inMilliseconds)
+              .abs(),
+          lessThanOrEqualTo(100),
+        );
+        expect(find.textContaining('中途停过'), findsNothing);
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('第 3 条：倒计时结束前后各 1 秒内每隔 20ms 按返回，再进来录一遍都能正常录完', (tester) async {
+      final f = installFakes(tester);
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(navigatorKey: nav, home: const Text('首页')),
+      );
+      Future<void> open() async {
+        nav.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => _recordPage(b: _a + const Duration(seconds: 1)),
+          ),
+        );
+        await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      }
+
+      var done = 0;
+      for (var off = -1000; off <= 1000; off += 20) {
+        await open();
+        await tester.tap(find.text('开始'));
+        // 倒计时 3 秒；在结束前后 off 毫秒按返回。
+        var t = 0;
+        while (t < 3000 + off) {
+          final step = (3000 + off - t).clamp(1, 100);
+          await tester.pump(Duration(milliseconds: step));
+          t += step;
+        }
+        // 系统返回键（录制页的返回按钮是自己画的）。
+        await tester.binding.handlePopRoute();
+        await _frames(tester);
+        // 不管按在哪一刻，摄像头都要停下来。
+        expect(f.camera.recording, isFalse, reason: '按返回在 $off ms：录制没停');
+        if (find.text('首页').evaluate().isEmpty) {
+          // 已经开始录了（返回被拦住）：按提前结束，进对比页后回首页。
+          nav.currentState!.popUntil((r) => r.isFirst);
+          await _frames(tester);
+        }
+        // 再进来录一遍：要正常录完。
+        final before = f.native.exports.length;
+        await open();
+        await _startRecording(tester);
+        await _pumpUntil(tester, () => f.native.exports.length > before);
+        done++;
+        nav.currentState!.popUntil((r) => r.isFirst);
+        await _frames(tester);
+      }
+      expect(done, 101);
+      expect(f.camera.recording, isFalse);
+    });
+
+    testWidgets('第 4 条：很快切走再切回来，新预览还活着，接着能录', (tester) async {
+      final f = installFakes(tester);
+      // 关旧摄像头要 0.3 秒；0.05 秒就切回来，新摄像头不等旧的放完就会被一起关掉。
+      f.camera.disposeDelay = const Duration(milliseconds: 300);
+      f.camera.stopDelay = const Duration(milliseconds: 300);
+      await tester.pumpWidget(_app(_recordPage()));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await _lifecycle(tester, [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]);
+      await tester.pump(const Duration(milliseconds: 50));
+      await _lifecycle(tester, [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]);
+      await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      await _frames(tester);
+      expect(find.text('黑屏'), findsNothing);
+      expect(f.camera.alive, hasLength(1));
+      expect(
+        find.byKey(ValueKey('preview-${f.camera.alive.single}')),
+        findsOneWidget,
+      );
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await tester.pumpWidget(const SizedBox());
+      await _frames(tester); // 等释放链走完（关摄像头要 0.3 秒）
+    });
+
+    testWidgets('第 9 条：摄像头启动时连点"取消""开始"：不会跳过倒计时直接开录', (tester) async {
+      final f = installFakes(tester);
+      f.camera.firstFrameDelay = const Duration(milliseconds: 800);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await tester.tap(find.text('取消'));
+      await tester.pump();
+      await tester.tap(find.text('开始'));
+      await tester.pump(const Duration(milliseconds: 1500));
+      // 新的一次还在倒计时，旧的那次启动回来后被停掉了。
+      expect(find.text('取消'), findsOneWidget);
+      expect(find.textContaining('录制中'), findsNothing);
+      expect(f.camera.recording, isFalse);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      expect(find.textContaining('中途停过'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('第 9 条：摄像头启动时切走再回来，下一条照常录完', (tester) async {
+      final f = installFakes(tester);
+      f.camera.firstFrameDelay = const Duration(milliseconds: 600);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await _lifecycle(tester, [AppLifecycleState.inactive]);
+      await tester.pump(const Duration(milliseconds: 100));
+      await _lifecycle(tester, [AppLifecycleState.resumed]);
+      await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      await _frames(tester);
+      expect(f.camera.recording, isFalse);
+      f.camera.firstFrameDelay = const Duration(milliseconds: 60);
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      expect(find.textContaining('中途停过'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('第 10 条：摄像头列表还没回来就离开，之后不会自己打开摄像头', (tester) async {
+      final f = installFakes(tester);
+      f.camera.listDelay = const Duration(milliseconds: 500);
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(navigatorKey: nav, home: const Text('首页')),
+      );
+      nav.currentState!.push(
+        MaterialPageRoute<void>(builder: (_) => _recordPage()),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      nav.currentState!.pop();
+      await _frames(tester);
+      expect(f.camera.created, 0);
+      expect(f.camera.alive, isEmpty);
+    });
+
+    testWidgets('第 11 条：作废后马上点"开始"能进倒计时，提示不挡按钮', (tester) async {
+      final f = installFakes(tester);
+      f.video.stallAt = _a + const Duration(milliseconds: 500);
+      f.video.stallFor = const Duration(seconds: 2);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      expect(find.textContaining('这条作废了'), findsOneWidget);
+      expect(find.byType(SnackBar), findsNothing);
+      await tester.tap(find.text('开始'));
+      await tester.pump(const Duration(milliseconds: 300));
+      expect(find.text('取消'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('第 6 条：查位置的回包慢 0.15 秒，不会把好好的录像截掉', (tester) async {
+      final f = installFakes(tester);
+      f.video.positionDelay = const Duration(milliseconds: 150);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      final e = f.native.exports.first;
+      expect(
+        (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int),
+        greaterThan(3800),
+      );
+      expect(find.textContaining('中途停过'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('第 7 条：原视频自己往前跳了 1 秒：停录，截到跳之前', (tester) async {
+      final f = installFakes(tester);
+      f.video.jumpAt = _a + const Duration(seconds: 2);
+      f.video.jumpBy = const Duration(seconds: 1);
+      await tester.pumpWidget(
+        _app(_recordPage(b: _a + const Duration(seconds: 8))),
+      );
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      final e = f.native.exports.first;
+      final span = (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int);
+      expect((span - 2000).abs(), lessThanOrEqualTo(100));
+      await _frames(tester);
+      expect(find.textContaining('中途停过'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('第 8 条：B 点就是视频结尾，正常放完不算停过', (tester) async {
+      final f = installFakes(tester);
+      f.video.sourceDuration = _b;
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await _frames(tester);
+      expect(find.textContaining('中途停过'), findsNothing);
+      final e = f.native.exports.first;
+      expect(
+        (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int),
+        greaterThan(3800),
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('第 5 条：合成中改设置：上一次只回一次结果（取消），新的一次正常', (tester) async {
+      final f = installFakes(tester);
+      f.native.exportDelay = const Duration(seconds: 2);
+      await tester.pumpWidget(_app(_comparePage()));
+      await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      await tester.tap(find.text('原视频镜像'));
+      await tester.pump(const Duration(milliseconds: 900)); // 停手后开始合成
+      await tester.tap(find.text('录像镜像'));
+      await tester.pump(const Duration(milliseconds: 900)); // 上一次还没合成完，又改了
+      await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      expect(f.native.cancels, greaterThanOrEqualTo(1));
+      expect(
+        f.native.replies.every((n) => n == 1),
+        isTrue,
+        reason: '${f.native.replies}',
+      );
+      expect(find.textContaining('失败'), findsNothing);
+      expect(f.native.exports.last['recordingMirror'], isFalse);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('第 5 条：合成中离开：取消了，只回一次结果', (tester) async {
+      final f = installFakes(tester);
+      f.native.exportDelay = const Duration(seconds: 3);
+      await tester.pumpWidget(_app(_comparePage()));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.pumpWidget(const SizedBox());
+      await _frames(tester);
+      expect(f.native.cancels, 1);
+      expect(f.native.replies, [1]);
+    });
+
+    testWidgets('第 12 条：存过一次后又改了微调：提示这一版没存，返回要问', (tester) async {
+      final f = installFakes(tester);
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(navigatorKey: nav, home: const Text('首页')),
+      );
+      nav.currentState!.push(
+        MaterialPageRoute<void>(builder: (_) => _comparePage()),
+      );
+      await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      await tester.tap(find.text('保存到相册'));
+      await _frames(tester);
+      expect(find.text('保存的视频就是上面播放的这个'), findsOneWidget);
+      await tester.tap(find.byTooltip('录像往前挪 0.04 秒'));
+      await _frames(tester);
+      expect(find.text('改过之后的这一版还没保存：离开或重录前先存'), findsOneWidget);
+      await tester.pageBack();
+      await _frames(tester);
+      expect(find.text('改过之后的这一版还没保存'), findsOneWidget);
+      expect(f.native.saved, hasLength(1));
+    });
+
+    testWidgets('第 13 条：正在存的时候按返回：等存完直接离开，只存一份', (tester) async {
+      final f = installFakes(tester);
+      f.native.saveDelay = const Duration(seconds: 1);
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(navigatorKey: nav, home: const Text('首页')),
+      );
+      nav.currentState!.push(
+        MaterialPageRoute<void>(builder: (_) => _comparePage()),
+      );
+      await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      await tester.tap(find.text('保存到相册'));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.text('正在保存…'), findsWidgets);
+      await tester.pageBack();
+      await _frames(tester);
+      expect(find.text('这条录像还没保存'), findsNothing);
+      expect(find.text('首页'), findsOneWidget);
+      expect(f.native.saved, hasLength(1));
+    });
+
+    testWidgets('第 14 条：重新合成成功但新视频打不开：按失败处理，不能存旧的', (tester) async {
+      final f = installFakes(tester);
+      await tester.pumpWidget(_app(_comparePage()));
+      await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      f.video.failOpen = 'compare_';
+      await tester.tap(find.text('原视频镜像'));
+      await _frames(tester);
+      expect(find.text('按新设置更新画面失败，现在播的还是改之前的'), findsOneWidget);
+      final save = find.widgetWithText(FilledButton, '画面没更新，先重试');
+      expect(tester.widget<FilledButton>(save).onPressed, isNull);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
+}
+
+Future<void> _lifecycle(
+  WidgetTester tester,
+  List<AppLifecycleState> states,
+) async {
+  for (final st in states) {
+    tester.binding.handleAppLifecycleStateChanged(st);
+    await tester.pump(const Duration(milliseconds: 10));
+  }
 }

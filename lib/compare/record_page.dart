@@ -10,6 +10,7 @@ import '../models.dart';
 import '../skin/skin.dart';
 import '../skin/skin_widgets.dart';
 import '../tick_sound.dart';
+import '../video_speed.dart';
 import 'compare_page.dart';
 
 /// 录制对比：倒计时后从 A 点播放原视频，同时用前置摄像头录下自己，到 B 点自动停，
@@ -215,17 +216,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       video = VideoPlayerController.file(File(widget.videoPath));
       await video.initialize();
       if (stale()) return;
-      await video.setPlaybackSpeed(widget.speed);
-      if (widget.speed != 1) {
-        // 没在播时设的速度，video_player 要等 play() 之后才发给原生端，那时已经按 1×
-        // 缓冲了约 0.5 秒声音、照旧按 1× 放完，录像就整体错开（BUG-04 验收第 1、2 条）。
-        // 先静音播一下让速度真正生效，再跳到 A 点（跳转会清掉按旧速度缓冲的部分）。
-        await video.setVolume(0);
-        await video.play();
-        await video.pause();
-        await video.setVolume(1);
-      }
-      await video.seekTo(widget.a);
+      // 速度马上生效、清掉按 1× 缓冲的声音再跳到 A 点（BUG-04 验收第 1、2 条）：
+      // 不然非 1× 时开头约 0.5 秒按 1× 放，录像整体错开，1.3× 以上第一条还会被当成停过。
+      await applySpeedNow(video, widget.speed, seekTo: widget.a);
       if (stale()) return;
       _frontCamera = front.lensDirection == CameraLensDirection.front;
       final c = camera, v = video;
