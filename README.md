@@ -73,7 +73,7 @@ v0.4.0 的已知问题：
 | `lib/practice_engine.dart` | 练习状态机：循环、倒计时（按拍时对齐起播后的第一拍，记下每一下念的数）、休息、渐进加速、分解练习的步骤推进；告诉节拍器"将在什么时候从哪里开始播"和"这一遍到 B 点后要不要跳回"（OPT-03）；起播、跳转后等播放器真正走起来再按位置打拍子（OPT-04）；量起播延迟，倒计时 / 休息结束前提前发播放命令，AB 直接跳回时提前跳回延迟用计时器发跳转命令（OPT-07）；节拍器念倒计时时先整体等"字要提前的量"再开始（FEAT-05）。不依赖界面和播放器；这一遍第一拍还没念时不排下一次跳回，段太短不提前跳（OPT-08） |
 | `lib/practice_moves.dart` | 退、进一个八拍，换段，练这个八拍，撤销的计算（FEAT-07）。纯逻辑，有单元测试 |
 | `lib/models.dart` | 练习配置和段落的数据结构 |
-| `lib/video_port.dart` | 把 `video_player` 接到引擎上；记下安卓端真正用的速度，停着改速度的当时就让它生效，开始播时不用再跳（BUG-07） |
+| `lib/video_port.dart` | 把 `video_player` 接到引擎上；记下安卓端真正用的速度，停着改速度的当时就让它生效，开始播时不用再跳（BUG-07）；告诉引擎跳转跳好没有（`isBuffering`，BUG-08） |
 | `lib/tick_sound.dart` | 倒计时滴答声（运行时合成，不需要音频文件） |
 | `lib/store.dart` | 本地保存：段落、每个视频上次的练习状态（含自动识别节拍的结果）、全局默认设置 |
 | `lib/video_library.dart` | “我的视频”：导入的和下载的视频都放在 App 文档目录 |
@@ -108,7 +108,7 @@ v0.4.0 的已知问题：
 | `lib/ui/big_board.dart`、`view_framing.dart` | 全屏大字板：放在黑边还是画面上、字号多大（FEAT-06）；双指放大的位置怎么记、怎么在不同尺寸和镜像下还原（FEAT-06） |
 | `lib/ui/segment_nav_row.dart`、`notice_bar.dart` | 换段那一行（FEAT-07）；播放页的提示条：放在画面上方，不挡播放键，可以带“撤销”，到时间自己收起（BUG-06） |
 | `test/support/` | 播放页组件测试的底座 `player_harness.dart`：用假播放器跑真正的播放页（BUG-06 起），用法在文件开头 |
-| `test/` | 单元测试：练习引擎、节拍网格和节拍器、按八拍练习（`feat03_eights_test.dart`）、循环起点第一拍（`opt03_first_beat_test.dart`，引擎和节拍器连起来用假时钟模拟）、校准和倒计时报数（`opt04_calibrate_countdown_test.dart`）、起播延迟和参考声（`opt05_start_latency_test.dart`）、循环接缝和蓝牙（`opt07_loop_seam_bluetooth_test.dart`）、麦克风自动校准（`feat05_mic_calibrate_test.dart` 用合成录音，`feat05_countdown_seed_test.dart` 蓝牙倒计时、第一次跳回、校准流程和对话框）、自动识别节拍（`feat04_beat_detect_test.dart` 用合成音频，`feat04_auto_beat_state_test.dart` 缓存、来源、待生效和取消，`opt06_beat_eval_test.dart` 测试集评估，`opt06_detect_delay_test.dart` 播放中识别前的等待，`opt06_pop_rhythm_test.dart` 常见节奏型不测成一半或两倍，`opt06_pending_detect_test.dart` 挂起后换视频，`opt09_beat_speech_test.dart` 有讲解的视频和"1"没把握）、性能测试的统计（`perf_stats_test.dart`）、慢速开头半秒是原速（`bug07_slow_start_test.dart`、`bug07_first_beat_test.dart`，播放页测试底座的假播放器照真插件处理换速度和跳转）、录制对比（`bug04_record_compare_test.dart`、`bug04_review_round2_test.dart`、`bug04_r6_quick_back_test.dart`、`bug04_r7_stale_position_test.dart`、`bug04_r8_start_reading_test.dart`，假摄像头、假播放器、假原生通道在 `test/support/fake_media.dart`）、对比时间换算、本地存储、B 站链接解析 |
+| `test/` | 单元测试：练习引擎、节拍网格和节拍器、按八拍练习（`feat03_eights_test.dart`）、循环起点第一拍（`opt03_first_beat_test.dart`，引擎和节拍器连起来用假时钟模拟）、校准和倒计时报数（`opt04_calibrate_countdown_test.dart`）、起播延迟和参考声（`opt05_start_latency_test.dart`）、循环接缝和蓝牙（`opt07_loop_seam_bluetooth_test.dart`）、麦克风自动校准（`feat05_mic_calibrate_test.dart` 用合成录音，`feat05_countdown_seed_test.dart` 蓝牙倒计时、第一次跳回、校准流程和对话框）、自动识别节拍（`feat04_beat_detect_test.dart` 用合成音频，`feat04_auto_beat_state_test.dart` 缓存、来源、待生效和取消，`opt06_beat_eval_test.dart` 测试集评估，`opt06_detect_delay_test.dart` 播放中识别前的等待，`opt06_pop_rhythm_test.dart` 常见节奏型不测成一半或两倍，`opt06_pending_detect_test.dart` 挂起后换视频，`opt09_beat_speech_test.dart` 有讲解的视频和"1"没把握）、性能测试的统计（`perf_stats_test.dart`）、跳转后第一拍（`bug08_seek_first_beat_test.dart`）、慢速开头半秒是原速（`bug07_slow_start_test.dart`、`bug07_first_beat_test.dart`，播放页测试底座的假播放器照真插件处理换速度和跳转）、录制对比（`bug04_record_compare_test.dart`、`bug04_review_round2_test.dart`、`bug04_r6_quick_back_test.dart`、`bug04_r7_stale_position_test.dart`、`bug04_r8_start_reading_test.dart`，假摄像头、假播放器、假原生通道在 `test/support/fake_media.dart`）、对比时间换算、本地存储、B 站链接解析 |
 
 ## 文档
 
@@ -124,8 +124,8 @@ v0.4.0 的已知问题：
 | BUG-04 | 录制对比：录像整体偏晚、录像容易丢、中途被打断不提示 | [需求](docs/需求-BUG04-录制对比不准和丢录像.md) | [测试](docs/测试-BUG04-录制对比不准和丢录像.md) | 第一次验收没通过，按意见改完、待再次验收（`fix/bug04-record-compare`，草稿 PR #68）：单元测试 149 个；真机没测 |
 | BUG-05 | 段落、节拍和下载好的视频会丢 | [需求](docs/需求-BUG05-存档和下载的视频会丢.md) | [测试](docs/测试-BUG05-存档和下载的视频会丢.md) | 1.1～1.4、1.9 已完成（`fix/bug05-data-loss`，`7d6b279`、`0c24224`、`10378f5`），产品经理已验收（`dd5ac28`，1805 个测试全过，模拟器上验证过分享），随 v0.4.0 发布，待真机；1.5～1.8 下一版 |
 | BUG-06 | 设好 A、B 不循环；提示和底栏挡住操作 | [需求](docs/需求-BUG06-设好AB不循环和操作被挡住.md) | [测试](docs/测试-BUG06-设好AB不循环和操作被挡住.md) | 已完成（PR #61），待真机验收，随 v0.4.0 发布 |
-| BUG-07 | 慢速练习，开头半秒还是原来的速度 | [需求](docs/需求-BUG07-慢速开头半秒是原速.md) | [测试](docs/测试-BUG07-慢速开头半秒是原速.md) | 第一次验收没通过（起播变晚），已改完待再验（`fix/bug07-slow-start`，草稿 PR #70）：单元测试 30 个；模拟器实测、真机没测 |
-| BUG-08 | 跳到别处马上接着放（从头再来、退一个八拍、换段），第一声报数对不上 | [需求](docs/需求-BUG08-跳转后第一拍对不上.md) | [测试](docs/测试-BUG08-跳转后第一拍对不上.md) | 待开发，排在 BUG-07 之后 |
+| BUG-07 | 慢速练习，开头半秒还是原来的速度 | [需求](docs/需求-BUG07-慢速开头半秒是原速.md) | [测试](docs/测试-BUG07-慢速开头半秒是原速.md) | 产品经理已验收（`c74bf07`，模拟器），待真机（`fix/bug07-slow-start`，草稿 PR #70） |
+| BUG-08 | 跳到别处马上接着放（从头再来、退一个八拍、换段），第一声报数对不上 | [需求](docs/需求-BUG08-跳转后第一拍对不上.md) | [测试](docs/测试-BUG08-跳转后第一拍对不上.md) | 开发完成，待验收（`fix/bug07-slow-start`，草稿 PR #70）：单元测试 15 个；模拟器实测、真机没测 |
 | FEAT-01 | 节拍点与节拍器 | [需求](docs/需求-FEAT01-节拍点与节拍器.md) | [测试](docs/测试-FEAT01-节拍点与节拍器.md) | 第一期已完成（`ad069bc`），待真机验收；节拍声听不见的修正 `bf62998` 随 v0.2.0 发布；第二、三期待做 |
 | FEAT-02 | 节拍器语音报数（一～八） | [需求](docs/需求-FEAT02-节拍器语音报数.md) | [测试](docs/测试-FEAT02-节拍器语音报数.md) | 已完成（`6c79315`），随 v0.2.0 发布，待真机验收（基于 BUG-02） |
 | FEAT-03 | 按八拍练习（拍子刻度、吸附、逐个八拍 / 累加练习） | [需求](docs/需求-FEAT03-按八拍练习.md) | [测试](docs/测试-FEAT03-按八拍练习.md) | 已完成（`cf14ea0`，PR #15），产品经理已验收，随 v0.2.0 发布，待真机 |

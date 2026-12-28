@@ -361,4 +361,49 @@ void main() {
     expect((first - third).abs(), lessThanOrEqualTo(20));
     await _done(tester, p);
   });
+
+  testWidgets('UT-16 暂停时改成 0.75×，马上点继续：第一拍和"暂停再继续、速度没变"一样准', (tester) async {
+    Future<int> pauseResume(double? next) async {
+      final p = await _open(tester);
+      await pressPlay(p);
+      await p.advanceUntil(() => p.position >= sec(9.3));
+      await pressPlay(p); // 暂停
+      await p.advance(ms(300));
+      // 停着改速度要跳一次（BUG-07），马上继续就要等它跳好。
+      if (next != null) await p.engine.setSpeed(next);
+      final d = await _firstBeatDiff(p, pressPlay, speed: next ?? 1);
+      await _done(tester, p);
+      return d!;
+    }
+
+    final base = await pauseResume(null);
+    final d = await pauseResume(0.75);
+    // ignore: avoid_print
+    print('暂停改 0.75× 马上继续：差 ${d - base}ms');
+    expect((d - base).abs(), lessThanOrEqualTo(20));
+  });
+
+  testWidgets('UT-12 刚打开视频时那一跳不当估计；本来就停在 A 点点播放不跳也不量', (tester) async {
+    final p = await _open(tester, a: 13, b: 17);
+    await p.advance(ms(800));
+    final seg = StartLatencyModel.segmentOf(
+      StartLatencyModel.videoId(p.videoKey),
+      sec(13),
+    );
+    List<int> probes() => StartLatencyTracker.instance.model.probes(
+      StartLatencyTracker.instance.output,
+      seg,
+    );
+    expect(probes(), isEmpty, reason: '打开时跳到 A 点那一下不算');
+    final seeks = p.player.seeks.length;
+    final t0 = p.now;
+    await pressPlay(p);
+    await p.advanceUntil(() => p.player.playing, timeout: sec(2));
+    // ignore: avoid_print
+    print('停在 A 点点播放：${(p.now - t0).inMilliseconds}ms 后发播放命令');
+    expect(p.now - t0, lessThanOrEqualTo(ms(400)), reason: '不该多等');
+    expect(probes(), isEmpty, reason: '没有真的跳，不量');
+    expect(p.player.seeks.length - seeks, lessThanOrEqualTo(1));
+    await _done(tester, p);
+  });
 }
