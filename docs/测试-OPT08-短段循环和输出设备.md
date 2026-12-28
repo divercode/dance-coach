@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 需求 | [需求-OPT08-短段循环和输出设备.md](需求-OPT08-短段循环和输出设备.md) |
-| 状态 | 单元测试已完成（`test/opt08_short_loop_output_test.dart`），真机待测；v0.3.1 新增 UT-08～UT-11 |
+| 状态 | 单元测试已完成（`test/opt08_short_loop_output_test.dart`），真机待测；v0.4.0 新增 UT-08～UT-11 |
 
 ## 1. 单元测试（假时钟，沿用 OPT-03 / OPT-07 的模拟器）
 
