@@ -186,6 +186,11 @@ class FakeVideo extends VideoPlayerPlatform {
   /// 路径里有这段文字的文件打不开（验收第 14 条）。
   String? failOpen;
 
+  /// 刚开播时报的位置差这么多（正数报得靠前），之后每秒最多修正 10%·经过的时间，直到对上：
+  /// Media3 1.11.1 的 AudioTrackPositionTracker 先用手机报的声音延迟估位置，拿到准确时间后
+  /// 慢慢改过来（MAX_POSITION_SMOOTHING_SPEED_CHANGE_PERCENT = 10，第二轮验收）。
+  Duration correction = Duration.zero;
+
   /// 查位置的回包要多久（验收第 6 条）。
   Duration positionDelay = Duration.zero;
 
@@ -261,7 +266,21 @@ class FakeVideo extends VideoPlayerPlatform {
   @override
   Future<Duration> getPosition(int playerId) async {
     final p = _players[playerId]!;
-    final pos = p.position;
+    var pos = p.position;
+    final at = p.startedAt;
+    if (!p.isRecording &&
+        p.playing &&
+        at != null &&
+        correction != Duration.zero) {
+      final run = clock.now().difference(at);
+      if (!run.isNegative) {
+        final fixed = (run.inMicroseconds * 0.1).round();
+        final left = correction.inMicroseconds.abs() - fixed;
+        if (left > 0) {
+          pos += Duration(microseconds: correction.isNegative ? -left : left);
+        }
+      }
+    }
     if (positionDelay > Duration.zero) {
       await Future<void>.delayed(positionDelay);
     }

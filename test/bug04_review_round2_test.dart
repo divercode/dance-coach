@@ -96,10 +96,7 @@ void main() {
   testWidgets('R1b 正在保存时先点"重录"再按返回：不会乱跳', (tester) async {
     final f = installFakes(tester);
     f.native.saveDelay = const Duration(seconds: 1);
-    await _threeDeep(
-      tester,
-      retake: () => const Scaffold(body: Text('重录页')),
-    );
+    await _threeDeep(tester, retake: () => const Scaffold(body: Text('重录页')));
     await tester.tap(find.text('保存到相册'));
     await tester.pump(const Duration(milliseconds: 100));
     await tester.tap(find.text('重录'));
@@ -137,10 +134,7 @@ void main() {
     final f = installFakes(tester);
     f.native.exportError = 'Codec failure';
     await tester.pumpWidget(MaterialApp(home: _comparePage()));
-    await _pumpUntil(
-      tester,
-      () => find.text('没能生成对比视频').evaluate().isNotEmpty,
-    );
+    await _pumpUntil(tester, () => find.text('没能生成对比视频').evaluate().isNotEmpty);
     await tester.tap(find.text('保存我的录像'));
     await _frames(tester);
     expect(f.native.saved, hasLength(1));
@@ -219,6 +213,44 @@ void main() {
       print('R4 $speed×：开头差 ${err}ms，结尾差 ${endErr}ms');
       expect(err.abs(), lessThanOrEqualTo(33));
       expect(endErr.abs(), lessThanOrEqualTo(33));
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+  for (final ms in [-60, -120, -200, 60, 120, 200]) {
+    testWidgets('R5 刚开播时位置估得不准、之后慢慢修正 ${ms}ms：不能当成中途停过', (tester) async {
+      final f = installFakes(tester);
+      f.video.correction = Duration(milliseconds: ms);
+      await tester.pumpWidget(
+        const MaterialApp(
+          home: RecordPage(
+            videoPath: 'source.mp4',
+            a: _a,
+            b: Duration(seconds: 16),
+            speed: 1,
+            mirrored: false,
+            config: PracticeConfig(countdownSeconds: 3, countdownSound: false),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.text('开始'));
+      for (var i = 0; i < 3; i++) {
+        await tester.pump(const Duration(seconds: 1));
+      }
+      await _pumpUntil(
+        tester,
+        () =>
+            f.native.exports.isNotEmpty ||
+            find.textContaining('作废').evaluate().isNotEmpty,
+      );
+      final e = f.native.exports.isEmpty ? null : f.native.exports.first;
+      final cut = e == null ? '第一条作废' : '录到 ${e['sourceEndMs']}（应到 16000）';
+      // ignore: avoid_print
+      print(
+        'R5 ${ms}ms：$cut，提示停过：${find.textContaining('中途停过').evaluate().isNotEmpty}',
+      );
+      expect(e?['sourceEndMs'] as int? ?? 0, greaterThan(15800));
       await tester.pumpWidget(const SizedBox());
     });
   }

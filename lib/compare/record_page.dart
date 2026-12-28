@@ -121,6 +121,18 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   int _offCount = 0;
   Duration? _lastGood;
 
+  /// 慢慢跟着走的基准偏移（真实时间，正数表示原视频比开播时估的靠前）。播放器刚开播时
+  /// 位置是估的，之后每秒最多修正 0.1 秒（Media3 AudioTrackPositionTracker）；基准每秒最多
+  /// 跟 [trackRate] 秒，慢慢修正不会被当成停过，突然停住、跳走照样查得出（第二轮验收）。
+  Duration _track = Duration.zero;
+  Duration? _lastAsked;
+
+  /// "开始录制"返回的时刻（[_session] 上的时间），录完按跟到最后的基准重算旧算法的提前量。
+  Duration _returnedAt = Duration.zero;
+
+  /// 基准每秒最多跟多少秒。
+  static const double trackRate = 0.15;
+
   /// 页面上提示（作废、被打断），显示在按钮上面，不挡按钮（验收第 11 条）。
   String? _notice;
 
@@ -349,6 +361,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
         ..start();
       _offCount = 0;
       _lastGood = from;
+      _track = Duration.zero;
+      _lastAsked = null;
+      _returnedAt = returnedAt;
       setState(() => _stage = _Stage.recording);
       await video.play();
       final startedAt = await _measureStart(video, from, session);
@@ -400,7 +415,16 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       // 正常放完（B 点就是结尾）不算中途停住（验收第 8 条）。
       if (_reachedEnd(video, pos)) return;
       final expected = from + _scale(asked - startedAt, widget.speed);
-      final off = _scale(pos - expected, 1 / widget.speed);
+      final raw = _scale(pos - expected, 1 / widget.speed);
+      // 基准慢慢跟着走（每秒最多 [trackRate] 秒），比的是偏离基准多少。
+      final last = _lastAsked;
+      _lastAsked = asked;
+      if (last != null) {
+        final step = _scale(asked - last, trackRate);
+        final d = raw - _track;
+        _track += d > step ? step : (d < -step ? -step : d);
+      }
+      final off = raw - _track;
       final behind = off < -stallLimit;
       // 超前也算（例如原视频自己往前跳了），验收第 7 条。
       final ahead = off > stallLimit + _queryAllowance(session, asked);
@@ -546,6 +570,14 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       if (end > widget.b) end = widget.b;
       // 停录的时刻：录像文件的时长就是从第 0 帧到这里（BUG-04 1.1）。
       final stopAt = _session?.elapsed;
+      // 开播时刻按跟到最后的基准修正：最后的位置比刚开播那一下估得准（第二轮验收）。
+      final started = _sourceStartedAt == null
+          ? null
+          : _sourceStartedAt! - _track;
+      if (started != null) {
+        final lead = started - _returnedAt;
+        _recordLead = lead < Duration.zero ? Duration.zero : lead;
+      }
       // 停录最多等 [recordStopTimeout]，超时进失败页（验收第 3 条）。
       final file = await camera.stopVideoRecording().timeout(recordStopTimeout);
       _recordingStarted = false;
@@ -563,8 +595,8 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
             sourceMirrored: widget.mirrored,
             recordingPath: file.path,
             recordingLead: _recordLead,
-            sourceRunUntilStop: stopAt != null && _sourceStartedAt != null
-                ? stopAt - _sourceStartedAt!
+            sourceRunUntilStop: stopAt != null && started != null
+                ? stopAt - started
                 : null,
             notice: notice,
             recordingMirrored: _frontCamera,

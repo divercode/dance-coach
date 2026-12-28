@@ -934,6 +934,71 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   });
+  group('第二轮：播放器把位置慢慢修正时不算停过', () {
+    for (final ms in [-200, -120, -60, 60, 120, 200]) {
+      testWidgets('刚开播时位置报偏 ${ms}ms、之后每秒最多修正 10%：录到 B 点，对齐 ≤ 33ms', (
+        tester,
+      ) async {
+        final f = installFakes(tester);
+        f.video.correction = Duration(milliseconds: ms);
+        final b = _a + Duration(seconds: 6);
+        await tester.pumpWidget(_app(_recordPage(b: b)));
+        await _startRecording(tester);
+        final source = f.video.source!;
+        final samples = <(DateTime, Duration)>[];
+        final clock = tester.binding.clock;
+        await _pumpUntil(tester, () {
+          samples.add((clock.now(), source.position));
+          return f.native.exports.isNotEmpty ||
+              find.textContaining('作废').evaluate().isNotEmpty;
+        });
+        expect(f.native.exports, isNotEmpty, reason: '第一条作废了');
+        final e = f.native.exports.first;
+        expect(e['sourceEndMs'], greaterThan(15800), reason: '被截短了');
+        await _frames(tester);
+        expect(find.textContaining('中途停过'), findsNothing);
+        // 对齐用的是真实位置（报的位置开头偏了，最后修正对了）。
+        Duration actualAt(int recMs) {
+          final t = f.camera.frame0!.add(Duration(milliseconds: recMs));
+          var best = samples.first;
+          for (final x in samples) {
+            if (!x.$1.isAfter(t)) best = x;
+          }
+          return best.$2;
+        }
+
+        int err(String rec, String src) =>
+            ((e[src]! as int) - actualAt(e[rec]! as int).inMilliseconds).abs();
+        final startErr = err('recordingStartMs', 'sourceStartMs');
+        final endErr = err('recordingEndMs', 'sourceEndMs');
+        // ignore: avoid_print
+        print('修正 ${ms}ms：开头差 ${startErr}ms，结尾差 ${endErr}ms');
+        expect(startErr, lessThanOrEqualTo(33));
+        expect(endErr, lessThanOrEqualTo(33));
+        await tester.pumpWidget(const SizedBox());
+      });
+    }
+
+    testWidgets('停 0.15 秒照样查得出来', (tester) async {
+      final f = installFakes(tester);
+      f.video.stallAt = _a + const Duration(seconds: 2);
+      f.video.stallFor = const Duration(milliseconds: 150);
+      await tester.pumpWidget(
+        _app(_recordPage(b: _a + const Duration(seconds: 8))),
+      );
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      final e = f.native.exports.first;
+      expect(
+        ((e['sourceEndMs']! as int) - (e['sourceStartMs']! as int) - 2000)
+            .abs(),
+        lessThanOrEqualTo(100),
+      );
+      await _frames(tester);
+      expect(find.textContaining('中途停过'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
 }
 
 Future<void> _lifecycle(
