@@ -377,9 +377,8 @@ void main() {
 
     /// 在 [below] 上面再打开一页。
     Future<_PageState> pushAbove(WidgetTester tester, _PageState below) async {
-      Navigator.of(
-        below.context,
-      ).push(MaterialPageRoute<void>(builder: (_) => const _Page()));
+      Navigator.of(below.context)
+          .push(MaterialPageRoute<void>(builder: (_) => const _Page()));
       await tester.pumpAndSettle();
       final above = tester.state<_PageState>(find.byType(_Page));
       expect(above, isNot(same(below)));
@@ -795,10 +794,9 @@ void main() {
 
 /// 试键结果里的动作名（下面“每个键做什么”里有同样的字）。
 Finder _trialText(String text) => find.descendant(
-  of: find.ancestor(
-    of: find.textContaining('收到：'),
-    matching: find.byType(Column),
-  ).first,
+  of: find
+      .ancestor(of: find.textContaining('收到：'), matching: find.byType(Column))
+      .first,
   matching: find.text(text),
 );
 

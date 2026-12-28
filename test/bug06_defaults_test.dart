@@ -90,21 +90,17 @@ void main() {
     testWidgets('新用户打开第一个视频：倒计时仅第一遍', (tester) async {
       final p = await pumpPlayer(tester, state: null);
       await p.advance(const Duration(seconds: 2)); // 等自动识别节拍跑完
-      expect(
-        p.engine.config.countdownTrigger,
-        CountdownTrigger.firstLoopOnly,
-      );
+      expect(p.engine.config.countdownTrigger, CountdownTrigger.firstLoopOnly);
     });
 
     testWidgets('打开新视频：不带上次的速度、渐进加速、分解练习', (tester) async {
       final p = await pumpPlayer(tester, state: null, defaults: used);
       await p.advance(const Duration(seconds: 2)); // 等自动识别节拍跑完
       final c = p.engine.config;
-      expect((c.speed, c.trainerEnabled, c.drillMode), (
-        1.0,
-        false,
-        DrillMode.off,
-      ));
+      expect(
+        (c.speed, c.trainerEnabled, c.drillMode),
+        (1.0, false, DrillMode.off),
+      );
       expect(p.engine.currentSpeed, 1.0);
       expect((c.repeatCount, c.restSeconds, c.countdownSeconds), (5, 7, 3));
       expect(c.countdownTrigger, CountdownTrigger.everyLoop);

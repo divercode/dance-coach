@@ -83,7 +83,9 @@ void main() {
     await p.advance(const Duration(seconds: 2));
   });
 
-  testWidgets('UT-03 选相册后插件 3 秒才返回：马上看到"正在导入"，"换一个视频"不能再点；取消后恢复', (tester) async {
+  testWidgets('UT-03 选相册后插件 3 秒才返回：马上看到"正在导入"，"换一个视频"不能再点；取消后恢复', (
+    tester,
+  ) async {
     final p = await pumpPlayer(tester);
     await p.tapTooltip('换一个视频');
     await tester.pump(const Duration(milliseconds: 100));

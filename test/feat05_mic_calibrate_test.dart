@@ -81,10 +81,7 @@ void main() {
   group('UT-01 合成录音', () {
     for (final (lead, current) in [(80, 0), (200, 0), (350, 200), (30, 60)]) {
       test('真实提前量 $lead ms、当前 $current ms：误差 ≤ 5ms', () {
-        final r = analyze(
-          synth(lateMs: (lead - current).toDouble()),
-          rate,
-        );
+        final r = analyze(synth(lateMs: (lead - current).toDouble()), rate);
         expect(r.ok, isTrue, reason: '$r');
         expect(micLeadMs(current, r), closeTo(lead, 5), reason: '$r');
         expect(r.valid, kMicClicks - kMicSkip);

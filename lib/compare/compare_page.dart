@@ -27,6 +27,7 @@ class ComparePage extends StatefulWidget {
     required this.recordingLead,
     this.sourceRunUntilStop,
     this.notice,
+    this.recordingMirrored = true,
     required this.retake,
   });
 
@@ -46,6 +47,9 @@ class ComparePage extends StatefulWidget {
 
   /// 进来时提示一下（例如原视频中途停过，只保留了前几秒，BUG-04 1.3）。
   final String? notice;
+
+  /// 录像默认是否镜像：前置摄像头翻过来（和录的时候看到的一样），后置不翻（BUG-04 1.5 e）。
+  final bool recordingMirrored;
 
   /// 重录时打开的页面。
   final Widget Function() retake;
@@ -78,9 +82,9 @@ class _ComparePageState extends State<ComparePage> {
   static const Duration _offsetStep = Duration(milliseconds: 40);
   static const Duration _offsetMax = Duration(seconds: 2);
 
-  /// 录制时的预览是照镜子的样子，但 CameraX 录出来的文件没翻转（别人看你的方向），
-  /// 默认翻过来，和录的时候看到的一致。
-  bool _recMirrored = true;
+  /// 前置摄像头录制时的预览是照镜子的样子，但 CameraX 录出来的文件没翻转（别人看你的方向），
+  /// 默认翻过来，和录的时候看到的一致。后置摄像头本来就不是镜子，不翻。
+  late bool _recMirrored = widget.recordingMirrored;
   late bool _srcMirrored = widget.sourceMirrored;
 
   /// 视频里显示"原视频""我的录像"标签（OPT-01），记住用户的选择。
@@ -106,6 +110,9 @@ class _ComparePageState extends State<ComparePage> {
 
   bool _saving = false;
   String? _savedWhere;
+
+  /// 改了设置后重新合成失败了：画面还是旧设置的，"保存到相册"不能点，要重试（BUG-04 1.5 c）。
+  bool _updateFailed = false;
 
   /// 存过（对比视频或原始录像）。存过的离开、重录不再问（BUG-04 2.2）。
   bool _everSaved = false;
@@ -220,6 +227,7 @@ class _ComparePageState extends State<ComparePage> {
       _composing = true;
       _progress = 0;
       _dirty = false;
+      _updateFailed = false;
     });
 
     final dir = await getTemporaryDirectory();
@@ -247,9 +255,14 @@ class _ComparePageState extends State<ComparePage> {
       if (!mounted || gen != _generation) return;
       setState(() {
         _composing = false;
-        if (_player == null) _error = _reason(e);
+        if (_player == null) {
+          _error = _reason(e);
+        } else {
+          // 改了设置后重新合成失败：现在播的是旧设置的视频，不能当成新的存（BUG-04 1.5 c）。
+          _updateFailed = true;
+        }
       });
-      if (_player != null) _toast(e.toString().replaceFirst('Exception: ', ''));
+      if (_player != null) _toast('按新设置更新画面失败：${_reason(e)}');
       return;
     }
     if (!mounted || gen != _generation) {
@@ -326,7 +339,11 @@ class _ComparePageState extends State<ComparePage> {
   // ------------------------------------------------------------ 保存
 
   bool get _canSave =>
-      _player != null && _playerPath != null && !_composing && !_dirty;
+      _player != null &&
+      _playerPath != null &&
+      !_composing &&
+      !_dirty &&
+      !_updateFailed;
 
   /// 存合成好的对比视频。返回是否存成了。
   Future<bool> _save() async {
@@ -642,6 +659,32 @@ class _ComparePageState extends State<ComparePage> {
                   ),
                 ),
               ),
+            if (_updateFailed && !_composing && !_dirty)
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                child: ColoredBox(
+                  color: Colors.black.withValues(alpha: 0.7),
+                  child: Row(
+                    children: [
+                      const Expanded(
+                        child: Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 8,
+                          ),
+                          child: Text(
+                            '按新设置更新画面失败，现在播的还是改之前的',
+                            style: TextStyle(color: Colors.white),
+                          ),
+                        ),
+                      ),
+                      TextButton(onPressed: _compose, child: const Text('重试')),
+                    ],
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -807,6 +850,8 @@ class _ComparePageState extends State<ComparePage> {
                 label: Text(
                   _composing || _dirty
                       ? '正在更新画面…'
+                      : _updateFailed
+                      ? '画面没更新，先重试'
                       : (_savedWhere == null ? '保存到相册' : '已保存，再存一份'),
                 ),
                 style: FilledButton.styleFrom(

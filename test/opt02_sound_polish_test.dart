@@ -49,15 +49,15 @@ void main() {
   }
 
   Map<String, int> onsetsJson() {
-    final j = jsonDecode(File('assets/voice/onsets.json').readAsStringSync()) as Map;
+    final j =
+        jsonDecode(File('assets/voice/onsets.json').readAsStringSync()) as Map;
     return (j['onsetMs'] as Map).cast<String, int>();
   }
 
   test('AC-2：普通版 8 个字响度相差不超过 1dB，重音版比普通版响 3～4dB', () {
-    final normal = {
-      for (var n = 1; n <= 8; n++) n: rmsDb(samples('n$n')),
-    };
-    final spread = normal.values.reduce(math.max) - normal.values.reduce(math.min);
+    final normal = {for (var n = 1; n <= 8; n++) n: rmsDb(samples('n$n'))};
+    final spread =
+        normal.values.reduce(math.max) - normal.values.reduce(math.min);
     expect(spread, lessThanOrEqualTo(1.0), reason: '$normal');
     final a1 = rmsDb(samples('a1')) - normal[1]!;
     final a5 = rmsDb(samples('a5')) - normal[5]!;
@@ -159,7 +159,10 @@ void main() {
     final back = MetronomeSettings.fromJson(b.toJson());
     expect(back.leadMsFor('pool'), 60);
     expect(back.leadMsFor('track'), -20);
-    expect(MetronomeSettings.fromJson({'soundLeadCompatMs': 999}).leadMsFor('track'), 200);
+    expect(
+      MetronomeSettings.fromJson({'soundLeadCompatMs': 999}).leadMsFor('track'),
+      200,
+    );
   });
 
   // ------------------------------------------------------------ 兼容方式不空跑、自动换方式提示
@@ -243,11 +246,26 @@ void main() {
       final s = ClickSound(channel: channel);
       await s.init();
       final onsets = onsetsJson();
-      expect(s.leadFor(2, ClickLevel.weak), Duration(milliseconds: onsets['n2']!));
-      expect(s.leadFor(7, ClickLevel.weak), Duration(milliseconds: onsets['n7']!));
-      expect(s.leadFor(1, ClickLevel.strong), Duration(milliseconds: onsets['a1']!));
-      expect(s.leadFor(5, ClickLevel.medium), Duration(milliseconds: onsets['a5']!));
-      expect(s.leadFor(5, ClickLevel.weak), Duration(milliseconds: onsets['n5']!));
+      expect(
+        s.leadFor(2, ClickLevel.weak),
+        Duration(milliseconds: onsets['n2']!),
+      );
+      expect(
+        s.leadFor(7, ClickLevel.weak),
+        Duration(milliseconds: onsets['n7']!),
+      );
+      expect(
+        s.leadFor(1, ClickLevel.strong),
+        Duration(milliseconds: onsets['a1']!),
+      );
+      expect(
+        s.leadFor(5, ClickLevel.medium),
+        Duration(milliseconds: onsets['a5']!),
+      );
+      expect(
+        s.leadFor(5, ClickLevel.weak),
+        Duration(milliseconds: onsets['n5']!),
+      );
     });
   });
 }

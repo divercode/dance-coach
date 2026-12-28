@@ -258,11 +258,16 @@ void seamTests() {
             s.run(sec(4 / speed * loops + 3));
             final got = [for (final (_, n) in s.heard) n];
             for (var l = 0; l < loops; l++) {
-              expect(
-                got.sublist(l * 8, l * 8 + 8),
-                [1, 2, 3, 4, 5, 6, 7, 8],
-                reason: '$got',
-              );
+              expect(got.sublist(l * 8, l * 8 + 8), [
+                1,
+                2,
+                3,
+                4,
+                5,
+                6,
+                7,
+                8,
+              ], reason: '$got');
             }
           });
         });
@@ -315,11 +320,7 @@ void firstBeatRecentTests() {
         );
         async.elapse(ms(10));
       }
-      expect(
-        heard.where((h) => h.$2 == 1).length,
-        1,
-        reason: '$heard',
-      );
+      expect(heard.where((h) => h.$2 == 1).length, 1, reason: '$heard');
     });
   });
 }

@@ -29,6 +29,9 @@ class FakeCamera extends CameraPlatform {
   Duration firstFrameDelay = const Duration(milliseconds: 60);
   Duration returnDelay = Duration.zero;
 
+  /// 停录后收尾（写完文件）要多久才返回。
+  Duration stopDelay = Duration.zero;
+
   /// 录像的第 0 帧、停录的时刻。
   DateTime? frame0;
   DateTime? stoppedAt;
@@ -62,11 +65,11 @@ class FakeCamera extends CameraPlatform {
       _init.stream.where((e) => e.cameraId == cameraId);
 
   @override
-  Stream<CameraErrorEvent> onCameraError(int cameraId) => _never<CameraErrorEvent>();
+  Stream<CameraErrorEvent> onCameraError(int cameraId) =>
+      _never<CameraErrorEvent>();
 
   @override
-  Stream<CameraClosingEvent> onCameraClosing(int cameraId) =>
-      _never();
+  Stream<CameraClosingEvent> onCameraClosing(int cameraId) => _never();
 
   @override
   Stream<DeviceOrientationChangedEvent> onDeviceOrientationChanged() =>
@@ -119,6 +122,7 @@ class FakeCamera extends CameraPlatform {
     final stop = clock.now();
     stoppedAt = stop;
     recording = false;
+    await Future<void>.delayed(stopDelay);
     final f = File(
       '${Directory.systemTemp.path}/fake_rec_${starts}_${stop.microsecondsSinceEpoch}.mp4',
     )..writeAsBytesSync([0, 0, 0, 0]);
@@ -211,6 +215,7 @@ class FakeVideo extends VideoPlayerPlatform {
   Future<void> dispose(int playerId) async {
     _players.remove(playerId);
   }
+
   @override
   Widget buildViewWithOptions(VideoViewOptions options) =>
       const SizedBox(width: 90, height: 160);

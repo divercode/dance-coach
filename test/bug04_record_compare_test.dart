@@ -449,4 +449,115 @@ void main() {
       isTrue,
     );
   });
+
+  group('1.5 其他（AC-7）', () {
+    Future<void> lifecycle(
+      WidgetTester tester,
+      List<AppLifecycleState> states,
+    ) async {
+      for (final st in states) {
+        tester.binding.handleAppLifecycleStateChanged(st);
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+    }
+
+    testWidgets('UT-06 a 摄像头启动过程中点"取消"：录像被停掉并删除，再点"开始"能正常录', (tester) async {
+      final f = installFakes(tester);
+      f.camera.firstFrameDelay = const Duration(milliseconds: 800);
+      f.camera.returnDelay = const Duration(milliseconds: 400);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      // 倒计时完了，摄像头还在启动，按钮还是"取消"。
+      expect(find.text('取消'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await _frames(tester);
+      expect(find.text('开始'), findsOneWidget);
+      expect(f.camera.recording, isFalse);
+      expect(File(f.camera.files.single).existsSync(), isFalse);
+
+      f.camera.firstFrameDelay = const Duration(milliseconds: 60);
+      f.camera.returnDelay = Duration.zero;
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('UT-07 b 录制中失去焦点、0.1 秒后回来：回到"可以开始"，提示刚才的没保存', (tester) async {
+      final f = installFakes(tester);
+      f.camera.stopDelay = const Duration(milliseconds: 300);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await tester.pump(const Duration(milliseconds: 500));
+      await lifecycle(tester, [AppLifecycleState.inactive]);
+      await tester.pump(const Duration(milliseconds: 100));
+      await lifecycle(tester, [AppLifecycleState.resumed]);
+      await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      await _frames(tester);
+      expect(find.text('开始'), findsOneWidget);
+      expect(find.text('刚才的录制被打断了，没有保存。请重新开始。'), findsOneWidget);
+      expect(File(f.camera.files.single).existsSync(), isFalse);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('UT-08 c 改了设置后重新合成失败："保存到相册"不能点，提示重试', (tester) async {
+      final f = installFakes(tester);
+      await tester.pumpWidget(_app(_comparePage()));
+      await _pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      f.native.exportError = 'Codec failure';
+      await tester.tap(find.text('原视频镜像'));
+      await _frames(tester);
+      expect(find.text('按新设置更新画面失败，现在播的还是改之前的'), findsOneWidget);
+      final save = find.widgetWithText(FilledButton, '画面没更新，先重试');
+      expect(tester.widget<FilledButton>(save).onPressed, isNull);
+
+      f.native.exportError = null;
+      await tester.tap(find.text('重试'));
+      await _frames(tester);
+      final ok = find.widgetWithText(FilledButton, '保存到相册');
+      expect(tester.widget<FilledButton>(ok).onPressed, isNotNull);
+      expect(f.native.exports.last['sourceMirror'], isTrue, reason: '新设置');
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('UT-09 d "正在保存录像"时切后台再回来：录像还在，进入对比页', (tester) async {
+      final f = installFakes(tester);
+      f.camera.stopDelay = const Duration(milliseconds: 800);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await _pumpUntil(
+        tester,
+        () => find.text('正在保存录像…').evaluate().isNotEmpty,
+      );
+      await lifecycle(tester, [
+        AppLifecycleState.inactive,
+        AppLifecycleState.hidden,
+        AppLifecycleState.paused,
+      ]);
+      await tester.pump(const Duration(milliseconds: 300));
+      await lifecycle(tester, [
+        AppLifecycleState.hidden,
+        AppLifecycleState.inactive,
+        AppLifecycleState.resumed,
+      ]);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      expect(f.camera.stops, 1, reason: '没有被切后台再停一次');
+      expect(f.native.exports.first['recording'], f.camera.files.single);
+      expect(find.text('刚才的录制被打断了，没有保存。请重新开始。'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    for (final front in [true, false]) {
+      testWidgets(
+        'UT-10 e ${front ? '前置' : '只有后置'}摄像头：录像默认${front ? '' : '不'}镜像',
+        (tester) async {
+          final f = installFakes(tester, frontCamera: front);
+          await tester.pumpWidget(_app(_recordPage()));
+          await _startRecording(tester);
+          await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+          expect(f.native.exports.first['recordingMirror'], front);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+    }
+  });
 }

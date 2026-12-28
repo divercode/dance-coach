@@ -160,10 +160,8 @@ void main() {
       return p;
     }
 
-    BeatGrid gridOf(WidgetTester tester) => tester
-        .widget<SettingsSheet>(find.byType(SettingsSheet))
-        .beat
-        .grid!;
+    BeatGrid gridOf(WidgetTester tester) =>
+        tester.widget<SettingsSheet>(find.byType(SettingsSheet)).beat.grid!;
 
     testWidgets('超出范围、不是数字：对话框不关，在输入框下面说明', (tester) async {
       final p = await openDialog(tester);
@@ -283,7 +281,11 @@ void main() {
           final board = p.boardRect;
           if (size == PhoneSize.normal) expect(board, isNotNull);
           if (board != null) {
-            expect(card.overlaps(board), isFalse, reason: '提示条 $card 盖住了拍号 $board');
+            expect(
+              card.overlaps(board),
+              isFalse,
+              reason: '提示条 $card 盖住了拍号 $board',
+            );
           }
           await p.advance(s(8));
           expect(_noticeRect(tester), isNull);
@@ -377,7 +379,10 @@ void main() {
           expect(label.height, lessThan(30), reason: '换行了');
           for (final tip in ['退出全屏', '上一步', '下一步', '打开节拍器', '取消镜像']) {
             expect(p.canHit(find.byTooltip(tip)), isTrue, reason: tip);
-            expect(tester.getRect(find.byTooltip(tip)).overlaps(label), isFalse);
+            expect(
+              tester.getRect(find.byTooltip(tip)).overlaps(label),
+              isFalse,
+            );
           }
         });
       }

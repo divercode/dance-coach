@@ -88,6 +88,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   /// 原视频真正开播的时刻（[_session] 上的时间）。
   Duration? _sourceStartedAt;
 
+  /// 用的是前置摄像头。没有前置时用后置，录像默认不镜像（BUG-04 1.5 e）。
+  bool _frontCamera = true;
+
   /// 正在查原视频有没有中途停住（上一次还没查完就不再查）。
   bool _checkingStall = false;
 
@@ -137,6 +140,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
         (c) => c.lensDirection == CameraLensDirection.front,
         orElse: () => cams.first,
       );
+      _frontCamera = front.lensDirection == CameraLensDirection.front;
       final camera = CameraController(
         front,
         ResolutionPreset.high,
@@ -234,7 +238,11 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       _elapsed
         ..reset()
         ..start();
-      if (!mounted || _stage != _Stage.countdown) return;
+      if (!mounted || _stage != _Stage.countdown) {
+        // 摄像头启动过程中点了"取消"（或离开了）：摄像头其实已经在录，停掉并删掉（BUG-04 1.5 a）。
+        if (camera == _camera) await _abortRecording();
+        return;
+      }
       setState(() => _stage = _Stage.recording);
       await video.play();
       final startedAt = await _measureStart(video, from, session);
@@ -339,10 +347,10 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   }
 
   /// 中途失败或切到后台：停掉录像并删掉临时文件。
-  Future<void> _abortRecording() async {
+  Future<void> _abortRecording({CameraController? camera}) async {
     _watch?.cancel();
     _elapsed.stop();
-    final camera = _camera;
+    camera ??= _camera;
     if (!_recordingStarted || camera == null) return;
     _recordingStarted = false;
     try {
@@ -360,7 +368,11 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
         state == AppLifecycleState.paused ||
         (state == AppLifecycleState.inactive &&
             (_stage == _Stage.countdown || _stage == _Stage.recording));
-    if (leaving && !_suspended && _stage != _Stage.preparing) {
+    // 正在保存录像时不打断：停录已经在进行，再去停一次会把这条录像丢掉（BUG-04 1.5 d）。
+    if (leaving &&
+        !_suspended &&
+        _stage != _Stage.preparing &&
+        _stage != _Stage.finishing) {
       _suspend();
     } else if (state == AppLifecycleState.resumed && _suspended) {
       _suspended = false;
@@ -372,17 +384,17 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     _suspended = true;
     _countTimer?.cancel();
     final wasRecording = _stage == _Stage.recording;
-    if (mounted) setState(() => _stage = _Stage.preparing);
-    await _abortRecording();
+    if (wasRecording) _interrupted = true;
+    // 先把这一套摄像头、播放器拿出来再 await：很快切回来时 _prepare 已经放进了新的，
+    // 不能把新的也关掉（BUG-04 1.5 b）。
     final camera = _camera;
     final video = _video;
     _camera = null;
     _video = null;
+    if (mounted) setState(() => _stage = _Stage.preparing);
+    await _abortRecording(camera: camera);
     await camera?.dispose();
     await video?.dispose();
-    if (wasRecording && mounted) {
-      _interrupted = true;
-    }
   }
 
   /// 结束录制，进入对比页。[cutAt]：原视频中途停住的位置，只用到这里；
@@ -420,6 +432,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
                 ? stopAt - _sourceStartedAt!
                 : null,
             notice: notice,
+            recordingMirrored: _frontCamera,
             retake: () => RecordPage(
               videoPath: widget.videoPath,
               a: widget.a,

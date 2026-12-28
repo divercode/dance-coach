@@ -157,8 +157,11 @@ void main() {
       await tester.tap(next);
       expect(calls, isEmpty);
 
-      Color colorOf(String label) =>
-          tester.renderObject<RenderParagraph>(find.text(label)).text.style!.color!;
+      Color colorOf(String label) => tester
+          .renderObject<RenderParagraph>(find.text(label))
+          .text
+          .style!
+          .color!;
       final off = colorOf('上一个八拍');
       await tester.longPress(prev);
       await tester.pumpAndSettle();
@@ -247,11 +250,17 @@ void main() {
         if (moving.contains(p)) {
           expect((back.tooltip, on.tooltip), ('退一个八拍', '进一个八拍'));
           expect((back.icon, on.icon), (Icons.fast_rewind, Icons.fast_forward));
-          expect((back.action, on.action), (SideAction.eight, SideAction.eight));
+          expect(
+            (back.action, on.action),
+            (SideAction.eight, SideAction.eight),
+          );
         } else {
           expect((back.tooltip, on.tooltip), ('上一帧', '下一帧'));
           expect((back.icon, on.icon), (Icons.skip_previous, Icons.skip_next));
-          expect((back.action, on.action), (SideAction.frame, SideAction.frame));
+          expect(
+            (back.action, on.action),
+            (SideAction.frame, SideAction.frame),
+          );
         }
       }
     });

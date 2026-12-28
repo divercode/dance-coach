@@ -32,12 +32,7 @@ final List<_Before> _befores = [
     go: (p) => dragTo(p, 30),
     countdown: false,
   ),
-  (
-    name: '播到一半',
-    config: _same,
-    go: (p) => playTo(p, 10),
-    countdown: false,
-  ),
+  (name: '播到一半', config: _same, go: (p) => playTo(p, 10), countdown: false),
   (
     name: '练到第 2 遍，马上到 B',
     config: (c) => c.copyWith(countdownTrigger: CountdownTrigger.firstLoopOnly),
@@ -132,7 +127,10 @@ void main() {
     expect(p.position, greaterThan(sec(a + 1.2)), reason: '画面没有卡住');
   }
 
-  for (final (timing, base) in [('没有倒计时', noCountdown), ('倒计时 3 秒', countdown3)]) {
+  for (final (timing, base) in [
+    ('没有倒计时', noCountdown),
+    ('倒计时 3 秒', countdown3),
+  ]) {
     group('$timing，连按两下从 A 开始练，第一下之前', () {
       for (final before in _befores) {
         if (before.countdown && base.countdownType == CountdownType.off) {
