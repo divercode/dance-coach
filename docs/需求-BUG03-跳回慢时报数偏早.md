@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 缺陷修复 |
 | 优先级 | **高**（循环练习是最常用的功能；报数错了几百毫秒，而且不提示、不会自己变准） |
-| 状态 | 已完成，待验收（v0.3.1，分支 `fix/v0.3.1-loop-calib`，`dc79b58`、`6e0c04d`，换步和相邻一格 COMMIT_X），待真机 |
+| 状态 | 已完成，待验收（v0.3.1，分支 `fix/v0.3.1-loop-calib`，`dc79b58`、`6e0c04d`，换步和相邻一格 `2a5db55`），待真机 |
 | 来源 | 测试报告 OPT-08 的 Y3（PR #53，当时定为低）；产品经理在 main `4079d0a` 上用模拟复现后查到根因，范围比 Y3 大，2026-12-25 |
 | 涉及代码 | `lib/beat/start_latency.dart`（`StartLatencyModel`）、`lib/practice_engine.dart`（`_latency`、`jumpLead`、`_canJumpEarly`、`_settleTimeout`、`_nearEnd`、`_planAhead`）、`lib/ui/player_screen.dart`（接线）、`lib/store.dart`（保存） |
 | 测试文档 | [测试-BUG03-跳回慢时报数偏早.md](测试-BUG03-跳回慢时报数偏早.md) |
