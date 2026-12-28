@@ -375,6 +375,8 @@ class FakePlayer {
   }
 
   void seek(Duration p) {
+    // Media3 1.11.1：跳到和当前位置同一毫秒时什么都不做，不清缓冲（产品经理反编译看过）。
+    if (p.inMilliseconds == position.inMilliseconds) return;
     // 跳转会清掉缓冲，新速度马上生效。
     if (_pending != null) {
       rate = _pending!;

@@ -79,7 +79,8 @@ v0.4.0 的已知问题：
 | `lib/compare/record_page.dart` | 录制对比：倒计时、边播边用前置摄像头录；记下原视频开播和停录的时刻（用来倒推录像第 0 帧），录制中核对原视频有没有中途停住（BUG-04） |
 | `lib/compare/compare_page.dart` | 先合成再播放的对比页、对齐微调后自动重新合成、保存到相册；微调按声音输出方式记住，合成失败页（重试、重录、保存我的录像），没保存时离开要确认（BUG-04） |
 | `lib/compare/compare_math.dart` | 对比页的时间换算、合成画幅布局 |
-| `android/.../StackExporter.kt` | 用 Media3 Transformer 把两段视频上下拼接、存相册；HDR 视频先转成普通颜色（BUG-04） |
+| `android/.../StackExporter.kt` | 用 Media3 Transformer 把两段视频上下拼接、存相册；HDR 视频先转成普通颜色，每次导出只回一次结果，错误带上 cause 链（BUG-04） |
+| `lib/video_speed.dart` | `applySpeedNow`：没在播时把速度马上发到原生端，再跳转清掉按旧速度缓冲的声音（BUG-04；练习页的同一问题是 BUG-07） |
 | `lib/beat/beat_grid.dart` | 节拍网格（BPM + “1”的位置）、跟拍拟合、节拍器设置。纯逻辑，有单元测试 |
 | `lib/beat/eights.dart` | 按八拍练习的纯计算（FEAT-03）：A/B 吸附、按拍移动、按八拍切分、分解练习步骤、倒计时念的数（接起播后第一拍，OPT-04）和时刻、刻度省略。有单元测试 |
 | `lib/beat/metronome.dart` | 节拍器声音（嗒嗒声现场生成 wav，报数读 `assets/voice/`，一起交给原生端；载入状态、失败重试、换发声方式、试听、每个字的听感起点、兼容方式暂停和恢复）、按视频位置打拍子的驱动（每个字按听感起点提前；已知要从哪里开始播时提前安排第一拍，跳回前不念 B 点那一拍，OPT-03） |
@@ -106,7 +107,7 @@ v0.4.0 的已知问题：
 | `lib/ui/big_board.dart`、`view_framing.dart` | 全屏大字板：放在黑边还是画面上、字号多大（FEAT-06）；双指放大的位置怎么记、怎么在不同尺寸和镜像下还原（FEAT-06） |
 | `lib/ui/segment_nav_row.dart`、`notice_bar.dart` | 换段那一行（FEAT-07）；播放页的提示条：放在画面上方，不挡播放键，可以带“撤销”，到时间自己收起（BUG-06） |
 | `test/support/` | 播放页组件测试的底座 `player_harness.dart`：用假播放器跑真正的播放页（BUG-06 起），用法在文件开头 |
-| `test/` | 单元测试：练习引擎、节拍网格和节拍器、按八拍练习（`feat03_eights_test.dart`）、循环起点第一拍（`opt03_first_beat_test.dart`，引擎和节拍器连起来用假时钟模拟）、校准和倒计时报数（`opt04_calibrate_countdown_test.dart`）、起播延迟和参考声（`opt05_start_latency_test.dart`）、循环接缝和蓝牙（`opt07_loop_seam_bluetooth_test.dart`）、麦克风自动校准（`feat05_mic_calibrate_test.dart` 用合成录音，`feat05_countdown_seed_test.dart` 蓝牙倒计时、第一次跳回、校准流程和对话框）、自动识别节拍（`feat04_beat_detect_test.dart` 用合成音频，`feat04_auto_beat_state_test.dart` 缓存、来源、待生效和取消，`opt06_beat_eval_test.dart` 测试集评估，`opt06_detect_delay_test.dart` 播放中识别前的等待，`opt06_pop_rhythm_test.dart` 常见节奏型不测成一半或两倍，`opt06_pending_detect_test.dart` 挂起后换视频，`opt09_beat_speech_test.dart` 有讲解的视频和"1"没把握）、性能测试的统计（`perf_stats_test.dart`）、录制对比（`bug04_record_compare_test.dart`，假摄像头、假播放器、假原生通道在 `test/support/fake_media.dart`）、对比时间换算、本地存储、B 站链接解析 |
+| `test/` | 单元测试：练习引擎、节拍网格和节拍器、按八拍练习（`feat03_eights_test.dart`）、循环起点第一拍（`opt03_first_beat_test.dart`，引擎和节拍器连起来用假时钟模拟）、校准和倒计时报数（`opt04_calibrate_countdown_test.dart`）、起播延迟和参考声（`opt05_start_latency_test.dart`）、循环接缝和蓝牙（`opt07_loop_seam_bluetooth_test.dart`）、麦克风自动校准（`feat05_mic_calibrate_test.dart` 用合成录音，`feat05_countdown_seed_test.dart` 蓝牙倒计时、第一次跳回、校准流程和对话框）、自动识别节拍（`feat04_beat_detect_test.dart` 用合成音频，`feat04_auto_beat_state_test.dart` 缓存、来源、待生效和取消，`opt06_beat_eval_test.dart` 测试集评估，`opt06_detect_delay_test.dart` 播放中识别前的等待，`opt06_pop_rhythm_test.dart` 常见节奏型不测成一半或两倍，`opt06_pending_detect_test.dart` 挂起后换视频，`opt09_beat_speech_test.dart` 有讲解的视频和"1"没把握）、性能测试的统计（`perf_stats_test.dart`）、录制对比（`bug04_record_compare_test.dart`、`bug04_review_round2_test.dart`，假摄像头、假播放器、假原生通道在 `test/support/fake_media.dart`）、对比时间换算、本地存储、B 站链接解析 |
 
 ## 文档
 
@@ -119,7 +120,7 @@ v0.4.0 的已知问题：
 | BUG-01 | 对比回放时卡顿 | [需求](docs/需求-BUG01-对比回放原视频卡顿.md) | [测试](docs/测试-BUG01-对比回放原视频卡顿.md) | 已修复，最终方案改为先合成再播放 |
 | BUG-02 | 节拍器修正后仍然听不见 | [需求](docs/需求-BUG02-节拍器仍然听不见.md) | [测试](docs/测试-BUG02-节拍器仍然听不见.md) | 已完成（`dd3cb7d`），随 v0.2.0 发布，待真机验收 |
 | BUG-03 | 跳回慢或换段以后，"一"每一遍都偏早（或偏晚） | [需求](docs/需求-BUG03-跳回慢时报数偏早.md) | [测试](docs/测试-BUG03-跳回慢时报数偏早.md) | 已完成（随 v0.4.0 发布，分支 `fix/v0.3.1-loop-calib`，`dc79b58`、`2a5db55`），产品经理已验收（`b17ef8a`）、待真机；第一次跳回没做提前测量（见需求 4） |
-| BUG-04 | 录制对比：录像整体偏晚、录像容易丢、中途被打断不提示 | [需求](docs/需求-BUG04-录制对比不准和丢录像.md) | [测试](docs/测试-BUG04-录制对比不准和丢录像.md) | 开发完成，待验收（`fix/bug04-record-compare`，草稿 PR #68）：1.1～1.5 都做了，单元测试 27 个；真机没测 |
+| BUG-04 | 录制对比：录像整体偏晚、录像容易丢、中途被打断不提示 | [需求](docs/需求-BUG04-录制对比不准和丢录像.md) | [测试](docs/测试-BUG04-录制对比不准和丢录像.md) | 第一次验收没通过，按意见改完、待再次验收（`fix/bug04-record-compare`，草稿 PR #68）：单元测试 69 个；真机没测 |
 | BUG-05 | 段落、节拍和下载好的视频会丢 | [需求](docs/需求-BUG05-存档和下载的视频会丢.md) | [测试](docs/测试-BUG05-存档和下载的视频会丢.md) | 1.1～1.4、1.9 已完成（`fix/bug05-data-loss`，`7d6b279`、`0c24224`、`10378f5`），产品经理已验收（`dd5ac28`，1805 个测试全过，模拟器上验证过分享），随 v0.4.0 发布，待真机；1.5～1.8 下一版 |
 | BUG-06 | 设好 A、B 不循环；提示和底栏挡住操作 | [需求](docs/需求-BUG06-设好AB不循环和操作被挡住.md) | [测试](docs/测试-BUG06-设好AB不循环和操作被挡住.md) | 已完成（PR #61），待真机验收，随 v0.4.0 发布 |
 | FEAT-01 | 节拍点与节拍器 | [需求](docs/需求-FEAT01-节拍点与节拍器.md) | [测试](docs/测试-FEAT01-节拍点与节拍器.md) | 第一期已完成（`ad069bc`），待真机验收；节拍声听不见的修正 `bf62998` 随 v0.2.0 发布；第二、三期待做 |

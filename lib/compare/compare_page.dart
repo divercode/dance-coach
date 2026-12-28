@@ -123,11 +123,26 @@ class _ComparePageState extends State<ComparePage> {
   /// 正在进行的保存（离开时先等它存完，验收第 13 条）。
   Future<bool>? _savingFuture;
 
+  /// 最近一次存进相册的对比视频文件。和现在播的是同一个才算这一版存过（第二轮验收：
+  /// 存的过程中改了设置，存完时不能把新的一版也当成存过）。
+  String? _savedPath;
+
+  /// 正在离开或正在去重录：后来的返回、重录都不理（第二轮验收：正在保存时连按两下
+  /// 返回会多退一页）。
+  bool _navigating = false;
+
+  /// 现在播的这一版对比视频存过了。
+  bool get _compareSaved =>
+      _savedPath != null &&
+      _savedPath == _playerPath &&
+      !_dirty &&
+      !_composing &&
+      !_updateFailed;
+
   /// 现在这一版存过了，或者原始录像存过了（BUG-04 2.2、验收第 12 条）：
-  /// 存过一次后又改了设置，新的这一版没存，仍要提醒、离开要问。
-  bool get _isSaved =>
-      _recordingSaved ||
-      (_savedWhere != null && !_dirty && !_composing && !_updateFailed);
+  /// 存过一次后又改了设置，新的这一版没存，仍要提醒、离开要问。原始录像存过时录像不会丢，
+  /// 离开不问。
+  bool get _isSaved => _recordingSaved || _compareSaved;
 
   /// 用户已经确认离开，放行返回。
   bool _leaving = false;
@@ -406,6 +421,7 @@ class _ComparePageState extends State<ComparePage> {
       setState(() {
         if (compare) {
           _savedWhere = where;
+          _savedPath = path;
           _savedAny = true;
         } else {
           _recordingSaved = true;
@@ -469,22 +485,34 @@ class _ComparePageState extends State<ComparePage> {
   }
 
   Future<void> _leave() async {
-    if (!await _confirmLeave() || !mounted) return;
-    // PopScope 要按 canPop = true 重建，确认框也要真正关掉，再返回：
-    // 不然这次返回又会被拦下来，或者落在还没关完的确认框上。
-    setState(() => _leaving = true);
-    await _untilOnTop();
-    if (mounted) Navigator.of(context).pop();
+    if (_navigating) return;
+    _navigating = true;
+    try {
+      if (!await _confirmLeave() || !mounted) return;
+      // PopScope 要按 canPop = true 重建，确认框也要真正关掉，再返回：
+      // 不然这次返回又会被拦下来，或者落在还没关完的确认框上。
+      setState(() => _leaving = true);
+      await _untilOnTop();
+      if (mounted) Navigator.of(context).pop();
+    } finally {
+      if (!_leaving) _navigating = false;
+    }
   }
 
   Future<void> _retake() async {
-    if (!await _confirmLeave() || !mounted) return;
-    _leaving = true;
-    await _untilOnTop();
-    if (!mounted) return;
-    await Navigator.of(
-      context,
-    ).pushReplacement(MaterialPageRoute<void>(builder: (_) => widget.retake()));
+    if (_navigating) return;
+    _navigating = true;
+    try {
+      if (!await _confirmLeave() || !mounted) return;
+      _leaving = true;
+      await _untilOnTop();
+      if (!mounted) return;
+      await Navigator.of(context).pushReplacement(
+        MaterialPageRoute<void>(builder: (_) => widget.retake()),
+      );
+    } finally {
+      if (!_leaving) _navigating = false;
+    }
   }
 
   /// 等到这一页重新在最上面（盖在上面的确认框关完了）。
@@ -569,7 +597,8 @@ class _ComparePageState extends State<ComparePage> {
   Widget build(BuildContext context) {
     final player = _player;
     return PopScope(
-      canPop: _isSaved || _leaving,
+      // 正在离开 / 去重录时不放行别的返回，免得多退一页。
+      canPop: _leaving || (_isSaved && !_navigating),
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _leave();
       },
@@ -867,8 +896,10 @@ class _ComparePageState extends State<ComparePage> {
                   child: Text(
                     _saving
                         ? '正在保存…'
-                        : _isSaved
+                        : _compareSaved
                         ? '保存的视频就是上面播放的这个'
+                        : _recordingSaved
+                        ? '你的录像已经存了，这个对比视频还没存'
                         : _savedAny
                         ? '改过之后的这一版还没保存：离开或重录前先存'
                         : '还没保存：离开或重录会删掉这条录像',
@@ -894,7 +925,7 @@ class _ComparePageState extends State<ComparePage> {
               width: double.infinity,
               child: FilledButton.icon(
                 onPressed: _canSave && !_saving ? _save : null,
-                icon: Icon(_savedWhere == null ? Icons.download : Icons.check),
+                icon: Icon(_compareSaved ? Icons.check : Icons.download),
                 label: Text(
                   _composing || _dirty
                       ? '正在更新画面…'
@@ -902,14 +933,14 @@ class _ComparePageState extends State<ComparePage> {
                       ? '画面没更新，先重试'
                       : _saving
                       ? '正在保存…'
-                      : (_savedWhere == null ? '保存到相册' : '已保存，再存一份'),
+                      : (_compareSaved ? '已保存，再存一份' : '保存到相册'),
                 ),
                 style: FilledButton.styleFrom(
                   padding: const EdgeInsets.symmetric(vertical: 14),
                 ),
               ),
             ),
-            if (_savedWhere case final where?)
+            if (_savedWhere case final where? when _compareSaved)
               Padding(
                 padding: const EdgeInsets.only(top: 6),
                 child: Text(

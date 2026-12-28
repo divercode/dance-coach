@@ -18,14 +18,15 @@ const _b = Duration(seconds: 14);
 
 Widget _app(Widget home) => MaterialApp(home: home);
 
-RecordPage _recordPage({double speed = 1, Duration b = _b}) => RecordPage(
-  videoPath: 'source.mp4',
-  a: _a,
-  b: b,
-  speed: speed,
-  mirrored: false,
-  config: const PracticeConfig(countdownSeconds: 3, countdownSound: false),
-);
+RecordPage _recordPage({double speed = 1, Duration b = _b, Duration a = _a}) =>
+    RecordPage(
+      videoPath: 'source.mp4',
+      a: a,
+      b: b,
+      speed: speed,
+      mirrored: false,
+      config: const PracticeConfig(countdownSeconds: 3, countdownSound: false),
+    );
 
 /// 打开录制页，点"开始"，走完倒计时，进入录制。
 Future<void> _startRecording(WidgetTester tester) async {
@@ -88,13 +89,20 @@ void main() {
   tearDown(() => StartLatencyTracker.instance.setOutput(AudioOutput.speaker));
 
   group('UT-01 录像和原视频对准（AC-1）', () {
-    for (final speed in [1.0, 0.25, 0.5, 0.75, 1.25, 1.5]) {
-      for (final ms in [0, 100, 200, 400]) {
-        testWidgets('摄像头返回比第一帧晚 ${ms}ms，速度 $speed×', (tester) async {
+    for (final (speed, ms, a) in [
+      for (final speed in [1.0, 0.25, 0.5, 0.75, 1.25, 1.5])
+        for (final ms in [0, 100, 200, 400]) (speed, ms, _a),
+      // A 点是 0:00：播放器打开时就停在 0，"跳到 0"在 Media3 里什么都不做。
+      (0.5, 100, Duration.zero),
+      (1.5, 100, Duration.zero),
+    ]) {
+      {
+        testWidgets('摄像头返回比第一帧晚 ${ms}ms，速度 $speed×'
+            '${a == Duration.zero ? '，A 点在 0:00' : ''}', (tester) async {
           final f = installFakes(tester);
           f.camera.returnDelay = Duration(milliseconds: ms);
-          final b = _a + Duration(milliseconds: (4000 * speed).round());
-          await tester.pumpWidget(_app(_recordPage(speed: speed, b: b)));
+          final b = a + Duration(milliseconds: (4000 * speed).round());
+          await tester.pumpWidget(_app(_recordPage(speed: speed, b: b, a: a)));
           await _startRecording(tester);
           final source = f.video.source!;
           // 每 20ms 记下原视频真实的位置，最后和合成参数对照。
@@ -598,6 +606,25 @@ void main() {
       expect(p.rate, 0.5, reason: '跳转清掉了旧速度的缓冲，新速度已经生效');
       expect(p.startedAt, isNull, reason: '没有为了设速度去播');
       expect(p.position, _a);
+      await c.dispose();
+    });
+
+    testWidgets('第 1 条（第二轮）：停在 2 秒处改速度、再跳到 2 秒，新速度也生效', (tester) async {
+      final f = installFakes(tester);
+      final c = VideoPlayerController.file(File('source.mp4'));
+      await c.initialize();
+      const at = Duration(seconds: 2);
+      await c.seekTo(at);
+      await applySpeedNow(c, 0.5, seekTo: at);
+      final p = f.video.source!;
+      expect(p.rate, 0.5, reason: '跳到同一毫秒不清缓冲，要先跳到旁边再跳回来');
+      expect(p.position, at);
+      // 靠近结尾时往前跳。
+      final end = f.video.sourceDuration;
+      await c.seekTo(end);
+      await applySpeedNow(c, 1.5, seekTo: end);
+      expect(p.rate, 1.5);
+      expect(p.position, end);
       await c.dispose();
     });
 
