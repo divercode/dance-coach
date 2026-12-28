@@ -27,9 +27,8 @@ class CompareTiming {
   Duration get recordingStart => lead > Duration.zero ? lead : Duration.zero;
 
   /// 原视频从这里开始用。lead 是负数时，录像开头对应的是原视频稍后的位置。
-  Duration get sourceFrom => lead < Duration.zero
-      ? sourceStart + _scale(-lead, speed)
-      : sourceStart;
+  Duration get sourceFrom =>
+      lead < Duration.zero ? sourceStart + _scale(-lead, speed) : sourceStart;
 
   /// 两边都有画面的时长。
   Duration get length {

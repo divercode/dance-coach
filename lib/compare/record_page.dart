@@ -88,6 +88,15 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   /// 原视频真正开播的时刻（[_session] 上的时间）。
   Duration? _sourceStartedAt;
 
+  /// 正在查原视频有没有中途停住（上一次还没查完就不再查）。
+  bool _checkingStall = false;
+
+  /// 原视频比该在的位置落后这么多（真实时间）就算中途停过（BUG-04 1.3）。
+  static const Duration stallLimit = Duration(milliseconds: 100);
+
+  /// 中途停住时保留下来的不到这么长就作废。
+  static const Duration minKept = Duration(seconds: 1);
+
   @override
   void initState() {
     super.initState();
@@ -146,9 +155,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       setState(() => _stage = _Stage.ready);
       if (_interrupted) {
         _interrupted = false;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('刚才的录制被打断了，没有保存。请重新开始。')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('刚才的录制被打断了，没有保存。请重新开始。')));
       }
     } on CameraException catch (e) {
       _fail(
@@ -239,6 +248,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
           _finish();
         } else {
           setState(() {}); // 刷新录制时长
+          _checkStall(video, from, session, startedAt);
         }
       });
     } catch (e) {
@@ -246,6 +256,60 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       _fail('开始录制失败：$e');
     }
   }
+
+  /// 录制中核对原视频的位置（BUG-04 1.3）：应该在"开播位置 +（现在 − 开播时刻）× 速度"。
+  /// 来电、闹钟时系统会把原视频暂停，铃声停了又自己接着放，录像却一直在录，之后全部错开。
+  /// 落后 [stallLimit] 以上，或者播放器报告停了，就到此为止：只保留停住之前的部分。
+  Future<void> _checkStall(
+    VideoPlayerController video,
+    Duration from,
+    Stopwatch session,
+    Duration startedAt,
+  ) async {
+    if (_checkingStall || _stage != _Stage.recording) return;
+    _checkingStall = true;
+    try {
+      final pos = await video.position ?? video.value.position;
+      if (!mounted || _stage != _Stage.recording) return;
+      final expected = from + _scale(session.elapsed - startedAt, widget.speed);
+      final behind = _scale(expected - pos, 1 / widget.speed);
+      if (behind > stallLimit || !video.value.isPlaying) {
+        await _stopAtStall(pos < from ? from : pos, from);
+      }
+    } finally {
+      _checkingStall = false;
+    }
+  }
+
+  /// 原视频中途停住了：停在 [stalledAt]（原视频的位置）。
+  Future<void> _stopAtStall(Duration stalledAt, Duration from) async {
+    final kept = _scale(stalledAt - from, 1 / widget.speed);
+    final secs = (kept.inMilliseconds / 1000).toStringAsFixed(1);
+    if (kept >= minKept) {
+      await _finish(
+        cutAt: stalledAt,
+        notice: '原视频中途停过（可能是来电或闹钟），只保留了前 $secs 秒',
+      );
+      return;
+    }
+    // 太短，没有意义：作废，回到可以重新开始。
+    _watch?.cancel();
+    _elapsed.stop();
+    await _abortRecording();
+    final video = _video;
+    try {
+      await video?.pause();
+      await video?.seekTo(widget.a);
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _stage = _Stage.ready);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('原视频刚开始就停了（只录到 $secs 秒），这条作废了，请重新开始')),
+    );
+  }
+
+  static Duration _scale(Duration d, double k) =>
+      Duration(microseconds: (d.inMicroseconds * k).round());
 
   /// 原视频真正动起来的时刻（[clock] 上的时间）。
   ///
@@ -321,7 +385,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _finish() async {
+  /// 结束录制，进入对比页。[cutAt]：原视频中途停住的位置，只用到这里；
+  /// [notice]：进对比页后提示一下。
+  Future<void> _finish({Duration? cutAt, String? notice}) async {
     if (_stage != _Stage.recording) return;
     _watch?.cancel();
     _elapsed.stop();
@@ -330,7 +396,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     final camera = _camera!;
     try {
       await video.pause();
-      var end = await video.position ?? video.value.position;
+      var end = cutAt ?? await video.position ?? video.value.position;
       if (end > widget.b) end = widget.b;
       // 停录的时刻：录像文件的时长就是从第 0 帧到这里（BUG-04 1.1）。
       final stopAt = _session?.elapsed;
@@ -353,6 +419,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
             sourceRunUntilStop: stopAt != null && _sourceStartedAt != null
                 ? stopAt - _sourceStartedAt!
                 : null,
+            notice: notice,
             retake: () => RecordPage(
               videoPath: widget.videoPath,
               a: widget.a,

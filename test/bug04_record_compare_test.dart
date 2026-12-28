@@ -375,4 +375,66 @@ void main() {
     expect(r.left, greaterThanOrEqualTo(0));
     await tester.pumpWidget(const SizedBox());
   });
+
+  group('UT-05 录制中原视频停过（AC-5）', () {
+    int span(Map<Object?, Object?> e, String a, String b) =>
+        (e[b]! as int) - (e[a]! as int);
+
+    testWidgets('第 2 秒停 2.5 秒：停止录制并提示；合成的两路都只到停住之前', (tester) async {
+      final f = installFakes(tester);
+      f.video.stallAt = _a + const Duration(seconds: 2);
+      f.video.stallFor = const Duration(milliseconds: 2500);
+      await tester.pumpWidget(
+        _app(_recordPage(b: _a + const Duration(seconds: 8))),
+      );
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      // 停住后 0.1 秒左右就停录，不会录到原视频接着放的那段。
+      expect(f.camera.recording, isFalse);
+      final e = f.native.exports.first;
+      expect(e['sourceStartMs'], 10000);
+      expect(
+        (span(e, 'sourceStartMs', 'sourceEndMs') - 2000).abs(),
+        lessThanOrEqualTo(100),
+      );
+      expect(
+        span(e, 'recordingStartMs', 'recordingEndMs'),
+        span(e, 'sourceStartMs', 'sourceEndMs'),
+      );
+      await _frames(tester);
+      expect(find.text('原视频中途停过（可能是来电或闹钟），只保留了前 2.0 秒'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('第 0.5 秒就停：作废并提示，可以重新开始', (tester) async {
+      final f = installFakes(tester);
+      f.video.stallAt = _a + const Duration(milliseconds: 500);
+      f.video.stallFor = const Duration(seconds: 2);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      expect(find.textContaining('这条作废了'), findsOneWidget);
+      expect(f.camera.recording, isFalse);
+      expect(f.native.exports, isEmpty);
+      expect(
+        File(f.camera.files.single).existsSync(),
+        isFalse,
+        reason: '临时录像删掉了',
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+
+    testWidgets('50ms 的小卡顿：不打断，照常录到 B 点', (tester) async {
+      final f = installFakes(tester);
+      f.video.stallAt = _a + const Duration(seconds: 1);
+      f.video.stallFor = const Duration(milliseconds: 50);
+      await tester.pumpWidget(_app(_recordPage()));
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      final e = f.native.exports.first;
+      expect(span(e, 'sourceStartMs', 'sourceEndMs'), greaterThan(3800));
+      expect(find.textContaining('中途停过'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    });
+  });
 }

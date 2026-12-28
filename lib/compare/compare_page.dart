@@ -26,6 +26,7 @@ class ComparePage extends StatefulWidget {
     required this.recordingPath,
     required this.recordingLead,
     this.sourceRunUntilStop,
+    this.notice,
     required this.retake,
   });
 
@@ -42,6 +43,9 @@ class ComparePage extends StatefulWidget {
   /// 原视频从真正开播到停录走了多久（真实时间）。有它就用录像时长倒推开头多出来的那段，
   /// 比 [recordingLead] 准（BUG-04 1.1）。
   final Duration? sourceRunUntilStop;
+
+  /// 进来时提示一下（例如原视频中途停过，只保留了前几秒，BUG-04 1.3）。
+  final String? notice;
 
   /// 重录时打开的页面。
   final Widget Function() retake;
@@ -115,6 +119,9 @@ class _ComparePageState extends State<ComparePage> {
   @override
   void initState() {
     super.initState();
+    if (widget.notice case final n?) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _toast(n));
+    }
     _init();
   }
 
