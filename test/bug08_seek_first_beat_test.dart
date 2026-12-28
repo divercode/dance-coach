@@ -367,6 +367,14 @@ void main() {
   testWidgets('UT-16 暂停时改成 0.75×，马上点继续：第一拍和"暂停再继续、速度没变"一样准', (tester) async {
     Future<int> pauseResume(double? next) async {
       final p = await _open(tester);
+      // BUG-09 第三版 2.6：播着暂停再继续单独记一份（没有样本时用 0）。假播放器暂停以后不多放，
+      // 接着播和起播一样要 playLatency：当作已经学过了，基准才准。
+      for (var i = 0; i < 3; i++) {
+        StartLatencyTracker.instance.record(
+          StartKind.cont,
+          p.video.playLatency,
+        );
+      }
       await pressPlay(p);
       await p.advanceUntil(() => p.position >= sec(9.3));
       await pressPlay(p); // 暂停
@@ -426,11 +434,15 @@ void main() {
         tester,
         a: 13,
         b: 17,
+        // BUG-09 第三版：原来每遍都倒计时，从来没有直接跳回过。改成只在第一遍倒计时，
+        // 解码完还要一个起播延迟才出声（第一次跳回的估计 = 停着量的 + 起播的）。
         config: const PracticeConfig(
           countdownType: CountdownType.seconds,
           countdownSeconds: 3,
+          countdownTrigger: CountdownTrigger.firstLoopOnly,
         ),
       );
+      p.video.seekThenStart = true;
       await p.advance(ms(500));
       await pressPlay(p);
       await p.advanceUntil(
@@ -457,6 +469,14 @@ void main() {
       final third = await jumpDiff();
       // ignore: avoid_print
       print('倒计时后的循环跳回：$first、$second、$third ms');
+      // 真的直接跳回了：记下了跳回的样本。
+      expect(
+        StartLatencyTracker.instance.model.samples(
+          StartLatencyTracker.instance.output,
+          StartKind.seek,
+        ),
+        isNotEmpty,
+      );
       expect((first - third).abs(), lessThanOrEqualTo(20));
       await _done(tester, p);
     });

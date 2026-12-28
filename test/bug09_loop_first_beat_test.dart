@@ -5,6 +5,7 @@
 // 不用它报的。
 //
 // "和其他拍比"：这一拍念的时刻 − 视频真正放到这一拍的时刻，再减去同一次模拟里所有拍的中位数。
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -56,13 +57,14 @@ Future<List<Cross>> trace(
   PlayerHarness p,
   Duration total, {
   BeatGrid grid = grid120,
+  int stepMs = 5,
 }) async {
   final out = <Cross>[];
   final end = p.now + total;
   while (p.now < end) {
     final t = p.now;
     final from = p.position;
-    await p.advance(ms(5), step: ms(5));
+    await p.advance(ms(stepMs), step: ms(stepMs));
     final to = p.position;
     if (!p.player.playing || to <= from || to - from > ms(60)) continue;
     final moved = p.player.movedAt;
@@ -84,7 +86,8 @@ Future<List<Cross>> trace(
                 Duration(
                   microseconds:
                       ((bt - from).inMicroseconds *
-                              5000 /
+                              stepMs *
+                              1000 /
                               (to - from).inMicroseconds)
                           .round(),
                 );
@@ -240,10 +243,16 @@ Future<Run> loopRun(
   double perLoop = 4,
   BeatGrid grid = grid120,
   int lead = 0,
+  int stepMs = 5,
 }) async {
   final clicks0 = p.clicks.length;
   await pressPlay(p);
-  final cross = await trace(p, sec(perLoop / speed * loops + 2), grid: grid);
+  final cross = await trace(
+    p,
+    sec(perLoop / speed * loops + 2),
+    grid: grid,
+    stepMs: stepMs,
+  );
   return analyze(p, cross, clicks0, sec(a), lead: lead);
 }
 
@@ -306,6 +315,33 @@ void main() {
     }
   });
 
+  // 第三版 2.7 第 4 条：查询正好落在 1.000 秒上时躲开了"满 1 秒的那次直接丢掉"。真手机一帧 16、17ms，
+  // 下一次查询已经过了 1 秒；0.5× 时几乎一次都记不下，一直用默认的 100ms。
+  group('UT-18 / AC-14 UT-02 每 8、16、17ms 一帧', () {
+    for (final stepMs in [8, 16, 17]) {
+      for (final speed in [1.0, 0.5, 1.25]) {
+        testWidgets('一帧 ${stepMs}ms、跳回 300ms、$speed×：第 2 次跳回起都 ≤ 15ms', (
+          tester,
+        ) async {
+          final p = await openLoop(
+            tester,
+            config: loopsAt(speed, 6),
+            seekMs: 300,
+            earlyForMs: 800,
+            gradual: true,
+          );
+          final r = await loopRun(p, loops: 6, speed: speed, stepMs: stepMs);
+          say(
+            '一帧 ${stepMs}ms、$speed×：${r.describe(1)}；估计 ${seekEstimate(8)}ms',
+          );
+          expectLoops(r, 2, speed);
+          expect((seekEstimate(8) - 300).abs(), lessThanOrEqualTo(15));
+          await done(tester, p);
+        });
+      }
+    }
+  });
+
   group('UT-03 / AC-3 报得一直准（偏前 0）', () {
     for (final speed in [1.0, 0.5]) {
       testWidgets('$speed×：估计值就是真正的，第 2 次跳回起每一拍 ≤ 5ms', (tester) async {
@@ -341,10 +377,12 @@ void main() {
           await p.advance(sec(2));
           await pressPlay(p);
           await p.advance(ms(300));
-          final before = tracker.model.samples(
-            tracker.output,
-            StartKind.resume,
-          );
+          // 第二次是播着暂停再继续，记在"接着播"那一份（第三版 2.6），两份一起看。
+          List<int> both() => [
+            ...tracker.model.samples(tracker.output, StartKind.resume),
+            ...tracker.model.samples(tracker.output, StartKind.cont),
+          ];
+          final before = both();
           expect(before, [100], reason: '第一次起播站稳以后量到的是真正的 100ms');
           await pressPlay(p);
           await p.advanceUntil(
@@ -355,7 +393,7 @@ void main() {
           await p.advance(ms(after), step: ms(5));
           await act(p);
           await p.advance(ms(60), step: ms(5));
-          final now = tracker.model.samples(tracker.output, StartKind.resume);
+          final now = both();
           say('$name @${after}ms：$before → $now');
           if (after < 200) {
             expect(now, before, reason: '0.2 秒以内被打断，不记');
@@ -375,8 +413,10 @@ void main() {
   });
 
   group('UT-05 / AC-5 样本是空的，打开就停在 A 点，按拍倒计时后开始', () {
-    for (final speed in [1.0, 0.5]) {
-      testWidgets('$speed×：第一次跳回的"一""二" ≤ 30ms；估计 = 停着量的 + 起播的', (
+    // UT-20（第三版 2.7 第 5 条）：命令要 45ms 时，停着量的从命令做完以后开始计，不然第一次跳回把
+    // 命令的时间算两遍，"一"晚 45ms。
+    for (final (speed, cmd) in [(1.0, 0), (0.5, 0), (1.0, 45), (0.5, 45)]) {
+      testWidgets('$speed×、命令 ${cmd}ms：第一次跳回的"一""二" ≤ 30ms；估计 = 停着量的 + 起播的', (
         tester,
       ) async {
         final p = await openLoop(
@@ -396,7 +436,8 @@ void main() {
             final key = (t.inMilliseconds ~/ 5000) * 5000;
             final frames = (t.inMilliseconds - key) * 30 / 1000;
             return Duration(microseconds: ((65 + 1.5 * frames) * 1000).round());
-          };
+          }
+          ..commandLatency = ms(cmd);
         expect(tracker.model.toJson(), isEmpty);
         final r = await loopRun(p, loops: 4, speed: speed);
         final seg = StartLatencyModel.segmentOf(
@@ -404,7 +445,7 @@ void main() {
           sec(8),
         );
         final probe = tracker.model.probes(tracker.output, seg);
-        say('$speed×：停着量的 $probe、${r.describe(1)}');
+        say('$speed×、命令 ${cmd}ms：停着量的 $probe、${r.describe(1)}');
         expect(probe, hasLength(1));
         expectLoops(r, 1, speed, tol: 30);
         await done(tester, p);
@@ -768,6 +809,58 @@ void main() {
       });
     }
   });
+  // 第三版 2.6 第 3 条：暂停 → 改速度 → 马上继续，用的是暂停前最后一帧的位置，第一声晚约 50ms。
+  // 停着改速度会跳一次（要设解码时间才碰得到），再播是普通起播，不算接着播。
+  testWidgets('UT-09 暂停 → 改 0.75× → 80ms 后继续（命令 30ms、解码 200ms）：第一拍 ≤ 15ms', (
+    tester,
+  ) async {
+    final p = await openLoop(tester, a: 8, b: 40, earlyMs: 0);
+    p.video
+      ..commandLatency = ms(30)
+      ..seekDecode = ms(200);
+    for (var i = 0; i < 3; i++) {
+      tracker.record(StartKind.resume, ms(130));
+    }
+    await pressPlay(p);
+    await p.advance(sec(2));
+    await pressPlay(p);
+    await p.advance(ms(300));
+    // 命令要时间：不能 await（假时钟不往前走，命令做不完）。
+    unawaited(p.engine.setSpeed(0.75));
+    await p.advance(ms(80));
+    final clicks0 = p.clicks.length;
+    await pressPlay(p);
+    final cross = await trace(p, ms(2500));
+    final r = analyze(p, cross, clicks0, sec(8));
+    final resume = tracker.model.samples(tracker.output, StartKind.resume);
+    say('暂停改 0.75× 继续：头几拍 ${r.raw.take(3).toList()}，起播样本 $resume');
+    expect(r.raw.first, isNotNull);
+    expect(r.raw.first!.abs(), lessThanOrEqualTo(15), reason: '${r.raw}');
+    expect(
+      tracker.model.samples(tracker.output, StartKind.cont),
+      isEmpty,
+      reason: '停着改过速度，不算接着播',
+    );
+    expect((resume.last - 130).abs(), lessThanOrEqualTo(3), reason: '$resume');
+    await done(tester, p);
+  });
+
+  // 第三版 2.7 第 3 条：没有样本时一走起来就点暂停，不能把起播记成 0。
+  testWidgets('UT-04 一个样本都没有、0.5×，走起来 50ms 就暂停：不记', (tester) async {
+    final p = await openLoop(tester, a: 12, b: 20, config: loopsAt(0.5, 3));
+    await pressPlay(p);
+    await p.advanceUntil(
+      () => p.engine.positionSettled,
+      step: ms(1),
+      timeout: sec(2),
+    );
+    await p.advance(ms(50), step: ms(5));
+    await pressPlay(p);
+    await p.advance(ms(300));
+    expect(tracker.model.toJson(), isEmpty);
+    await done(tester, p);
+  });
+
   group('UT-10 / AC-10 快歌、跳回慢："二"不早', () {
     final cases = [
       for (final bpm in [140.0, 170.0, 200.0]) (bpm, 1.0),
@@ -809,6 +902,15 @@ void main() {
             expect(d!.abs(), lessThanOrEqualTo(15), reason: '"二" $twos');
           }
           expectLoops(r, 2, speed, bpm: bpm);
+          // 有的一圈里没有"八"（跳回早于"八"），"八"到"一"比不出来：比整圈的长度（第三版）。
+          final lap = (8 * 60000 / bpm / speed).round();
+          for (var i = 3; i < r.starts.length; i++) {
+            final d =
+                (r.cross[r.starts[i]].at - r.cross[r.starts[i - 1]].at)
+                    .inMilliseconds -
+                lap;
+            expect(d.abs(), lessThanOrEqualTo(15), reason: r.describe(2));
+          }
           await done(tester, p);
         });
       }
@@ -860,7 +962,8 @@ void main() {
           // "二"按估计推算，最多晚"确认时量到的 + 90ms − 真正的"（没封顶时晚 100ms）。
           final twos = [
             for (final k in r.starts.skip(1))
-              if (k + 1 < r.cross.length && r.cross[k + 1].n == 2) r.rel[k + 1],
+              // 和真正的拍子比，不减中位数（整圈都偏时减掉就看不出来了，第三版）。
+              if (k + 1 < r.cross.length && r.cross[k + 1].n == 2) r.raw[k + 1],
           ];
           final missing = [
             for (var k = k0; k < r.cross.length; k++)
@@ -904,21 +1007,37 @@ void main() {
           ..seekDecodeFor = (_) => ms(200);
         tracker.record(StartKind.resume, ms(64));
         await pressPlay(p);
-        // 第 2 次跳回的命令发出以后、走起来之前改速度。
+        // 第 1 次跳回量完（记下一个样本）以后，第 2 次跳回的命令发出、走起来之前改速度
+        // （第三版：原来没等到真的跳回就断言了）。
+        List<int> seeks() =>
+            tracker.model.samples(tracker.output, StartKind.seek);
         await p.advanceUntil(
-          () => p.player.seeks.where((s) => s == sec(8)).length >= 2,
+          () => seeks().isNotEmpty,
           step: ms(5),
+          timeout: sec(20),
+        );
+        final n = p.player.seeks.length;
+        await p.advanceUntil(
+          () => p.player.seeks.length > n,
+          step: ms(5),
+          timeout: sec(20),
         );
         await p.advance(ms(60), step: ms(5));
         await p.engine.setSpeed(to);
         await p.advance(sec(1.5));
-        final seek = tracker.model.samples(tracker.output, StartKind.seek);
+        final seek = seeks();
         final resume = tracker.model.samples(tracker.output, StartKind.resume);
         say('$from× 改 $to×：跳回样本 $seek，起播样本 $resume');
-        for (final v in seek) {
-          expect((v - 264).abs(), lessThanOrEqualTo(3), reason: '$seek');
+        expect(seek, hasLength(1), reason: '改速度的那次不记');
+        expect(
+          (seek.single - 264).abs(),
+          lessThanOrEqualTo(3),
+          reason: '$seek',
+        );
+        expect(resume, hasLength(2), reason: '$resume');
+        for (final v in resume) {
+          expect((v - 64).abs(), lessThanOrEqualTo(3), reason: '$resume');
         }
-        expect(resume, [64]);
         await done(tester, p);
       });
     }
@@ -926,64 +1045,78 @@ void main() {
   // 复查 M7：报数关、段很短、别的段的估计大很多。每圈刚走起来就又跳回，一直量不到站稳的；
   // 量到的比估计小得太多时照记，估计两三圈就改过来（0676569 会一直快速跳回停不下来）。
   group('UT-13 段短、估计大很多、报数关：几圈以后圈长对', () {
-    for (final (seg, seed, real) in [
-      (0.6, 500, 130),
-      (1.0, 950, 200),
-      (0.5, 420, 200),
+    // 第三版：再加开着报数、报的位置偏前 70ms、估计是真正的 1.3～1.9 倍的。
+    for (final (seg, seed, real, voice) in [
+      (0.6, 500, 130, false),
+      (1.0, 950, 200, false),
+      (0.5, 420, 200, false),
+      (0.6, 343, 264, true),
+      (1.0, 400, 264, true),
+      (0.5, 380, 200, true),
+      (1.0, 300, 200, true),
     ]) {
-      testWidgets('段 ${seg}s、别的段存着 ${seed}ms、真正 ${real}ms', (tester) async {
-        final p = await open(
-          tester,
-          a: 8,
-          b: 8 + seg,
-          config: loopsAt(1, 12),
-          duration: sec(120),
-        );
-        p.video.seekLatency = ms(real);
-        tracker.record(StartKind.resume, ms(100));
-        for (var i = 0; i < 4; i++) {
-          tracker.record(StartKind.seek, ms(seed), a: sec(30));
-        }
-        await pressPlay(p);
-        final starts = <Duration>[];
-        DateTime? last;
-        final end = p.now + sec(seg * 12 + 4);
-        while (p.now < end) {
-          await p.advance(ms(5), step: ms(5));
-          final mv = p.player.movedAt;
-          if (mv != null && mv != last) {
-            last = mv;
-            starts.add(p.now - p.video.clock.now().difference(mv));
+      testWidgets(
+        '段 ${seg}s、别的段存着 ${seed}ms、真正 ${real}ms、${voice ? '报数开、偏前 70' : '报数关'}',
+        (tester) async {
+          final p = await open(
+            tester,
+            a: 8,
+            b: 8 + seg,
+            config: loopsAt(1, 12),
+            duration: sec(120),
+            metronome: voice ? ticking : quiet,
+          );
+          p.video.seekLatency = ms(real);
+          if (voice) {
+            p.video
+              ..earlyReport = ms(70)
+              ..earlyFor = ms(100);
           }
-        }
-        final gaps = [
-          for (var i = 1; i < starts.length; i++)
-            (starts[i] - starts[i - 1]).inMilliseconds,
-        ];
-        say('段 ${seg}s 估计 $seed 真正 $real：间隔 $gaps');
-        final want = (seg * 1000).round();
-        expect(gaps.length, greaterThanOrEqualTo(8), reason: '$gaps');
-        for (final g in gaps.skip(2)) {
-          expect((g - want).abs(), lessThanOrEqualTo(15), reason: '$gaps');
-        }
-        // 这一段记到了自己的样本，估计改成了真正的。
-        final seg8 = StartLatencyModel.segmentOf(
-          StartLatencyModel.videoId(p.videoKey),
-          sec(8),
-        );
-        final own = tracker.model.samples(
-          tracker.output,
-          StartKind.seek,
-          segment: seg8,
-        );
-        expect(own, isNotEmpty);
-        expect(
-          (seekEstimate(8) - real).abs(),
-          lessThanOrEqualTo(15),
-          reason: '$own',
-        );
-        await done(tester, p);
-      });
+          tracker.record(StartKind.resume, ms(100));
+          for (var i = 0; i < 4; i++) {
+            tracker.record(StartKind.seek, ms(seed), a: sec(30));
+          }
+          await pressPlay(p);
+          final starts = <Duration>[];
+          DateTime? last;
+          final end = p.now + sec(seg * 12 + 4);
+          while (p.now < end) {
+            await p.advance(ms(5), step: ms(5));
+            final mv = p.player.movedAt;
+            if (mv != null && mv != last) {
+              last = mv;
+              starts.add(p.now - p.video.clock.now().difference(mv));
+            }
+          }
+          final gaps = [
+            for (var i = 1; i < starts.length; i++)
+              (starts[i] - starts[i - 1]).inMilliseconds,
+          ];
+          say('段 ${seg}s 估计 $seed 真正 $real：间隔 $gaps');
+          final want = (seg * 1000).round();
+          expect(gaps.length, greaterThanOrEqualTo(8), reason: '$gaps');
+          for (final g in gaps.skip(2)) {
+            expect((g - want).abs(), lessThanOrEqualTo(15), reason: '$gaps');
+          }
+          // 这一段记到了自己的样本，估计改成了真正的。
+          final seg8 = StartLatencyModel.segmentOf(
+            StartLatencyModel.videoId(p.videoKey),
+            sec(8),
+          );
+          final own = tracker.model.samples(
+            tracker.output,
+            StartKind.seek,
+            segment: seg8,
+          );
+          expect(own, isNotEmpty);
+          expect(
+            (seekEstimate(8) - real).abs(),
+            lessThanOrEqualTo(15),
+            reason: '$own',
+          );
+          await done(tester, p);
+        },
+      );
     }
   });
 
@@ -991,9 +1124,17 @@ void main() {
   // 先确认走起来时，节拍器不能在提前排好的"一"之外再排一个（两声同时响，更响一截）。
   group('UT-14 分解练习换步："一"只响一声', () {
     for (final bpm in [120.0, 150.0]) {
-      for (final lead in [0, 40, 100]) {
+      for (final (lead, leadIn) in [
+        (0, 0.0),
+        (40, 0.0),
+        (100, 0.0),
+        (0, 0.5),
+        (90, 1.0),
+      ]) {
         for (final sound in [MetronomeSound.voice, MetronomeSound.click]) {
-          testWidgets('$bpm BPM、提前量 $lead、${sound.name}', (tester) async {
+          testWidgets('$bpm BPM、提前量 $lead、提前进入 ${leadIn}s、${sound.name}', (
+            tester,
+          ) async {
             final grid = BeatGrid(bpm: bpm);
             final beat = 60 / bpm;
             final a = beat * 8;
@@ -1001,10 +1142,11 @@ void main() {
               tester,
               a: a,
               b: a + beat * 24,
-              config: const PracticeConfig(
+              config: PracticeConfig(
                 countdownType: CountdownType.off,
                 repeatCount: 2,
                 drillMode: DrillMode.each,
+                leadInSeconds: leadIn,
               ),
               grid: grid,
               metronome: MetronomeSettings(

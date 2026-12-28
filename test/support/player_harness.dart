@@ -474,6 +474,9 @@ class HarnessVideo extends VideoPlayerPlatform {
   /// true：在 [earlyFor] 里慢慢变准；false：到点一下子变准（报的位置停住，等真正的追上来）。
   bool earlyGradual = false;
 
+  /// 暂停以后，已经交给系统的声音还会放完这么多（真实时间）；报的位置停在暂停那一刻，再播时从放完的地方接着走。
+  Duration pauseDrain = Duration.zero;
+
   Future<void> _command(void Function() run) async {
     if (commandLatency > Duration.zero) {
       await Future<void>.delayed(commandLatency);
@@ -639,6 +642,13 @@ class HarnessPlayer {
 
   /// 报给 App 的位置：走起来以后头一会儿偏前（BUG-09），只报到毫秒。
   Duration get position {
+    final held = _held;
+    if (held != null) {
+      // 停着、或者发了播放命令还没走起来：报暂停时的；走起来以后报真的，头一会儿不偏前（模拟器上量到的）。
+      final from = _from;
+      if (from == null || _v.clock.now().isBefore(from)) return held;
+      return truePosition;
+    }
     var p = truePosition;
     final early = _v.earlyReport;
     final at = _movedAt;
@@ -696,10 +706,18 @@ class HarnessPlayer {
     _movedFrom = _base;
   }
 
+  /// 暂停时报的位置（真正的已经往前多放了 [HarnessVideo.pauseDrain]）；走起来以后就报真的。
+  Duration? _held;
+
   void _pause() {
+    final moving = _from != null && !_v.clock.now().isBefore(_from!);
     _rebase();
     _from = null;
     _movedAt = null;
+    if (moving && _v.pauseDrain > Duration.zero) {
+      _held = _base;
+      _base += _v.pauseDrain * speed;
+    }
   }
 
   void _seek(Duration to) {
@@ -730,6 +748,7 @@ class HarnessPlayer {
       speed = p;
       _pending = null;
     }
+    _held = null;
     _base = target;
     final now = _v.clock.now();
     final decode = _v.seekDecodeFor?.call(target) ?? _v.seekDecode;

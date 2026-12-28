@@ -665,7 +665,11 @@ class MetronomeDriver {
   /// 记下刚念过第 [index] 拍。[serial] 是它所属的那次开始（第一拍和跟着排的几拍）：它们常常在那次
   /// 开始的计划时刻之前就念出来了（声音提前量、字的起点），要记成"那次开始之后"的，否则计划时刻
   /// 一过就不算刚念过，跳转后又念一遍（合并 v0.4.0 时发现，FEAT-07"1"只念一次）。
-  void _remember(BeatGrid grid, int index, {int? serial}) {
+  /// 刚念过的那一拍是给第几次开始（[onFrame] 的 startSerial）排的（BUG-09 第三版 2.7 第 1、2 条）：
+  /// 这一次开始已经念过的照样不再念，上一次的不算；提前排好的"一"也要是这一次的才算排好了。
+  int? _recentOwner;
+  void _remember(BeatGrid grid, int index, {int? serial, int? owner}) {
+    _recentOwner = owner ?? serial;
     _recentIndex = index;
     _recentGrid = grid;
     _recentWall = _lastWall;
@@ -955,6 +959,7 @@ class MetronomeDriver {
     required bool playing,
     required Duration wall,
     Duration? notBefore,
+    int? startSerial,
     int? soundLeadMs,
     Duration? cutAt,
     bool holding = false,
@@ -1028,11 +1033,13 @@ class MetronomeDriver {
       // 刚念过的拍子不再念（OPT-04 3.5）：推算位置被真实位置校正、差得多被当成跳转时，
       // 位置会往回退一点，不记着就会把刚念过的那一拍再念一次。
       // 有 [notBefore] 时是刚从起点走起来（BUG-09 2.2，比计划时刻早确认），上一遍念过的不算。
-      final ri = notBefore == null ? _recentIndex : null;
+      final mine = startSerial != null && _recentOwner == startSerial;
+      final ri = notBefore == null || mine ? _recentIndex : null;
       if (ri != null &&
           _recentGrid == grid &&
-          _recentStart == _startsFired &&
-          wall - _recentWall < _recentFor &&
+          ((notBefore != null && mine) ||
+              (_recentStart == _startsFired &&
+                  wall - _recentWall < _recentFor)) &&
           ri > init &&
           ri - init <= 2) {
         init = ri;
@@ -1057,7 +1064,10 @@ class MetronomeDriver {
       // 提前排好、正在等的那一拍（[prime]）也算排好了（BUG-09：分解练习换步时下一步起点就是
       // 这一步的 B，位置连着不算跳转；先确认走起来时，不能再排一个，"一"会同时响两声）。
       if (_pending.containsKey(next) ||
-          (_primeTimer != null && !_primeFired && next == _primeIndex)) {
+          (_primeTimer != null &&
+              !_primeFired &&
+              next == _primeIndex &&
+              (startSerial == null || startSerial == _primeSerial))) {
         if (cutAt == null) return;
         next++;
         continue;
@@ -1097,7 +1107,7 @@ class MetronomeDriver {
         _pending.remove(idx);
         final last = _lastFired;
         if (last == null || idx > last) _lastFired = idx;
-        _remember(grid, idx);
+        _remember(grid, idx, owner: startSerial);
         play(level, volume, number);
       });
       if (cutAt == null) return;

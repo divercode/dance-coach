@@ -38,6 +38,7 @@ Future<_Start> _measure(
 ) async {
   final clicksBefore = p.clicks.length;
   final samplesBefore = _samples().length;
+  final contBefore = _samples(StartKind.cont).length;
   // 停着的地方（刚打开、练完是 A 点，暂停是暂停的地方）。开始时引擎会跳到 A 点。
   final from = p.engine.phase == PracticePhase.paused ? p.position : sec(_a);
   await press(p);
@@ -68,15 +69,21 @@ Future<_Start> _measure(
       .where((c) => _number[c.sound] != null && c.at >= moved! - ms(300))
       .firstOrNull;
   expect(one, isNotNull, reason: '视频走起来以后没念数');
-  final s = _samples();
-  expect(s.length, greaterThan(samplesBefore), reason: '这次起播没量到延迟');
+  // 播着暂停再继续记在"接着播"那一份（BUG-09 第三版 2.6）。
+  final c = _samples(StartKind.cont);
+  final s = c.length > contBefore ? c : _samples();
+  expect(
+    s.length,
+    greaterThan(identical(s, c) ? contBefore : samplesBefore),
+    reason: '这次起播没量到延迟',
+  );
   return (latencyMs: s.last, beatMs: (one!.at - moved!).inMilliseconds);
 }
 
-List<int> _samples() => StartLatencyTracker.instance.model.samples(
-  StartLatencyTracker.instance.output,
-  StartKind.resume,
-);
+List<int> _samples([StartKind kind = StartKind.resume]) => StartLatencyTracker
+    .instance
+    .model
+    .samples(StartLatencyTracker.instance.output, kind);
 
 /// 打开播放页：A=8、B=12 秒，120 BPM，开着报数，按拍倒计时（4 拍），速度 [speed]。
 Future<PlayerHarness> _open(
@@ -157,6 +164,14 @@ void main() {
         // 基准：同样暂停再继续，速度不变。
         Future<_Start> pauseResume(double next) async {
           final p = await _open(tester, decode);
+          // BUG-09 第三版 2.6：播着暂停再继续单独记一份（没有样本时用 0）。假播放器暂停以后不多放，
+          // 接着播和起播一样要 playLatency：当作已经学过了，基准才准。
+          for (var i = 0; i < 3; i++) {
+            StartLatencyTracker.instance.record(
+              StartKind.cont,
+              p.video.playLatency,
+            );
+          }
           await pressPlay(p);
           await p.advanceUntil(
             () =>

@@ -10,7 +10,8 @@ import 'package:flutter/services.dart';
 import 'beat_grid.dart';
 
 /// 起播的种类：从停着开始播（resume），还是播放中直接跳回（seek）。分开记、分开用（E2）。
-enum StartKind { resume, seek }
+/// [cont]：播着点暂停、没动过位置，接着播。
+enum StartKind { resume, seek, cont }
 
 /// 声音输出方式（E3）。
 ///
@@ -153,7 +154,7 @@ class StartLatencyModel {
 
   /// 现在这套量法的键（[fromJson] 只留这些）。
   static final RegExp _current = RegExp(
-    ':(resume$version|seek$version|seek$version@[vs]:.+|probe@s:.+)\$',
+    ':(resume$version|cont$version|seek$version|seek$version@[vs]:.+|probe@s:.+)\$',
   );
 
   /// 一段的标识：视频 + A 点按 0.25 秒取整（A 点微调几十毫秒不算新的一段；跨过取整边界时，
@@ -197,7 +198,7 @@ class StartLatencyModel {
     final m = n.isOdd
         ? sorted[n ~/ 2].toDouble()
         : (sorted[n ~/ 2 - 1] + sorted[n ~/ 2]) / 2;
-    return m.round().clamp(0, maxMs);
+    return m.round().clamp(-maxMs, maxMs);
   }
 
   /// 估计值（毫秒），有实测值时取中位数（不满 8 次也行，E4）。
@@ -221,7 +222,8 @@ class StartLatencyModel {
           _median(_samples[_key(output, StartKind.seek)]) ??
           defaultMs;
     }
-    return _median(_samples[_key(output, kind)]) ?? defaultMs;
+    return _median(_samples[_key(output, kind)]) ??
+        (kind == StartKind.cont ? 0 : defaultMs);
   }
 
   int? _probeEstimate(String output, String segment) {
@@ -259,7 +261,7 @@ class StartLatencyModel {
     String? segment,
   }) {
     if (ms > maxMs) return false;
-    final v = ms < 0 ? 0 : ms;
+    final v = ms < 0 && kind != StartKind.cont ? 0 : ms;
     var ok = _add(_key(output, kind), v);
     if (kind == StartKind.seek) {
       if (video != null) {
@@ -348,7 +350,10 @@ class StartLatencyModel {
         if (!_current.hasMatch(e.key as String)) continue;
         final list = [
           for (final x in v)
-            if (x is num && x >= 0 && x <= maxMs) x.toInt(),
+            if (x is num &&
+                (x >= 0 || (e.key as String).endsWith(':cont$version')) &&
+                x <= maxMs)
+              x.toInt(),
         ];
         if (list.length > window) list.removeRange(0, list.length - window);
         out[e.key as String] = list;

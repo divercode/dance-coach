@@ -1328,6 +1328,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       settings: _beat.settings,
       position: engine.beatPosition,
       notBefore: engine.beatFloor,
+      startSerial: engine.startSerial,
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing && engine.positionSettled,
       // 跳转后还没确认走起来：已排好的那一声照常响（OPT-07 3.1）。
