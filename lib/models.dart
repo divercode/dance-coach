@@ -249,3 +249,17 @@ String formatTime(Duration d) {
 }
 
 String formatSpeed(double s) => '${s.toStringAsFixed(2)}×';
+
+/// 渐进加速的说明，例如 渐进加速中 0.6×→1.0×，每 2 遍加 0.1×（BUG-06 2.7）。
+String trainerSummary(PracticeConfig c) {
+  // 至少一位小数：0.6、1.0、0.75
+  String n(double v) {
+    final t = v.toStringAsFixed(2);
+    return t.endsWith('0') ? t.substring(0, t.length - 1) : t;
+  }
+
+  final every = c.trainerEveryLoops < 1 ? 1 : c.trainerEveryLoops;
+  final verb = c.trainerTarget >= c.trainerStart ? '加' : '减';
+  return '渐进加速中 ${n(c.trainerStart)}×→${n(c.trainerTarget)}×，'
+      '每 $every 遍$verb ${n(c.trainerStep.abs())}×';
+}

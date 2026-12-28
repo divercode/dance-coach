@@ -122,3 +122,89 @@ Float32List concat(List<Float32List> parts) {
   }
   return out;
 }
+
+/// 常见的鼓点型（OPT-06 U1）。都带八分音符踩镲。
+enum DrumPattern {
+  /// 流行歌：底鼓 1、3 拍，军鼓 2、4 拍。
+  pop,
+
+  /// 舞曲"四踩"：每拍底鼓，军鼓 2、4 拍。
+  fourOnFloor,
+
+  /// 切分底鼓（K-pop 常见）：底鼓在 1 拍、2 拍半、3 拍半，军鼓 2、4 拍。
+  syncopated,
+
+  /// 半速感（Trap 常见）：底鼓 1 拍，军鼓 3 拍。按 140 数和按 70 数都说得通。
+  halfTime,
+}
+
+/// 合成一段鼓点：底鼓 60Hz、军鼓 200Hz 加噪声、踩镲纯噪声，各自的音量可调。
+/// 第一拍在 [firstBeat] 秒。
+Float32List drums(
+  double bpm, {
+  DrumPattern pattern = DrumPattern.pop,
+  double seconds = 60,
+  double firstBeat = 0.4,
+  double kick = 0.8,
+  double snare = 0.55,
+  double hat = 0.25,
+  double noise = 0.02,
+  int seed = 1,
+}) {
+  const rate = kDetectRate;
+  final out = Float32List((seconds * rate).round());
+  final rnd = math.Random(seed);
+  for (var i = 0; i < out.length; i++) {
+    out[i] = (rnd.nextDouble() * 2 - 1) * noise;
+  }
+  void hit(
+    double at,
+    double freq,
+    double decay,
+    double gain,
+    double hiss,
+    double length,
+  ) {
+    final s0 = (at * rate).round();
+    final n = (length * rate).round();
+    for (var i = 0; i < n && s0 + i < out.length; i++) {
+      if (s0 + i < 0) continue;
+      final t = i / rate;
+      out[s0 + i] +=
+          gain *
+          math.exp(-t * decay) *
+          ((1 - hiss) * math.sin(2 * math.pi * freq * t) +
+              hiss * (rnd.nextDouble() * 2 - 1));
+    }
+  }
+
+  void kickAt(double at, [double gain = 1]) =>
+      hit(at, 60, 18, kick * gain, 0, 0.2);
+  void snareAt(double at) => hit(at, 200, 25, snare, 0.6, 0.18);
+
+  final p = 60 / bpm;
+  for (var b = 0; firstBeat + b * p < seconds; b++) {
+    final t = firstBeat + b * p;
+    switch (pattern) {
+      case DrumPattern.pop:
+        b.isEven ? kickAt(t) : snareAt(t);
+      case DrumPattern.fourOnFloor:
+        kickAt(t);
+        if (b.isOdd) snareAt(t);
+      case DrumPattern.syncopated:
+        if (b % 4 == 0) kickAt(t);
+        if (b % 4 == 1) {
+          snareAt(t);
+          kickAt(t + p / 2, 0.8);
+        }
+        if (b % 4 == 2) kickAt(t + p / 2, 0.7);
+        if (b % 4 == 3) snareAt(t);
+      case DrumPattern.halfTime:
+        if (b % 4 == 0) kickAt(t);
+        if (b % 4 == 2) snareAt(t);
+    }
+    hit(t, 0, 70, hat, 1, 0.08);
+    hit(t + p / 2, 0, 70, hat, 1, 0.08);
+  }
+  return out;
+}

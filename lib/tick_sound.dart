@@ -7,9 +7,12 @@ import 'package:path_provider/path_provider.dart';
 
 /// 倒计时的滴答声。声音在启动时用正弦波合成，不需要音频素材文件。
 class TickSound {
-  // 用到时才建（测试里的子类不碰 audioplayers）。
-  late final AudioPlayer _low = AudioPlayer();
-  late final AudioPlayer _high = AudioPlayer();
+  /// positionUpdater 要去掉，而且要在第一次 play 之前（BUG-06 2.12）：播放器默认每一帧都去问
+  /// 一次播到哪了，每 play 一次多挂一条，要等播完或 stop 才停。低延迟方式不报播完，这里也不
+  /// 调 stop，倒计时每响一声主线程就更忙一点，停下来也不降。滴答声用不到播放位置。
+  /// 用到时才建（BUG-04 测试里的子类不碰 audioplayers）；建的时候就去掉，仍在第一次 play 之前。
+  late final AudioPlayer _low = AudioPlayer()..positionUpdater = null;
+  late final AudioPlayer _high = AudioPlayer()..positionUpdater = null;
   String? _lowPath;
   String? _highPath;
   bool _ready = false;
