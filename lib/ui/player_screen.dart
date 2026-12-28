@@ -383,6 +383,7 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   @override
   void dispose() {
+    _laterShare.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _remote.detach();
     _flash.dispose();
@@ -1135,20 +1136,35 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   bool _biliOpen = false;
 
+  /// 下载页开着时又分享进来的文字，交给下载页换成新链接（BUG-05 1.1：原来直接丢掉）。
+  final ValueNotifier<String?> _laterShare = ValueNotifier(null);
+
   /// 打开 B 站下载页；[sharedText] 是从别的 App 分享过来的文字。
   Future<void> _openBili([String? sharedText]) async {
-    if (_biliOpen) return;
+    if (_biliOpen) {
+      if (sharedText != null) _laterShare.value = sharedText;
+      return;
+    }
     _biliOpen = true;
+    _laterShare.value = null;
+    String? path;
     try {
       _engine?.stop();
-      final path = await Navigator.of(context).push<String>(
+      path = await Navigator.of(context).push<String>(
         MaterialPageRoute(
-          builder: (_) => BiliDownloadPage(initialText: sharedText),
+          builder: (_) =>
+              BiliDownloadPage(initialText: sharedText, shares: _laterShare),
         ),
       );
       if (path != null && mounted) await _open(path);
     } finally {
       _biliOpen = false;
+    }
+    // 下载页正在问"换成新链接吗"时下载完成、页面关掉了：那个分享还没用，再打开一次。
+    final later = _laterShare.value;
+    if (later != null && mounted) {
+      _laterShare.value = null;
+      await _openBili(later);
     }
   }
 

@@ -11,10 +11,21 @@ import '../video_library.dart';
 
 /// 从 B 站下载视频。下载完成或在“我的视频”里点一个视频，会把文件路径返回给播放页。
 class BiliDownloadPage extends StatefulWidget {
-  const BiliDownloadPage({super.key, this.initialText});
+  const BiliDownloadPage({
+    super.key,
+    this.initialText,
+    this.shares,
+    @visibleForTesting this.fakeDownload,
+  });
 
   /// 从别的 App 分享过来的文字，打开后自动解析。
   final String? initialText;
+
+  /// 页面开着时又分享进来的文字（BUG-05 1.1）。页面取走后把它设回 null。
+  final ValueNotifier<String?>? shares;
+
+  /// 测试用：给了就不连网，打开页面马上当成点了"下载"，用它代替真的下载，返回文件路径。
+  final Future<String> Function(BiliCancelToken cancel)? fakeDownload;
 
   @override
   State<BiliDownloadPage> createState() => _BiliDownloadPageState();
@@ -35,18 +46,26 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   int? _qualityId;
 
   BiliCancelToken? _cancel;
+
+  /// 正在下载时分享进来新链接、用户选了换：等这次下载停下来再解析新链接（BUG-05 1.1）。
+  bool _parseWhenStopped = false;
   BiliStage _stage = BiliStage.video;
   double _fraction = 0;
   int _received = 0;
   int _total = 0;
   DateTime _lastProgressPaint = DateTime(0);
 
-  List<File> _downloaded = [];
+  /// 我的视频和它们的大小，列文件时一起读好（BUG-05 1.3）。
+  List<(File, int)> _downloaded = [];
 
   @override
   void initState() {
     super.initState();
+    widget.shares?.addListener(_onShared);
     _refreshDownloaded();
+    if (widget.fakeDownload != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => _download());
+    }
     final text = widget.initialText;
     if (text != null && text.trim().isNotEmpty) {
       _input.text = text.trim();
@@ -56,6 +75,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
 
   @override
   void dispose() {
+    widget.shares?.removeListener(_onShared);
     _cancel?.cancel();
     _client.close();
     _input.dispose();
@@ -63,7 +83,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   }
 
   Future<void> _refreshDownloaded() async {
-    final list = await VideoLibrary.list();
+    final list = await VideoLibrary.withSizes(await VideoLibrary.list());
     if (mounted) setState(() => _downloaded = list);
   }
 
@@ -147,13 +167,10 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   }
 
   Future<void> _download() async {
+    final fake = widget.fakeDownload;
     final info = _info;
     final play = _play;
-    if (info == null || play == null) return;
-    final video = play.videos.firstWhere(
-      (v) => v.id == _qualityId,
-      orElse: () => play.videos.first,
-    );
+    if (fake == null && (info == null || play == null)) return;
     final cancel = BiliCancelToken();
     setState(() {
       _busy = _Busy.downloading;
@@ -165,33 +182,14 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
       _stage = BiliStage.video;
     });
     try {
-      final file = await BiliDownloads.download(
-        client: _client,
-        info: info,
-        page: info.pages[_pageIndex],
-        play: play,
-        video: video,
-        cancel: cancel,
-        onProgress: (stage, fraction, received, total) {
-          if (!mounted) return;
-          // 每收到一块数据都会回调，界面最多每 0.1 秒刷新一次；换阶段时立即刷新。
-          final now = DateTime.now();
-          if (stage == _stage &&
-              now.difference(_lastProgressPaint) <
-                  const Duration(milliseconds: 100)) {
-            return;
-          }
-          _lastProgressPaint = now;
-          setState(() {
-            _stage = stage;
-            _fraction = fraction;
-            _received = received;
-            _total = total;
-          });
-        },
-      );
+      final String path;
+      if (fake != null) {
+        path = await fake(cancel);
+      } else {
+        path = (await _realDownload(info!, play!, cancel)).path;
+      }
       if (!mounted) return;
-      Navigator.of(context).pop(file.path);
+      _leaveWith(path);
     } catch (e) {
       if (!mounted) return;
       _setError(cancel.isCancelled ? null : '$e');
@@ -201,8 +199,101 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
           _busy = _Busy.none;
           _cancel = null;
         });
+        if (_parseWhenStopped) {
+          _parseWhenStopped = false;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) _parse();
+          });
+        }
       }
     }
+  }
+
+  Future<File> _realDownload(
+    BiliVideoInfo info,
+    BiliPlayInfo play,
+    BiliCancelToken cancel,
+  ) {
+    final video = play.videos.firstWhere(
+      (v) => v.id == _qualityId,
+      orElse: () => play.videos.first,
+    );
+    return BiliDownloads.download(
+      client: _client,
+      info: info,
+      page: info.pages[_pageIndex],
+      play: play,
+      video: video,
+      cancel: cancel,
+      onProgress: (stage, fraction, received, total) {
+        if (!mounted) return;
+        // 每收到一块数据都会回调，界面最多每 0.1 秒刷新一次；换阶段时立即刷新。
+        final now = DateTime.now();
+        if (stage == _stage &&
+            now.difference(_lastProgressPaint) <
+                const Duration(milliseconds: 100)) {
+          return;
+        }
+        _lastProgressPaint = now;
+        setState(() {
+          _stage = stage;
+          _fraction = fraction;
+          _received = received;
+          _total = total;
+        });
+      },
+    );
+  }
+
+  /// 带着 [path] 关掉这一页。上面还开着对话框（"离开会取消下载"、"换成新链接"）时先把它们关掉：
+  /// 原来直接 pop，关掉的是对话框，页面留着，对话框再也关不掉，App 卡住（BUG-05 1.9）。
+  void _leaveWith(String path) {
+    final nav = Navigator.of(context);
+    final route = ModalRoute.of(context);
+    if (route != null && !route.isCurrent) nav.popUntil((r) => r == route);
+    nav.pop(path);
+  }
+
+  /// 页面开着时又分享进来（BUG-05 1.1）：换成新链接。正在下载时先问一句，换就取消这次下载。
+  Future<void> _onShared() async {
+    final shares = widget.shares;
+    final text = shares?.value?.trim();
+    if (shares == null || text == null || !mounted) return;
+    if (text.isEmpty) {
+      shares.value = null;
+      return;
+    }
+    if (_busy == _Busy.downloading) {
+      final replace = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('正在下载'),
+          content: const Text('换成新分享的链接会取消这次下载。'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('继续下载'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('换成新链接'),
+            ),
+          ],
+        ),
+      );
+      // 问的时候下载完了、页面已经关掉：分享留着，播放页会再打开下载页用它。
+      if (!mounted) return;
+      if (shares.value?.trim() != text) return; // 又来了新的分享，由那一次处理
+      shares.value = null; // 取过就清掉
+      if (replace != true) return;
+      _input.text = text;
+      _parseWhenStopped = true;
+      _cancel?.cancel();
+      return;
+    }
+    shares.value = null; // 取过就清掉
+    _input.text = text;
+    if (_busy == _Busy.none) await _parse();
   }
 
   Future<void> _delete(File f) async {
@@ -594,7 +685,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
             ),
           )
         else
-          for (final f in _downloaded)
+          for (final (f, bytes) in _downloaded)
             ListTile(
               contentPadding: EdgeInsets.zero,
               leading: const Icon(Icons.movie_outlined),
@@ -603,7 +694,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
               ),
-              subtitle: Text(_mb(f.lengthSync())),
+              subtitle: Text(_mb(bytes)),
               enabled: !busy,
               onTap: () => Navigator.of(context).pop(f.path),
               trailing: IconButton(
