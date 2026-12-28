@@ -1487,6 +1487,12 @@ class PracticeEngine extends ChangeNotifier {
       if (_runEpoch != _startEpoch) return;
       _cancelJump();
       final t = _clamp(target);
+      // 等命令的时候这一遍刚好播完，开始倒计时、休息了：这一遍已经算完，和倒计时里点"进"一样
+      // 不动，照常从起点开始下一遍（不然下一遍从中间开始，BUG-09 2.7 第 10 条）。
+      if (_phase == PracticePhase.countdown ||
+          _phase == PracticePhase.resting) {
+        return;
+      }
       if (_phase != PracticePhase.playing) {
         await player.seekTo(t);
         _markSeek(t);
