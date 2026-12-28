@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 需求 | [需求-BUG05-存档和下载的视频会丢.md](需求-BUG05-存档和下载的视频会丢.md) |
-| 状态 | 待开发 |
+| 状态 | 1.1～1.4、1.9 的单元测试和界面测试已写、全部通过；TC-01、TC-04 在模拟器（Android 15）上测过，其余待真机 |
 
 ## 1. 单元测试和界面测试（假相册、假播放器、假网络、假原生通道）
 
@@ -22,6 +22,7 @@
 | UT-11 | 启动清理：放好 `.part`、`.m4s`、`compare_*.mp4`、相册选择器的残留目录 → 都没了，正常视频一个不少 | AC-8 |
 | UT-12 | `a.ts`、`b.3gpp` 在列表里、能删；总占用等于实际文件大小之和 | AC-8 |
 | UT-13 | 下载页开着时又收到一个分享：换成新链接；正在下载时先问 | 2.1 |
+| UT-14 | 下载时按返回，"离开会取消下载"还没点就下载完成：框关掉，页面带着文件返回（1.9） | AC-9 |
 
 ## 2. 功能测试（真机，Android 10 和 15，最好小米、华为、OPPO、vivo 各一台）
 
@@ -32,3 +33,36 @@
 | TC-03 | 中途切走 | 选相册、申请权限时按 Home，再点图标回来 | 流程没断 | 2.1 |
 | TC-04 | 冷启动分享 | App 没开时分享进来；再从最近任务划掉重开 | 第一次解析新链接；重开后不再解析旧链接 | 2.1 |
 | TC-05 | 空间不足 | 手机快满时重新下载一个已有的视频 | 有中文提示，原来的视频还在 | AC-4 |
+
+## 3. 结果（2026-12-28，分支 `fix/bug05-data-loss`）
+
+| 用例 | 结果 | 文件 |
+|---|---|---|
+| UT-01 | 通过（改前旧视频只剩 1 个） | `test/bug05_screen_test.dart` |
+| UT-02 | 通过（改前读出 0 个） | `test/bug05_data_loss_test.dart` |
+| UT-03 | 通过（改前看不到"正在导入"） | `test/bug05_screen_test.dart` |
+| UT-04、UT-05 | **没有单元测试**：删文件、改名都在原生合并里（`MainActivity.kt` 的 `mux`），只做了代码检查和编译 | — |
+| UT-06 | 通过 | `test/bug05_download_page_test.dart` |
+| UT-13 | 通过：没在下载时换成新链接；正在下载时先问，换就取消下载，停下后解析新链接 | `test/bug05_download_page_test.dart` |
+| UT-14 | 通过（改前确认框一直关不掉） | `test/bug05_download_page_test.dart` |
+| UT-07～UT-12 | 1.5～1.8 这次不做 | — |
+
+全部 1805 个测试通过，`flutter analyze` 无问题，`flutter build apk --debug` 通过。
+
+### 3.1 模拟器：系统分享面板（Android 15，`dance_pixel8`）
+
+步骤：从桌面图标打开 App；用 `am start -a android.intent.action.SEND -t text/plain --es android.intent.extra.TEXT '<B 站链接>'` 调出系统的分享面板（"Share"），在面板里点"舞蹈跟练"→"Just once"；连续分享 3 次，每次的链接不同。
+
+- 每次都到下载页，输入框换成了这一次的链接；
+- `dumpsys activity activities` 里始终只有一个 `MainActivity`，在同一个任务里：
+
+```
+* Task{aa4f63c #199 type=standard I=com.dancecoach.dance_coach/.MainActivity U=0 visible=true visibleRequested=true mode=fullscreen translucent=false sz=1}
+* Hist  #0: ActivityRecord{6f1e02f u0 com.dancecoach.dance_coach/.MainActivity t199}
+Intent { flg=0x10000000 cmp=com.dancecoach.dance_coach/.MainActivity }
+```
+
+- `dumpsys activity recents` 里本 App 只有一个活着的任务（另有一条 `type=undefined` 的旧记录 #197，是这次测试前留下的，没有 Activity）；
+- TC-04 的后半：按 Home、`am kill` 杀掉进程、从最近任务点回来：新进程，停在播放页，没有再打开下载页、没有再解析上次分享的链接。
+
+没测：厂商改过的分享面板（小米、华为、OPPO、vivo）、Android 10；TC-02、TC-03、TC-05 要真机。
