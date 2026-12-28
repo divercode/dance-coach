@@ -200,7 +200,9 @@ class PracticeEngine extends ChangeNotifier {
   /// 发完播放命令以后调用。
   void _afterPlayCommand() {
     final p = player;
-    if (p is StartSeekHint && (p as StartSeekHint).startSeeked) _sampleOk = false;
+    if (p is StartSeekHint && (p as StartSeekHint).startSeeked) {
+      _sampleOk = false;
+    }
   }
 
   // ---------------------------------------------------------------- 起播延迟（OPT-05）
@@ -330,8 +332,7 @@ class PracticeEngine extends ChangeNotifier {
   /// "一"当成下一遍的（OPT-07 的回归 Q1）。不设时当作已经响了。
   bool Function(int serial)? firstBeatPending;
 
-  bool get _firstBeatPending =>
-      firstBeatPending?.call(_startSerial) ?? false;
+  bool get _firstBeatPending => firstBeatPending?.call(_startSerial) ?? false;
 
   /// 这一遍到 B 点能不能提前发跳转命令：这一段（真实时间）要比跳回延迟长一点（OPT-08 2.1、J3），
   /// 否则提前的时刻落在 A 点之前。不能时到 B 点再跳，A 点第一拍往后挪跳回延迟（OPT-05 的做法）。
@@ -500,8 +501,32 @@ class PracticeEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> _serialMove(Future<void> Function() fn) =>
-      _serial(() => _relocate(fn));
+  // ---------------------------------------------------------------- 哪些命令能让正在等的开始作废（BUG-08）
+
+  /// 会决定"放不放、从哪里放"的命令（播放键、⟲、换段、上一步 / 下一步、退 / 进、停止、
+  /// 逐帧、载入段落）一点下去就加一。正在等跳好的开始发现编号变了，就作废、不出声。
+  /// 改速度、改设置、拖时间轴、开关循环、改 A/B 不算：照常开始，再做它们。
+  int _startEpoch = 0;
+
+  /// 正在执行的这个命令点下去时的编号。
+  int _runEpoch = 0;
+
+  /// 正在等跳好：来了会作废它的命令就马上不等了。
+  Completer<void>? _waitCancel;
+
+  Future<void> _serialStart(Future<void> Function() fn) {
+    final mine = ++_startEpoch;
+    final cancel = _waitCancel;
+    _waitCancel = null;
+    if (cancel != null && !cancel.isCompleted) cancel.complete();
+    return _serial(() {
+      _runEpoch = mine;
+      return fn();
+    });
+  }
+
+  Future<void> _serialMoveStart(Future<void> Function() fn) =>
+      _serialStart(() => _relocate(fn));
 
   // ---------------------------------------------------------------- 提前跳回（OPT-07 3.1）
 
@@ -799,17 +824,24 @@ class PracticeEngine extends ChangeNotifier {
     var ready = true;
     final p = player;
     if (fresh && p is SeekAwarePort && (p as SeekAwarePort).seekBusy) {
-      ready = await (p as SeekAwarePort).untilSeekDone(maxSeekWait);
-      if (_disposed) return;
-      if (_pending > 1) {
-        // 等的时候用户又点了别的（排在后面）：这一次作废，不出声（2.1 第 4 条）。正在播放中
-        // 退 / 进的，先接着放，后面那个命令会按它的意思处理（暂停、再跳……）。
-        if (_phase == PracticePhase.playing) {
-          _beginSettle(_settling ? _settleTarget : position.value);
-          await player.play();
-        }
-        return;
+      final mine = _runEpoch;
+      if (mine != _startEpoch) return; // 还没开始等就已经被后来点的取代了
+      // 点了开始就当场算"播放中"：按钮马上变成暂停，这时再点播放键就是停下。
+      if (_phase != PracticePhase.playing) {
+        _phase = PracticePhase.playing;
+        _notify();
       }
+      final cancel = Completer<void>();
+      _waitCancel = cancel;
+      ready = await Future.any<bool>([
+        (p as SeekAwarePort).untilSeekDone(maxSeekWait),
+        cancel.future.then((_) => false),
+      ]);
+      if (identical(_waitCancel, cancel)) _waitCancel = null;
+      if (_disposed) return;
+      // 等的时候又点了会决定"放不放、从哪放"的（2.1 第 4 条）：这次作废，不发播放命令、
+      // 不出声；后面那个命令按它的意思处理（停下、再跳……）。
+      if (mine != _startEpoch) return;
     }
     final serial = ++_startSerial;
     final pre = preRoll;
@@ -827,12 +859,15 @@ class PracticeEngine extends ChangeNotifier {
       _launched = false;
     } else {
       // 每次起播都从发命令这一刻重新确认、量起播延迟（OPT-05）。
+      // 倒计时、休息结束时播放器还没跳好（起播估计是 0 时不会提前起播），量到的不记（2.3）。
+      final busy = p is SeekAwarePort && (p as SeekAwarePort).seekBusy;
       _beginSettle(
         _settling ? _settleTarget : position.value,
         kind: StartKind.resume,
       );
       await player.play();
       _afterPlayCommand();
+      if (busy) _sampleOk = false;
       // 等了 [maxSeekWait] 还没跳好：照常开始，这次量到的不记（2.1 第 3 条）。
       if (!ready) _sampleOk = false;
     }
@@ -1028,7 +1063,7 @@ class PracticeEngine extends ChangeNotifier {
   // ---------------------------------------------------------------- 用户动作
 
   /// 主播放键：未开始时开始，播放中暂停，暂停时继续，倒计时或休息中取消。
-  Future<void> togglePlay() => _serial(() async {
+  Future<void> togglePlay() => _serialStart(() async {
     switch (_phase) {
       case PracticePhase.playing:
         _cancelJump();
@@ -1058,7 +1093,7 @@ class PracticeEngine extends ChangeNotifier {
   /// 连着点时，排着队的只做最后一次（FEAT-07 4.6）。
   Future<void> restart() {
     final mine = ++_restarts;
-    return _serialMove(() async {
+    return _serialMoveStart(() async {
       if (mine != _restarts) return;
       _dropPlanned();
       _resetDrill();
@@ -1084,7 +1119,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 倒计时、休息中重新等当前这一遍（FEAT-07 2.1 的"退"）：回到这一遍的起点，从头倒计时（从头休息）。
   /// 第几遍、分解练习第几步都不变。别的状态什么都不做。
-  Future<void> rewait() => _serial(() async {
+  Future<void> rewait() => _serialStart(() async {
     final waiting = _phase;
     if (waiting != PracticePhase.countdown &&
         waiting != PracticePhase.resting) {
@@ -1112,7 +1147,7 @@ class PracticeEngine extends ChangeNotifier {
   });
 
   /// 从当前位置直接播放，不倒计时、不循环（跟拍设置节拍时用）。
-  Future<void> playFree() => _serial(() async {
+  Future<void> playFree() => _serialStart(() async {
     if (_phase == PracticePhase.playing && _freeRun) return;
     if (_phase == PracticePhase.countdown || _phase == PracticePhase.resting) {
       await _cancelToIdle();
@@ -1135,7 +1170,7 @@ class PracticeEngine extends ChangeNotifier {
     return p > player.duration ? player.duration : p;
   }
 
-  Future<void> stop() => _serial(() async {
+  Future<void> stop() => _serialStart(() async {
     await _cancelToIdle();
     _notify();
   });
@@ -1144,10 +1179,10 @@ class PracticeEngine extends ChangeNotifier {
   /// "播放中"。没在播放时和 [seek] 一样。遍数、分解练习第几步、渐进加速的速度都不变。
   Future<void> moveTo(Duration target) {
     if (_phase != PracticePhase.playing) return seek(target);
-    return _serialMove(() async {
-      // 连着点：后面还有排着的命令（下一下退 / 进是从这一下的目标接着算的），这一下就不做了，
-      // 只有最后一下出声（FEAT-07 4.6）。
-      if (_pending > 1) return;
+    return _serialMoveStart(() async {
+      // 连着点：后面又点了会决定"放不放、从哪放"的（下一下退 / 进是从这一下的目标接着算的），
+      // 这一下就不做了，只有最后一下出声（FEAT-07 4.6）。改速度、点暂停以外的设置不算。
+      if (_runEpoch != _startEpoch) return;
       _cancelJump();
       final t = _clamp(target);
       if (_phase != PracticePhase.playing) {
@@ -1179,7 +1214,7 @@ class PracticeEngine extends ChangeNotifier {
   });
 
   /// 逐帧前进（+1）或后退（-1）；会先暂停。
-  Future<void> stepFrame(int direction) => _serial(() async {
+  Future<void> stepFrame(int direction) => _serialStart(() async {
     if (_phase == PracticePhase.playing) {
       await player.pause();
       _phase = PracticePhase.paused;
@@ -1330,7 +1365,7 @@ class PracticeEngine extends ChangeNotifier {
   });
 
   /// 载入一个保存的段落并停在它的起点。
-  Future<void> loadSegment(Segment s) => _serial(() async {
+  Future<void> loadSegment(Segment s) => _serialStart(() async {
     await _cancelToIdle();
     _a = _clamp(s.a);
     _b = _clamp(s.b);
@@ -1390,7 +1425,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 分解练习跳到上一步（−1）或下一步（+1）。正在练时直接开始那一步（按设置倒计时），
   /// 没在练时停在那一步的开头。在最后一步点"下一步"等于练完。
-  Future<void> jumpStep(int delta) => _serialMove(() async {
+  Future<void> jumpStep(int delta) => _serialMoveStart(() async {
     final plan = drillPlan;
     if (plan.isEmpty) return;
     final running =
