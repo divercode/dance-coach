@@ -50,6 +50,49 @@ Stopwatch Function() recordStopwatch = Stopwatch.new;
 @visibleForTesting
 TickSound Function() recordTickSound = TickSound.new;
 
+/// 停录最多等这么久，超时就进失败页，不把用户困在"正在保存录像…"（BUG-04 验收第 3 条）。
+const Duration recordStopTimeout = Duration(seconds: 10);
+
+/// 释放摄像头、播放器排成一条链，跨页面共用（BUG-04 验收第 3、4 条）：
+/// 摄像头插件的 `dispose` 不看编号，会把同时建好的新摄像头一起关掉，所以下一次准备
+/// 要等上一次放完；释放前先等"开始录制"返回，再停录、删文件。
+Future<void> _releaseChain = Future<void>.value();
+
+/// 等前面排着的释放都做完（测试用）。
+@visibleForTesting
+Future<void> recordReleaseIdle() => _releaseChain;
+
+/// 每个测试开始时清掉上一个测试留下的释放链（上一个测试的假时钟停了，那条链不会再往下走）。
+@visibleForTesting
+void resetRecordReleaseChain() => _releaseChain = Future<void>.value();
+
+void _release(
+  CameraController? camera,
+  VideoPlayerController? video,
+  Future<void>? busy,
+) {
+  if (camera == null && video == null) return;
+  _releaseChain = _releaseChain.then((_) async {
+    try {
+      if (busy != null) {
+        await busy.timeout(recordStopTimeout, onTimeout: () {});
+      }
+      if (camera != null && camera.value.isRecordingVideo) {
+        final f = await camera.stopVideoRecording().timeout(recordStopTimeout);
+        deleteRecording(f.path);
+      }
+    } catch (_) {}
+    try {
+      await camera?.dispose();
+    } catch (_) {
+    } finally {
+      try {
+        await video?.dispose();
+      } catch (_) {}
+    }
+  });
+}
+
 /// 删掉临时录像。用同步删除：文件不大，而且测试的假时钟里异步文件操作不会完成。
 void deleteRecording(String path) {
   try {
@@ -62,6 +105,23 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
 
   /// 摄像头已经开始录（还没停）。
   bool _recordingStarted = false;
+
+  /// 每次"开始"、取消、离开、切走都加一；摄像头启动回来时编号对不上，就停掉并删掉
+  /// 这条（BUG-04 验收第 3、9 条）。
+  int _attempt = 0;
+
+  /// 每次准备加一；旧的准备回来时发现不是最新的，就把建好的放掉（验收第 10 条）。
+  int _prepareSerial = 0;
+
+  /// 当前这台摄像头上还没做完的"开始录制"、停录（下一次开始、释放之前都要先等它）。
+  Future<void> _cameraBusy = Future<void>.value();
+
+  /// 中途停住的检测：连续落后 / 超前了几次；最近一次正常时原视频的位置。
+  int _offCount = 0;
+  Duration? _lastGood;
+
+  /// 页面上提示（作废、被打断），显示在按钮上面，不挡按钮（验收第 11 条）。
+  String? _notice;
 
   /// 切到后台时释放了摄像头，回来要重新准备。
   bool _suspended = false;
@@ -113,66 +173,89 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _attempt++;
     _countTimer?.cancel();
     _watch?.cancel();
-    final camera = _camera;
-    if (_recordingStarted && camera != null) {
-      // 没录完就离开：停掉并删掉临时录像。
-      camera
-          .stopVideoRecording()
-          .then((f) => deleteRecording(f.path))
-          .catchError((Object _) {})
-          .whenComplete(camera.dispose);
-    } else {
-      camera?.dispose();
-    }
-    _video?.dispose();
+    // 没录完就离开：先等"开始录制"返回，再停掉、删掉、释放（排进释放链）。
+    _release(_camera, _video, _cameraBusy);
+    _camera = null;
+    _video = null;
     _sound.dispose();
     SystemChrome.setPreferredOrientations(const []);
     super.dispose();
   }
 
   Future<void> _prepare() async {
+    final serial = ++_prepareSerial;
+    CameraController? camera;
+    VideoPlayerController? video;
+    // 准备过程中离开、切走、又开始了一次新的准备：建好的都放掉。
+    bool stale() => !mounted || _suspended || serial != _prepareSerial;
     try {
+      // 上一次（可能是上一个页面）的摄像头放完了再建新的，不然新的会被一起关掉。
+      await _releaseChain;
+      if (stale()) return;
       final cams = await availableCameras();
+      if (stale()) return;
       if (cams.isEmpty) throw Exception('没有找到摄像头');
       final front = cams.firstWhere(
         (c) => c.lensDirection == CameraLensDirection.front,
         orElse: () => cams.first,
       );
-      _frontCamera = front.lensDirection == CameraLensDirection.front;
-      final camera = CameraController(
+      camera = CameraController(
         front,
         ResolutionPreset.high,
         enableAudio: false,
       );
-      _camera = camera;
       await camera.initialize();
+      if (stale()) return;
       await camera.lockCaptureOrientation(DeviceOrientation.portraitUp);
+      if (stale()) return;
 
-      final video = VideoPlayerController.file(File(widget.videoPath));
-      _video = video;
+      video = VideoPlayerController.file(File(widget.videoPath));
       await video.initialize();
+      if (stale()) return;
       await video.setPlaybackSpeed(widget.speed);
-      await video.seekTo(widget.a);
-      if (!mounted) return;
-      setState(() => _stage = _Stage.ready);
-      if (_interrupted) {
-        _interrupted = false;
-        ScaffoldMessenger.of(
-          context,
-        ).showSnackBar(const SnackBar(content: Text('刚才的录制被打断了，没有保存。请重新开始。')));
+      if (widget.speed != 1) {
+        // 没在播时设的速度，video_player 要等 play() 之后才发给原生端，那时已经按 1×
+        // 缓冲了约 0.5 秒声音、照旧按 1× 放完，录像就整体错开（BUG-04 验收第 1、2 条）。
+        // 先静音播一下让速度真正生效，再跳到 A 点（跳转会清掉按旧速度缓冲的部分）。
+        await video.setVolume(0);
+        await video.play();
+        await video.pause();
+        await video.setVolume(1);
       }
+      await video.seekTo(widget.a);
+      if (stale()) return;
+      _frontCamera = front.lensDirection == CameraLensDirection.front;
+      final c = camera, v = video;
+      camera = null;
+      video = null;
+      setState(() {
+        _camera = c;
+        _video = v;
+        _cameraBusy = Future<void>.value();
+        _stage = _Stage.ready;
+        if (_interrupted) {
+          _interrupted = false;
+          _notice = '刚才的录制被打断了，没有保存。请重新开始。';
+        }
+      });
     } on CameraException catch (e) {
-      _fail(
-        e.code == 'CameraAccessDenied' ||
-                e.code == 'CameraAccessDeniedWithoutPrompt' ||
-                e.code == 'CameraAccessRestricted'
-            ? '没有摄像头权限。请到手机设置里给“舞蹈跟练”打开相机权限。'
-            : '摄像头打不开：${e.description ?? e.code}',
-      );
+      if (!stale()) {
+        _fail(
+          e.code == 'CameraAccessDenied' ||
+                  e.code == 'CameraAccessDeniedWithoutPrompt' ||
+                  e.code == 'CameraAccessRestricted'
+              ? '没有摄像头权限。请到手机设置里给“舞蹈跟练”打开相机权限。'
+              : '摄像头打不开：${e.description ?? e.code}',
+        );
+      }
     } catch (e) {
-      _fail('准备失败：$e');
+      if (!stale()) _fail('准备失败：$e');
+    } finally {
+      // 没交给页面的（过期了或出错了）都放掉。
+      _release(camera, video, null);
     }
   }
 
@@ -201,16 +284,18 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     };
     if (count < 3) count = 3;
 
+    final attempt = ++_attempt;
     setState(() {
       _stage = _Stage.countdown;
       _count = count;
+      _notice = null;
     });
     if (cfg.countdownSound) _sound.tick(last: false);
     _countTimer = Timer.periodic(interval, (t) {
-      if (!mounted) return t.cancel();
+      if (!mounted || attempt != _attempt) return t.cancel();
       if (_count <= 1) {
         t.cancel();
-        _beginRecording();
+        _beginRecording(attempt);
         return;
       }
       setState(() => _count--);
@@ -219,40 +304,68 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   }
 
   void _cancelCountdown() {
+    _attempt++;
     _countTimer?.cancel();
     setState(() => _stage = _Stage.ready);
   }
 
-  Future<void> _beginRecording() async {
+  /// 停掉当前摄像头上的录像并删掉文件（排在这台摄像头的上一件事后面，最多等 [recordStopTimeout]）。
+  void _stopAndDelete(CameraController camera) {
+    final before = _cameraBusy;
+    _cameraBusy = () async {
+      try {
+        await before;
+        if (!camera.value.isRecordingVideo) return;
+        final f = await camera.stopVideoRecording().timeout(recordStopTimeout);
+        deleteRecording(f.path);
+      } catch (_) {}
+    }();
+  }
+
+  Future<void> _beginRecording(int attempt) async {
     final camera = _camera;
     final video = _video;
-    if (camera == null || video == null || _stage != _Stage.countdown) return;
+    bool current() =>
+        mounted &&
+        attempt == _attempt &&
+        _stage == _Stage.countdown &&
+        camera == _camera;
+    if (camera == null || video == null || !current()) return;
     try {
+      // 上一次取消时的停录还没做完，先等它，不然这次开始会撞上"已经在录"。
+      await _cameraBusy;
+      if (!current()) return;
       final from = await video.position ?? widget.a;
+      if (!current()) return;
       final session = recordStopwatch()..start();
       _session = session;
       _sourceStartedAt = null;
-      await camera.startVideoRecording();
+      final starting = camera.startVideoRecording();
+      _cameraBusy = starting.catchError((Object _) {});
+      await starting;
       final returnedAt = session.elapsed;
+      if (!current()) {
+        // 摄像头启动过程中点了"取消"、离开或切走了：摄像头其实已经在录，停掉并删掉
+        // （BUG-04 1.5 a、验收第 3、9 条）。离开、切走时释放链会先等它返回再停。
+        if (mounted && camera == _camera) _stopAndDelete(camera);
+        return;
+      }
       _recordingStarted = true;
       _elapsed
         ..reset()
         ..start();
-      if (!mounted || _stage != _Stage.countdown) {
-        // 摄像头启动过程中点了"取消"（或离开了）：摄像头其实已经在录，停掉并删掉（BUG-04 1.5 a）。
-        if (camera == _camera) await _abortRecording();
-        return;
-      }
+      _offCount = 0;
+      _lastGood = from;
       setState(() => _stage = _Stage.recording);
       await video.play();
       final startedAt = await _measureStart(video, from, session);
       _sourceStartedAt = startedAt;
       final lead = startedAt - returnedAt;
       _recordLead = lead < Duration.zero ? Duration.zero : lead;
-      if (!mounted || _stage != _Stage.recording) return;
+      if (!mounted || _stage != _Stage.recording || attempt != _attempt) return;
       _watch = Timer.periodic(const Duration(milliseconds: 30), (_) {
         if (!mounted) return;
-        if (video.value.position >= widget.b || video.value.isCompleted) {
+        if (_reachedEnd(video, video.value.position)) {
           _finish();
         } else {
           setState(() {}); // 刷新录制时长
@@ -260,14 +373,24 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
         }
       });
     } catch (e) {
+      if (attempt != _attempt) return;
       await _abortRecording();
       _fail('开始录制失败：$e');
     }
   }
 
-  /// 录制中核对原视频的位置（BUG-04 1.3）：应该在"开播位置 +（现在 − 开播时刻）× 速度"。
+  /// 到 B 点了，或者原视频放完了（B 点就是结尾时）。
+  bool _reachedEnd(VideoPlayerController video, Duration pos) {
+    final d = video.value.duration;
+    return pos >= widget.b ||
+        video.value.isCompleted ||
+        (d > Duration.zero && pos >= d - const Duration(milliseconds: 100));
+  }
+
+  /// 录制中核对原视频的位置（BUG-04 1.3、2.3）：应该在"开播位置 +（现在 − 开播时刻）× 速度"。
   /// 来电、闹钟时系统会把原视频暂停，铃声停了又自己接着放，录像却一直在录，之后全部错开。
-  /// 落后 [stallLimit] 以上，或者播放器报告停了，就到此为止：只保留停住之前的部分。
+  /// 落后或超前 [stallLimit] 以上、或者播放器报告停了，连续 [offLimit] 次，就到此为止：
+  /// 只保留出问题之前的部分。
   Future<void> _checkStall(
     VideoPlayerController video,
     Duration from,
@@ -277,17 +400,37 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     if (_checkingStall || _stage != _Stage.recording) return;
     _checkingStall = true;
     try {
+      // 用发出查询之前的时刻算该在哪：回包慢不会被当成落后（验收第 6 条）。
+      final asked = session.elapsed;
       final pos = await video.position ?? video.value.position;
       if (!mounted || _stage != _Stage.recording) return;
-      final expected = from + _scale(session.elapsed - startedAt, widget.speed);
-      final behind = _scale(expected - pos, 1 / widget.speed);
-      if (behind > stallLimit || !video.value.isPlaying) {
-        await _stopAtStall(pos < from ? from : pos, from);
+      // 正常放完（B 点就是结尾）不算中途停住（验收第 8 条）。
+      if (_reachedEnd(video, pos)) return;
+      final expected = from + _scale(asked - startedAt, widget.speed);
+      final off = _scale(pos - expected, 1 / widget.speed);
+      final behind = off < -stallLimit;
+      // 超前也算（例如原视频自己往前跳了），验收第 7 条。
+      final ahead = off > stallLimit + _queryAllowance(session, asked);
+      if (!behind && !ahead && video.value.isPlaying) {
+        _offCount = 0;
+        _lastGood = pos;
+        return;
       }
+      if (++_offCount < offLimit) return;
+      // 落后（停住）：停在的位置就是最后一个好的画面；超前（跳走）：截到上一次正常的位置。
+      final cut = behind ? pos : (_lastGood ?? from);
+      await _stopAtStall(cut < from ? from : cut, from);
     } finally {
       _checkingStall = false;
     }
   }
+
+  /// 查询回来得慢时，位置会比"发出时该在的位置"多走一段，这段不算超前。
+  Duration _queryAllowance(Stopwatch session, Duration asked) =>
+      session.elapsed - asked;
+
+  /// 连续这么多次不对才停（单次回包慢、一下小抖动不算，验收第 6 条）。
+  static const int offLimit = 3;
 
   /// 原视频中途停住了：停在 [stalledAt]（原视频的位置）。
   Future<void> _stopAtStall(Duration stalledAt, Duration from) async {
@@ -310,10 +453,11 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       await video?.seekTo(widget.a);
     } catch (_) {}
     if (!mounted) return;
-    setState(() => _stage = _Stage.ready);
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('原视频刚开始就停了（只录到 $secs 秒），这条作废了，请重新开始')),
-    );
+    setState(() {
+      _stage = _Stage.ready;
+      // 写在按钮上面，不用会盖住"开始"的提示条（验收第 11 条）。
+      _notice = '原视频刚开始就停了（只录到 $secs 秒），这条作废了，请重新开始';
+    });
   }
 
   static Duration _scale(Duration d, double k) =>
@@ -347,16 +491,14 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   }
 
   /// 中途失败或切到后台：停掉录像并删掉临时文件。
-  Future<void> _abortRecording({CameraController? camera}) async {
+  Future<void> _abortRecording() async {
     _watch?.cancel();
     _elapsed.stop();
-    camera ??= _camera;
+    final camera = _camera;
     if (!_recordingStarted || camera == null) return;
     _recordingStarted = false;
-    try {
-      final file = await camera.stopVideoRecording();
-      deleteRecording(file.path);
-    } catch (_) {}
+    _stopAndDelete(camera);
+    await _cameraBusy;
   }
 
   @override
@@ -380,21 +522,20 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _suspend() async {
+  void _suspend() {
     _suspended = true;
+    _attempt++;
     _countTimer?.cancel();
-    final wasRecording = _stage == _Stage.recording;
-    if (wasRecording) _interrupted = true;
-    // 先把这一套摄像头、播放器拿出来再 await：很快切回来时 _prepare 已经放进了新的，
-    // 不能把新的也关掉（BUG-04 1.5 b）。
-    final camera = _camera;
-    final video = _video;
+    _watch?.cancel();
+    _elapsed.stop();
+    if (_stage == _Stage.recording) _interrupted = true;
+    // 这一套摄像头、播放器交给释放链：先等"开始录制"、停录做完，再释放；很快切回来时
+    // _prepare 会等它放完再建新的（BUG-04 1.5 b、验收第 4 条）。
+    _release(_camera, _video, _cameraBusy);
     _camera = null;
     _video = null;
+    _recordingStarted = false;
     if (mounted) setState(() => _stage = _Stage.preparing);
-    await _abortRecording(camera: camera);
-    await camera?.dispose();
-    await video?.dispose();
   }
 
   /// 结束录制，进入对比页。[cutAt]：原视频中途停住的位置，只用到这里；
@@ -412,7 +553,8 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       if (end > widget.b) end = widget.b;
       // 停录的时刻：录像文件的时长就是从第 0 帧到这里（BUG-04 1.1）。
       final stopAt = _session?.elapsed;
-      final file = await camera.stopVideoRecording();
+      // 停录最多等 [recordStopTimeout]，超时进失败页（验收第 3 条）。
+      final file = await camera.stopVideoRecording().timeout(recordStopTimeout);
       _recordingStarted = false;
       if (!mounted) {
         deleteRecording(file.path);
@@ -445,6 +587,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
           ),
         ),
       );
+    } on TimeoutException {
+      _recordingStarted = false;
+      _fail('保存录像超时了，这条没能保存。请返回后重新录。');
     } catch (e) {
       await _abortRecording();
       _fail('结束录制失败：$e');
@@ -466,6 +611,13 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
 
     return PopScope(
       canPop: _stage != _Stage.recording && _stage != _Stage.finishing,
+      onPopInvokedWithResult: (didPop, _) {
+        // 按返回的那一刻就停掉倒计时：退场动画期间不能再开录（验收第 3 条）。
+        if (didPop) {
+          _attempt++;
+          _countTimer?.cancel();
+        }
+      },
       child: Scaffold(
         backgroundColor: Colors.black,
         body: SafeArea(
@@ -586,11 +738,12 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       _Stage.recording => ('提前结束', Icons.stop, _finish),
       _ => ('正在保存录像…', Icons.hourglass_top, null),
     };
-    final hint = _stage == _Stage.ready
-        ? '把手机立在前面，退到能拍到全身的地方。'
-              '倒计时后从 ${formatTime(widget.a)} 播到 ${formatTime(widget.b)}'
-              '（${formatSpeed(widget.speed)}），同时录下你，到 B 点自动停。'
-        : null;
+    final hint = _stage != _Stage.ready
+        ? null
+        : _notice ??
+              '把手机立在前面，退到能拍到全身的地方。'
+                  '倒计时后从 ${formatTime(widget.a)} 播到 ${formatTime(widget.b)}'
+                  '（${formatSpeed(widget.speed)}），同时录下你，到 B 点自动停。';
     return Positioned(
       left: 16,
       right: 16,

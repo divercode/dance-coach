@@ -86,26 +86,50 @@ void main() {
   tearDown(() => StartLatencyTracker.instance.setOutput(AudioOutput.speaker));
 
   group('UT-01 录像和原视频对准（AC-1）', () {
-    for (final speed in [1.0, 0.5]) {
+    for (final speed in [1.0, 0.25, 0.5, 0.75, 1.25, 1.5]) {
       for (final ms in [0, 100, 200, 400]) {
         testWidgets('摄像头返回比第一帧晚 ${ms}ms，速度 $speed×', (tester) async {
           final f = installFakes(tester);
           f.camera.returnDelay = Duration(milliseconds: ms);
-          await tester.pumpWidget(_app(_recordPage(speed: speed)));
+          final b = _a + Duration(milliseconds: (4000 * speed).round());
+          await tester.pumpWidget(_app(_recordPage(speed: speed, b: b)));
           await _startRecording(tester);
           final source = f.video.source!;
-          await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
-          final truth = source.startedAt!.difference(f.camera.frame0!);
-          final used = Duration(
-            milliseconds: f.native.exports.first['recordingStartMs']! as int,
-          );
-          final err = (used - truth).inMilliseconds.abs();
+          // 每 20ms 记下原视频真实的位置，最后和合成参数对照。
+          final samples = <(DateTime, Duration)>[];
+          final clock = tester.binding.clock;
+          await _pumpUntil(tester, () {
+            samples.add((clock.now(), source.position));
+            return f.native.exports.isNotEmpty;
+          });
+          final e = f.native.exports.first;
+          final frame0 = f.camera.frame0!;
+          // 录像里的第 [recMs] 毫秒那一刻，原视频真实在哪。
+          Duration actualAt(int recMs) {
+            final t = frame0.add(Duration(milliseconds: recMs));
+            var best = samples.first;
+            for (final x in samples) {
+              if (!x.$1.isAfter(t)) best = x;
+            }
+            return best.$2;
+          }
+
+          // 合成里录像第 recStart / recEnd 毫秒对着原视频的 srcStart / srcEnd。
+          // 差多少（换成真实时间）就是画面错开多少。
+          int errMs(String rec, String src) {
+            final actual = actualAt(e[rec]! as int);
+            return (((e[src]! as int) - actual.inMilliseconds) / speed)
+                .round()
+                .abs();
+          }
+
+          final startErr = errMs('recordingStartMs', 'sourceStartMs');
+          final endErr = errMs('recordingEndMs', 'sourceEndMs');
           // ignore: avoid_print
-          print(
-            '返回晚 ${ms}ms ×$speed：真实 ${truth.inMilliseconds}ms，用了 '
-            '${used.inMilliseconds}ms，差 ${err}ms',
-          );
-          expect(err, lessThanOrEqualTo(33));
+          print('返回晚 ${ms}ms ×$speed：开头差 ${startErr}ms，结尾差 ${endErr}ms');
+          // 采样间隔 20ms，再加 1 帧的余量。
+          expect(startErr, lessThanOrEqualTo(33));
+          expect(endErr, lessThanOrEqualTo(33));
           await tester.pumpWidget(const SizedBox());
         });
       }

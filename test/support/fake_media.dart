@@ -43,8 +43,20 @@ class FakeCamera extends CameraPlatform {
   int _nextId = 1;
   final _init = StreamController<CameraInitializedEvent>.broadcast();
 
+  /// 摄像头列表要多久才回来。
+  Duration listDelay = Duration.zero;
+
+  /// 建好、还没被拆掉的摄像头编号。
+  final Set<int> alive = {};
+  int created = 0;
+
   @override
-  Future<List<CameraDescription>> availableCameras() async => [
+  Future<List<CameraDescription>> availableCameras() async {
+    await Future<void>.delayed(listDelay);
+    return _list();
+  }
+
+  List<CameraDescription> _list() => [
     CameraDescription(
       name: frontCamera ? 'front' : 'back',
       lensDirection: frontCamera
@@ -58,7 +70,12 @@ class FakeCamera extends CameraPlatform {
   Future<int> createCameraWithSettings(
     CameraDescription cameraDescription,
     MediaSettings? mediaSettings,
-  ) async => _nextId++;
+  ) async {
+    created++;
+    final id = _nextId++;
+    alive.add(id);
+    return id;
+  }
 
   @override
   Stream<CameraInitializedEvent> onCameraInitialized(int cameraId) =>
@@ -102,12 +119,17 @@ class FakeCamera extends CameraPlatform {
   ) async {}
 
   @override
-  Widget buildPreview(int cameraId) => const SizedBox(width: 90, height: 160);
+  Widget buildPreview(int cameraId) => alive.contains(cameraId)
+      ? SizedBox(key: ValueKey('preview-$cameraId'), width: 90, height: 160)
+      : const Text('黑屏');
 
   @override
   Future<void> startVideoCapturing(VideoCaptureOptions options) async {
     if (recording) {
       throw PlatformException(code: 'busy', message: '已经在录了');
+    }
+    if (!alive.contains(options.cameraId)) {
+      throw PlatformException(code: 'closed', message: '摄像头已经关了');
     }
     starts++;
     await Future<void>.delayed(firstFrameDelay);
@@ -132,7 +154,11 @@ class FakeCamera extends CameraPlatform {
   }
 
   @override
-  Future<void> dispose(int cameraId) async => disposed++;
+  /// 和真插件一样不看编号：拆掉当前所有摄像头（BUG-04 验收第 4 条）。
+  Future<void> dispose(int cameraId) async {
+    disposed++;
+    alive.clear();
+  }
 }
 
 /// 假播放器。原视频：`play` 后过 [playLatency] 才真正动起来，然后按速度走；
@@ -146,6 +172,17 @@ class FakeVideo extends VideoPlayerPlatform {
   Duration playLatency = const Duration(milliseconds: 120);
   Duration? stallAt;
   Duration stallFor = Duration.zero;
+
+  /// 放到 [jumpAt] 时自己往前跳 [jumpBy]（验收第 7 条）。
+  Duration? jumpAt;
+  Duration jumpBy = Duration.zero;
+
+  /// 查位置的回包要多久（验收第 6 条）。
+  Duration positionDelay = Duration.zero;
+
+  /// 换速度时已经按原来的速度缓冲好的声音（原视频的时长）。真实播放器（ExoPlayer）
+  /// 里大约 0.5 秒；`seekTo` 会清掉（BUG-04 验收第 1 条）。
+  Duration speedBuffer = const Duration(milliseconds: 500);
 
   final Map<int, FakePlayer> _players = {};
   int _nextId = 1;
@@ -200,7 +237,7 @@ class FakeVideo extends VideoPlayerPlatform {
   Future<void> setVolume(int playerId, double volume) async {}
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async =>
-      _players[playerId]!.speed = speed;
+      _players[playerId]!.setSpeed(speed);
   @override
   Future<void> seekTo(int playerId, Duration position) async =>
       _players[playerId]!.seek(position);
@@ -209,8 +246,15 @@ class FakeVideo extends VideoPlayerPlatform {
   @override
   Future<void> pause(int playerId) async => _players[playerId]!.pause();
   @override
-  Future<Duration> getPosition(int playerId) async =>
-      _players[playerId]!.position;
+  Future<Duration> getPosition(int playerId) async {
+    final p = _players[playerId]!;
+    final pos = p.position;
+    if (positionDelay > Duration.zero) {
+      await Future<void>.delayed(positionDelay);
+    }
+    return pos;
+  }
+
   @override
   Future<void> dispose(int playerId) async {
     _players.remove(playerId);
@@ -226,41 +270,119 @@ class FakePlayer {
   final FakeVideo v;
   final Duration duration;
   final bool isRecording;
-  double speed = 1;
+
+  /// 现在按什么速度放。
+  double rate = 1;
+
+  /// 新速度要等已经缓冲的声音放完才生效（[FakeVideo.speedBuffer]）：放到 [_switchPos] 后换成 [_pending]。
+  double? _pending;
+  Duration _switchPos = Duration.zero;
+
   Duration _base = Duration.zero;
-  DateTime? _playAt;
+
+  /// 正在放：从 [_anchorTime] 起、从 [_anchorPos] 开始走（[_anchorTime] 可能在将来：起播延迟）。
+  DateTime? _anchorTime;
+  Duration _anchorPos = Duration.zero;
 
   /// 原视频真正开始走的时刻（play + 延迟）。
   DateTime? startedAt;
 
+  bool get playing => _anchorTime != null;
+
+  static Duration _us(double us) => Duration(microseconds: us.round());
+
+  /// 从锚点起走了 [run]（真实时间）后的位置（不算中途停住）。
+  Duration _media(Duration run) {
+    final p = _pending;
+    if (p == null) return _anchorPos + run * rate;
+    final tSwitch = _us((_switchPos - _anchorPos).inMicroseconds / rate);
+    if (run <= tSwitch) return _anchorPos + run * rate;
+    return _switchPos + (run - tSwitch) * p;
+  }
+
+  /// 走到 [pos] 要多久（[_media] 的反函数）。
+  Duration _timeTo(Duration pos) {
+    final p = _pending;
+    if (p == null || pos <= _switchPos) {
+      return _us((pos - _anchorPos).inMicroseconds / rate);
+    }
+    final tSwitch = _us((_switchPos - _anchorPos).inMicroseconds / rate);
+    return tSwitch + _us((pos - _switchPos).inMicroseconds / p);
+  }
+
+  Duration get position {
+    final at = _anchorTime;
+    if (at == null) return _base;
+    var run = v.clock.now().difference(at);
+    if (run.isNegative) return _anchorPos;
+    final s = v.stallAt;
+    if (!isRecording && s != null && _anchorPos < s) {
+      final ts = _timeTo(s);
+      if (run > ts) {
+        final after = run - v.stallFor;
+        run = after > ts ? after : ts;
+      }
+    }
+    var pos = _media(run);
+    final j = v.jumpAt;
+    if (!isRecording && j != null && _anchorPos < j && pos >= j) {
+      pos += v.jumpBy;
+    }
+    return pos > duration ? duration : pos;
+  }
+
+  /// 放过了换速度的位置，就把新速度当成现在的速度。
+  void _commitIfPassed(Duration pos) {
+    if (_pending != null && pos >= _switchPos) {
+      rate = _pending!;
+      _pending = null;
+    }
+  }
+
+  void setSpeed(double speed) {
+    final now = v.clock.now();
+    final at = _anchorTime;
+    final pos = position;
+    _commitIfPassed(pos);
+    if (at != null && !now.isBefore(at)) {
+      _anchorTime = now;
+      _anchorPos = pos;
+    }
+    if (speed == (_pending ?? rate)) return;
+    if (isRecording) {
+      rate = speed;
+      return;
+    }
+    // 已经缓冲的一段声音还按原来的速度放完。
+    _pending = speed;
+    _switchPos = (at == null ? _base : pos) + v.speedBuffer;
+  }
+
   void seek(Duration p) {
+    // 跳转会清掉缓冲，新速度马上生效。
+    if (_pending != null) {
+      rate = _pending!;
+      _pending = null;
+    }
     _base = p;
-    if (_playAt != null) _playAt = v.clock.now();
+    if (_anchorTime != null) {
+      _anchorTime = v.clock.now();
+      _anchorPos = p;
+    }
   }
 
   void play() {
-    _playAt = v.clock.now().add(isRecording ? Duration.zero : v.playLatency);
-    startedAt = _playAt;
+    _anchorTime = v.clock.now().add(
+      isRecording ? Duration.zero : v.playLatency,
+    );
+    _anchorPos = _base;
+    startedAt = _anchorTime;
   }
 
   void pause() {
     _base = position;
-    _playAt = null;
-  }
-
-  Duration get position {
-    final at = _playAt;
-    if (at == null) return _base;
-    var run = v.clock.now().difference(at);
-    if (run.isNegative) return _base;
-    var pos = _base + run * speed;
-    final s = v.stallAt;
-    if (!isRecording && s != null && pos > s) {
-      final over = pos - s;
-      final stall = v.stallFor * speed;
-      pos = over < stall ? s : pos - stall;
-    }
-    return pos > duration ? duration : pos;
+    _commitIfPassed(_base);
+    _anchorTime = null;
   }
 }
 
@@ -331,6 +453,7 @@ class SilentTick extends TickSound {
   SharedPreferences.setMockInitialValues({});
   recordStopwatch = () => clock.stopwatch();
   recordTickSound = SilentTick.new;
+  resetRecordReleaseChain();
   fakeFileDurations.clear();
   return (camera: camera, video: video, native: native);
 }
