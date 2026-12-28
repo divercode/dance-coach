@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'beat/beat_grid.dart';
@@ -117,19 +118,37 @@ class Store {
   static String _stateKey(String videoKey) => 'state:$videoKey';
   static String _pathKey(String path) => 'keyOf:$path';
 
+  /// 段落数据有坏的时，原始数据先存一份在这里，再覆盖也找得回来（BUG-05 1.4）。
+  static String segmentsBackupKey(String videoKey) => 'backup:$videoKey';
+
+  /// 读一个视频的段落。坏掉的那一条跳过，其余照常（BUG-05 1.4：原来一条出错就返回空列表，
+  /// 用户再存一个就把原来的都覆盖了）。有坏的时把原始数据备份一份（已经有备份就不再覆盖）。
   static Future<List<Segment>> loadSegments(String videoKey) async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(videoKey);
     if (raw == null) return [];
+    var bad = false;
+    final out = <Segment>[];
     try {
       final list = jsonDecode(raw) as List;
-      return [
-        for (final item in list)
-          if (item is Map) Segment.fromJson(item.cast<String, Object?>()),
-      ];
-    } catch (_) {
-      return [];
+      for (final item in list) {
+        try {
+          if (item is! Map) throw const FormatException('不是对象');
+          out.add(Segment.fromJson(item.cast<String, Object?>()));
+        } catch (e) {
+          bad = true;
+          debugPrint('segments $videoKey: 跳过一条坏数据：$e');
+        }
+      }
+    } catch (e) {
+      bad = true;
+      debugPrint('segments $videoKey: 整个读不出来：$e');
     }
+    if (bad) {
+      final backup = segmentsBackupKey(videoKey);
+      if (prefs.getString(backup) == null) await prefs.setString(backup, raw);
+    }
+    return out;
   }
 
   static Future<void> saveSegments(
