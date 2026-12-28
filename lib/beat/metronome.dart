@@ -654,12 +654,19 @@ class MetronomeDriver {
   int? _recentIndex;
   BeatGrid? _recentGrid;
   Duration _recentWall = Duration.zero;
+  // 念它时已经开始过几次（提前安排好的开始，计划时刻过去了几次）。跳回 A 点后上一遍念的拍子不算"刚念过"（OPT-08 Y1）。
+  int _recentStart = 0;
+  int _startsFired = 0;
+  // 提前安排好、计划时刻还没到的开始。下一次开始的计划可能在这一次开始之前就排上了（提前量大、
+  // 段短），所以记一串。
+  final List<(int, Duration)> _startAts = [];
   static const Duration _recentFor = Duration(milliseconds: 400);
 
   void _remember(BeatGrid grid, int index) {
     _recentIndex = index;
     _recentGrid = grid;
     _recentWall = _lastWall;
+    _recentStart = _startsFired;
   }
 
   Duration? _lastPos;
@@ -705,7 +712,11 @@ class MetronomeDriver {
   int? _primeIndex;
 
   /// 第一拍后面跟着提前排好的几拍（提前量超过一拍时，OPT-08）和其中最后一拍的下标。
-  final List<Timer> _followTimers = [];
+  final List<(int, Timer)> _followTimers = [];
+
+  /// 第一拍已经响过的那次开始（[prime] 的 serial）。它跟着排的几拍属于正在播的这一遍，
+  /// 为下一次开始重新排计划时不取消（OPT-08 Y2）。
+  int? _firedSerial;
   int? _followLast;
 
   /// 出声时刻在视频开始后这么久以内的后续拍子，和第一拍一起提前排：这段时间里视频可能还没确认
@@ -738,6 +749,7 @@ class MetronomeDriver {
   void cancelPrime() {
     _primeTimer?.cancel();
     _primeTimer = null;
+    _startAts.clear();
     _cancelFollow();
     _primeIndex = null;
     _primeSerial = null;
@@ -747,7 +759,7 @@ class MetronomeDriver {
   }
 
   void _cancelFollow() {
-    for (final t in _followTimers) {
+    for (final (_, t) in _followTimers) {
       t.cancel();
     }
     _followTimers.clear();
@@ -784,6 +796,26 @@ class MetronomeDriver {
         (soundLead?.call(beat.number, level) ?? Duration.zero) -
         untilBeat;
     return (beat, level, early);
+  }
+
+  /// 直接循环的段太短时节拍器能用的声音提前量（毫秒，OPT-08 Y2）：[leadMs] 加上从 [from] 开始的
+  /// 第一拍那个字的起点，不能超过引擎给的 [limit]（[PracticeEngine.loopLeadLimit]）。
+  /// [limit] 为 null（不直接循环）时原样返回。
+  int loopLeadMs({
+    required int leadMs,
+    required Duration? limit,
+    required BeatGrid? grid,
+    required MetronomeSettings settings,
+    required Duration from,
+    required double speed,
+  }) {
+    if (limit == null || grid == null || speed <= 0) return leadMs;
+    final index = grid.beatIndexAt(from - _catchUp * speed).ceil();
+    final beat = grid.beat(index);
+    final level = clickLevelFor(beat.number, settings.accent, grid.beatsPerBar);
+    final onset = soundLead?.call(beat.number, level) ?? Duration.zero;
+    final cap = (limit - onset).inMilliseconds;
+    return leadMs < cap ? leadMs : cap;
   }
 
   /// 点播放时为了让第一拍的字来得及提前念，要等多久再发播放命令。
@@ -844,6 +876,9 @@ class MetronomeDriver {
     _primeIndex = beat.index;
     _primeSerial = serial;
     _primeAt = at;
+    _startAts
+      ..removeWhere((e) => e.$1 == serial)
+      ..add((serial, at));
     _primeGrid = grid;
     _primeFired = false;
     final volume = settings.volume;
@@ -855,13 +890,18 @@ class MetronomeDriver {
       // 不会当成跳转，要在这里接上。
       if (_lastFired == beat.index - 1) _lastFired = beat.index;
       _remember(grid, beat.index);
+      _firedSerial = serial;
       play(level, volume, beat.number);
     });
 
     // 提前量超过一拍时，"二"甚至"三"的出声时刻也在视频确认走起来之前（那时 onFrame 不排新拍子），
     // 和第一拍一起排好，不然会晚约"提前量 − 一拍"（OPT-08）。不越过 [until]（B 点，下一遍的"一"
     // 由跳回后的第一拍代替）。
-    _cancelFollow();
+    _followTimers.removeWhere((e) {
+      final drop = e.$1 != _firedSerial;
+      if (drop) e.$2.cancel();
+      return drop;
+    });
     for (var k = beat.index + 1; k <= beat.index + 4; k++) {
       final b = grid.beat(k);
       if (until != null && b.time >= until - const Duration(milliseconds: 1)) {
@@ -879,14 +919,15 @@ class MetronomeDriver {
       if (soundAt > at + _followFor) break;
       final d = soundAt - now;
       _followLast = k;
-      _followTimers.add(
+      _followTimers.add((
+        serial,
         Timer(d.isNegative ? Duration.zero : d, () {
           final last = _lastFired;
           if (last == null || k > last) _lastFired = k;
           _remember(grid, k);
           play(lv, volume, b.number);
         }),
-      );
+      ));
     }
   }
 
@@ -907,6 +948,14 @@ class MetronomeDriver {
   }) {
     // 起播、跳转后还没确认走起来（OPT-04 3.5）：不按位置排新的拍子，但已经排好、马上要响的那一声
     // 照常响。提前跳回时（OPT-07 3.1），B 点前最后那一拍可能就在发跳转命令之后才到时刻。
+    // 提前安排好的这次开始（AB 跳回、起播）的计划时刻过去了：新的一遍开始，上一遍念过的拍子
+    // 不再算"刚念过"。按计划时刻、不按第一拍响的时刻算：A 点不在拍子上时，第一拍在开始以后才响
+    // （OPT-08 Y1）。
+    if (_startAts.isNotEmpty) {
+      final before = _startAts.length;
+      _startAts.removeWhere((e) => wall >= e.$2);
+      if (_startAts.length != before) _startsFired++;
+    }
     if (holding && grid != null && settings.enabled && speed > 0) return;
     if (!playing || grid == null || !settings.enabled || speed <= 0) {
       reset();
@@ -927,10 +976,15 @@ class MetronomeDriver {
 
     // 提前安排的那一拍响过一会儿了、视频也播过去了：不用再记着。
     // 只看位置不够：AB 跳回时那一拍是 A 点的拍子，跳回之前视频还在 B 点附近。
+    // 还要这次开始本身（视频从 A 点走起来的计划时刻）已经过去：提前量很大时，下一遍的"一"
+    // 比下一遍开始早 500ms 以上就响了，这时这一遍的视频也早过了那一拍，只看位置会把下一遍的
+    // 计划忘掉、重新排一次，念两次（OPT-08 Y2）。
     final p = _primeIndex;
+    final pAt = _primeAt;
     if (p != null &&
         _primeFired &&
         wall - _primeFiredWall > const Duration(milliseconds: 500) &&
+        (pAt == null || wall - pAt > const Duration(milliseconds: 300)) &&
         position - grid.beatTime(p) > const Duration(milliseconds: 300)) {
       cancelPrime();
     }
@@ -953,6 +1007,7 @@ class MetronomeDriver {
       final ri = _recentIndex;
       if (ri != null &&
           _recentGrid == grid &&
+          _recentStart == _startsFired &&
           wall - _recentWall < _recentFor &&
           ri > init &&
           ri - init <= 2) {

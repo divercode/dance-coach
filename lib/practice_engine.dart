@@ -163,7 +163,8 @@ class PracticeEngine extends ChangeNotifier {
   bool _settling = false;
   Duration _settleTarget = Duration.zero;
   Duration _settleSince = Duration.zero;
-  static const Duration _settleTimeout = Duration(seconds: 1);
+  // 跳回延迟最长按 [StartLatencyModel.maxMs]（2 秒）量，原来 1 秒，跳回超过 1 秒就量不到（BUG-03 2.1）。
+  static const Duration _settleTimeout = Duration(milliseconds: 2500);
 
   // OPT-05：这次确认是哪种起播（null：用户拖动等，不量起播延迟）。
   StartKind? _settleKind;
@@ -209,7 +210,12 @@ class PracticeEngine extends ChangeNotifier {
     await player.play();
   }
 
-  static const Duration _nearEnd = Duration(seconds: 1);
+  // 离 B 点这么近时每帧精确查位置。至少比跳回延迟长一点，跳回延迟接近 1 秒时也来得及按时刻
+  // 安排跳转命令（BUG-03 2.1）。
+  Duration get _nearEnd {
+    final d = jumpLead + const Duration(milliseconds: 300);
+    return d > const Duration(seconds: 1) ? d : const Duration(seconds: 1);
+  }
 
   Duration _deadline = Duration.zero;
   Duration _countInterval = const Duration(seconds: 1);
@@ -245,6 +251,13 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 每遍实际开始播放的位置（A 点减去提前量）。
   Duration get startPoint => _startPointFor(_stepIndex);
+
+  /// 到 B 点以后要跳去的起点：分解练习换到下一步时是下一步的起点，否则是这一步的。
+  /// 跳回延迟按这一段取（BUG-03 2.2）：提前发跳转命令、排第一拍用的都是要跳去的那一段的延迟。
+  Duration get nextStartPoint {
+    final n = _peekLoopEnd();
+    return n != null && n.restart ? n.from : startPoint;
+  }
 
   /// 分解练习第 [step] 步（不在分解练习时就是 A 点）每遍开始播放的位置。
   Duration _startPointFor(int step) {
@@ -290,8 +303,43 @@ class PracticeEngine extends ChangeNotifier {
       microseconds: ((loopB - startPoint).inMicroseconds / _currentSpeed)
           .round(),
     );
-    return seg >= jumpLead + jumpSlack;
+    if (seg < jumpLead + jumpSlack) return false;
+    // A 点不在拍子上时，这一遍的第一拍在 A 点之后才响；它还没响时不排跳回（OPT-08 2.1），
+    // 所以发跳转命令的时刻要在第一拍之后，否则跳转晚发、"一"每隔一遍晚几十毫秒（OPT-08 Y1）。
+    final g = _grid;
+    if (g != null) {
+      final first = g.beatTime(g.beatIndexAt(startPoint).ceil());
+      final offset = Duration(
+        microseconds: ((first - startPoint).inMicroseconds / _currentSpeed)
+            .round(),
+      );
+      if (offset > Duration.zero && seg - jumpLead < offset + jumpSlack) {
+        return false;
+      }
+    }
+    return true;
   }
+
+  /// 直接循环时，节拍器的声音提前量（含字的起点）最多能用多少（OPT-08 Y2）；不直接循环时为 null。
+  ///
+  /// 下一遍的"一"要在视频到 A 点之前"提前量"那么久念出来，而下一遍的计划要等这一遍跳回 A 点、
+  /// 确认走起来、这一遍的"一"响过以后才排（OPT-08 2.1）。所以提前量要比一遍的真实时长短
+  /// [loopLeadMargin]；更长时按这个上限念（每遍的"一"一样晚、不会念两次），界面上提示对不上。
+  Duration? get loopLeadLimit {
+    final n = _peekLoopEnd();
+    if (n == null || !n.restart || !n.direct || _currentSpeed <= 0) return null;
+    final seg = Duration(
+      microseconds: ((loopB - startPoint).inMicroseconds / _currentSpeed)
+          .round(),
+    );
+    final period = _canJumpEarly ? seg : seg + jumpLead;
+    final limit = period - loopLeadMargin;
+    return limit.isNegative ? Duration.zero : limit;
+  }
+
+  /// 见 [loopLeadLimit]：跳回后确认走起来、排下一遍的计划要一两帧。模拟里提前量 + 字的起点比段长
+  /// 短 25ms 以内都对得上，再短就开始漂（OPT-08 Y2），取 30ms。
+  static const Duration loopLeadMargin = Duration(milliseconds: 30);
 
   /// 这一遍到 B 点以后会怎样：null 表示不在循环练习里（自由播放、播完继续播）。
   ({bool restart, bool direct, Duration from, double speed})? _peekLoopEnd() {
