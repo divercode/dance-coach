@@ -765,19 +765,12 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast(kNoMoreRoomText);
       return;
     }
-    _jump(() => engine.seek(target), practicing: _willPractice, from: target);
-    if (engine.phase != PracticePhase.playing) return;
-    // 跳过去的第一拍马上就到，等视频走起来再排就晚了。
-    _metro.prime(
-      grid: _beat.grid,
-      settings: _beat.settings,
+    // 播放中：引擎先停、跳好，再像点播放一样排第一拍、接着放（BUG-08 2.2）。以前用跳回 A 点的
+    // 估计直接排第一拍，要去的地方离关键帧远近不同，"一"差 0.1～0.2 秒。
+    _jump(
+      () => engine.moveTo(target),
+      practicing: _willPractice,
       from: target,
-      at: now + engine.jumpLead,
-      speed: engine.currentSpeed,
-      serial: engine.startSerial,
-      now: now,
-      soundLeadMs: _leadMs,
-      until: engine.looping ? engine.loopB : null,
     );
   }
 
@@ -1227,6 +1220,8 @@ class _PlayerScreenState extends State<PlayerScreen>
           _latency.estimate(k, a: engine.nextStartPoint);
       engine.onStartLatency = (k, d) =>
           _latency.record(k, d, a: engine.startPoint);
+      // 停着跳到一段起点用了多久，当这一段第一次跳回的估计（BUG-08 2.4）。
+      engine.onSeekProbe = (d, a) => _latency.recordProbe(d, a: a);
       if (saved != null) {
         await engine.restore(
           a: saved.a,

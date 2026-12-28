@@ -132,7 +132,16 @@ class StartLatencyModel {
   /// 每个键上一次被当成离群、没记下的值。下一次又是差不多的值，说明情况真的变了（AC-4）。
   final Map<String, int> _suspect = {};
 
-  static String _key(String output, StartKind kind) => '$output:${kind.name}';
+  /// 起播的键带 `2`（BUG-08 2.3）：以前的起播样本里混着跳转、解码的时间（跳完马上开始的也记在
+  /// 这里），升级后不再用；现在先跳好再开始，起播只剩"发播放命令到走起来"这一段。
+  static String _key(String output, StartKind kind) => kind == StartKind.resume
+      ? '$output:resume2'
+      : '$output:${kind.name}';
+
+  /// 停着跳到这一段起点时，从发跳转命令到跳好用了多久（BUG-08 2.4）。这一段还没有真正的
+  /// 跳回样本时，拿它当第一次跳回的估计。
+  static String _probeKey(String output, String segment) =>
+      '$output:probe@s:$segment';
   static String _videoKey(String output, String video) =>
       '$output:seek@v:$video';
   static String _segmentKey(String output, String segment) =>
@@ -184,8 +193,9 @@ class StartLatencyModel {
 
   /// 估计值（毫秒），有实测值时取中位数（不满 8 次也行，E4）。
   ///
-  /// 跳回依次用：这一段的 → 这个视频其他段的 → 这种输出方式全部的（BUG-03 2.2）→ 起播的
-  /// （FEAT-05 3.2：两者都是"发命令到走起来"）→ 默认值。起播：这种输出方式的 → 默认值。
+  /// 跳回依次用：这一段的 → 这一段停着跳到起点量的（BUG-08 2.4）→ 这个视频其他段的 →
+  /// 这种输出方式全部的（BUG-03 2.2）→ 默认值。不再借用起播的（BUG-08 改掉 FEAT-05 3.2：先跳好
+  /// 再开始以后，起播只剩约 10ms，和跳回差得更远）。起播：这种输出方式的 → 默认值。
   int estimateMs(
     String output,
     StartKind kind, {
@@ -194,11 +204,13 @@ class StartLatencyModel {
   }) {
     if (kind == StartKind.seek) {
       return (segment != null ? _segmentMedian(output, segment) : null) ??
+          (segment != null
+              ? _median(_samples[_probeKey(output, segment)])
+              : null) ??
           (video != null
               ? _median(_samples[_videoKey(output, video)])
               : null) ??
           _median(_samples[_key(output, StartKind.seek)]) ??
-          _median(_samples[_key(output, StartKind.resume)]) ??
           defaultMs;
     }
     return _median(_samples[_key(output, kind)]) ?? defaultMs;
@@ -247,6 +259,18 @@ class StartLatencyModel {
     }
     return ok;
   }
+
+  /// 记一次"停着跳到这一段起点、到跳好"用的时间（BUG-08 2.4）。
+  bool recordProbe(String output, int ms, {required String segment}) {
+    if (ms > maxMs) return false;
+    final ok = _add(_probeKey(output, segment), ms < 0 ? 0 : ms);
+    _trim('$output:probe@s:', maxSegments);
+    return ok;
+  }
+
+  /// 这一段停着跳到起点量过的（测试、日志用）。
+  List<int> probes(String output, String segment) =>
+      List.unmodifiable(_samples[_probeKey(output, segment)] ?? const <int>[]);
 
   bool _add(String key, int v) {
     final list = _samples.remove(key) ?? <int>[];
@@ -301,6 +325,8 @@ class StartLatencyModel {
       for (final e in json.entries) {
         final v = e.value;
         if (e.key is! String || v is! List) continue;
+        // 升级前的起播样本（`输出方式:resume`）混着跳转的时间，不再用（BUG-08 2.3）。
+        if ((e.key as String).endsWith(':resume')) continue;
         final list = [
           for (final x in v)
             if (x is num && x >= 0 && x <= maxMs) x.toInt(),
@@ -419,6 +445,20 @@ class StartLatencyTracker extends ChangeNotifier {
   );
 
   int count(StartKind kind) => _model.count(_output, kind);
+
+  /// 记一次"停着跳到这一段起点、到跳好"用的时间（BUG-08 2.4），写一行日志。没有视频时不记。
+  void recordProbe(Duration took, {required Duration a}) {
+    final seg = _segment(a);
+    if (seg == null) return;
+    final ms = (took.inMicroseconds / 1000).round();
+    final ok = _model.recordProbe(_output, ms, segment: seg);
+    debugPrint(
+      'start latency probe seek-ready=${ms}ms segment=$seg'
+      '${ok ? '' : ' (不计入)'}',
+    );
+    save?.call(_model);
+    if (ok) notifyListeners();
+  }
 
   /// 记一次实测，写一行日志：`start latency kind=… measured=…ms estimate=…ms`。
   /// estimate 是这次起播用的估计值，next 是记上这次之后的估计值；跳回还写上属于哪一段

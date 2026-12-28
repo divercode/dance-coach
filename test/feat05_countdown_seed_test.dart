@@ -160,14 +160,29 @@ void main() {
     });
   });
 
-  group('UT-06 / AC-7 第一次跳回用起播延迟作种子', () {
+  // BUG-08 2.4 改掉了 FEAT-05 3.2：先跳好再开始以后，起播只剩约 10ms，和跳回差得更远，第一次跳回
+  // 不再借用起播的估计，改用"停着跳到这一段起点用的时间"。
+  group('UT-06 / AC-7 第一次跳回（BUG-08 2.4 改过）', () {
     const sp = AudioOutput.speaker;
     const bt = AudioOutput.bluetooth;
 
-    test('跳回没有样本、起播有样本（180ms）：第一次跳回用 180ms', () {
+    test('跳回没有样本、起播有样本（180ms）：不借用起播的，用默认 100ms', () {
       final m = StartLatencyModel()..record(bt, StartKind.resume, 180);
-      expect(m.estimateMs(bt, StartKind.seek), 180);
+      expect(m.estimateMs(bt, StartKind.seek), StartLatencyModel.defaultMs);
       expect(m.count(bt, StartKind.seek), 0);
+    });
+
+    test('这一段停着跳到起点量过（210ms）：第一次跳回用它；有了真正的跳回样本就用自己的', () {
+      const seg = 'v#32';
+      final m = StartLatencyModel()..recordProbe(bt, 210, segment: seg);
+      expect(m.estimateMs(bt, StartKind.seek, segment: seg), 210);
+      expect(
+        m.estimateMs(bt, StartKind.seek, segment: 'v#80'),
+        StartLatencyModel.defaultMs,
+        reason: '别的段不用它',
+      );
+      m.record(bt, StartKind.seek, 190, segment: seg);
+      expect(m.estimateMs(bt, StartKind.seek, segment: seg), 190);
     });
 
     test('两者都没有：100ms；只看同一输出方式的起播', () {
@@ -188,7 +203,7 @@ void main() {
       expect(m.estimateMs(bt, StartKind.resume), 100);
     });
 
-    test('引擎第一次跳回的提前量就是起播的估计值', () {
+    test('引擎第一次跳回的提前量不借用起播的估计值', () {
       fakeAsync((async) {
         final s = o3.Sim(async);
         final t = StartLatencyTracker()..output = bt;
@@ -199,7 +214,7 @@ void main() {
           ..setB(o3.sec(10));
         s.engine.togglePlay();
         s.run(o3.sec(1));
-        expect(s.engine.jumpLead, ms(180));
+        expect(s.engine.jumpLead, ms(StartLatencyModel.defaultMs));
       });
     });
   });

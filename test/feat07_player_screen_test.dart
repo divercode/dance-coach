@@ -57,7 +57,9 @@ void main() {
         expectAt(p, 16);
         await p.advance(ms(1000));
         expect(p.engine.phase, PracticePhase.playing);
-        expectAt(p, 17, within: 200);
+        // BUG-08 2.2：播放中退 / 进是先停、跳好、再像点播放一样开始，比以前直接跳多了暂停和
+        // 起播的时间（这里命令各 45ms、起播 100ms），1 秒后在 16.7～17.2 秒。
+        expectAt(p, 16.7, within: 500);
       });
     }
 

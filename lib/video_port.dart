@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:video_player/video_player.dart';
 
 import 'practice_engine.dart';
@@ -11,7 +13,10 @@ import 'video_speed.dart';
 /// 生效、清掉旧缓冲——不能等到开始播时才跳转，跳转要从前一个关键帧解码，视频会晚走起来，
 /// 而第一拍是按预计起播时刻提前排好的（验收：关键帧每 8 秒的视频"一"早 0.26 秒）。
 /// 开始播时安卓端的速度还不对（兜底），才在 [play] 里跳，并告诉引擎这次的起播延迟别记。
-class VideoPlayerPort implements PlayerPort, StartSeekHint {
+///
+/// BUG-08：跳转后播放器要从前一个关键帧解码到目标，`isBuffering` 在跳转命令返回时已经是
+/// true，跳好变 false（停着也会变）。引擎靠 [seekBusy]、[untilSeekDone] 先跳好再开始。
+class VideoPlayerPort implements PlayerPort, StartSeekHint, SeekAwarePort {
   VideoPlayerPort(this.controller);
 
   final VideoPlayerController controller;
@@ -21,6 +26,33 @@ class VideoPlayerPort implements PlayerPort, StartSeekHint {
 
   @override
   bool startSeeked = false;
+
+  /// 发过跳转、还没开始播：这期间 `isBuffering` 就是在解码这次跳转。
+  bool _seeked = false;
+
+  @override
+  bool get seekBusy => _seeked && controller.value.isBuffering;
+
+  @override
+  Future<bool> untilSeekDone(Duration timeout) async {
+    if (!seekBusy) return true;
+    final done = Completer<bool>();
+    void check() {
+      if (!controller.value.isBuffering && !done.isCompleted) {
+        done.complete(true);
+      }
+    }
+
+    controller.addListener(check);
+    final timer = Timer(timeout, () {
+      if (!done.isCompleted) done.complete(false);
+    });
+    check();
+    final ok = await done.future;
+    timer.cancel();
+    controller.removeListener(check);
+    return ok;
+  }
 
   @override
   Duration get duration => controller.value.duration;
@@ -40,6 +72,7 @@ class VideoPlayerPort implements PlayerPort, StartSeekHint {
       final here = await controller.position ?? controller.value.position;
       await applySpeedNow(controller, want, seekTo: here);
     }
+    _seeked = false;
     await controller.play();
     _nativeSpeed = want;
   }
@@ -48,7 +81,11 @@ class VideoPlayerPort implements PlayerPort, StartSeekHint {
   Future<void> pause() => controller.pause();
 
   @override
-  Future<void> seekTo(Duration position) => controller.seekTo(position);
+  Future<void> seekTo(Duration position) async {
+    await controller.seekTo(position);
+    // 播放中跳转也记下：暂停 → 跳转 → 开始（退 / 进）时要等它（播放中 play() 不会清掉）。
+    _seeked = true;
+  }
 
   @override
   Future<void> setSpeed(double speed) async {
@@ -57,6 +94,7 @@ class VideoPlayerPort implements PlayerPort, StartSeekHint {
       final here = await controller.position ?? controller.value.position;
       await applySpeedNow(controller, speed, seekTo: here);
       _nativeSpeed = speed;
+      _seeked = true; // 也是跳转：马上开始的话要等它跳好（BUG-08 2.1）
       return;
     }
     await controller.setPlaybackSpeed(speed);

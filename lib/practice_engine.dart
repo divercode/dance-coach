@@ -29,6 +29,16 @@ abstract interface class StartSeekHint {
   bool get startSeeked;
 }
 
+/// 播放器能告诉引擎"跳转跳好没有"（BUG-08）：跳转后要从前一个关键帧解码到目标，没跳好时发
+/// 播放命令，视频要等解码完才走，第一拍就对不上。
+abstract interface class SeekAwarePort {
+  /// 上一次跳转以后还没跳好（还在解码）。
+  bool get seekBusy;
+
+  /// 等上一次跳转跳好，最多 [timeout]；返回有没有跳好（没在跳时马上返回 true）。
+  Future<bool> untilSeekDone(Duration timeout);
+}
+
 enum PracticePhase { idle, countdown, playing, paused, resting, finished }
 
 /// 练习状态机：AB 循环、重复次数、休息、倒计时、渐进加速。
@@ -202,6 +212,13 @@ class PracticeEngine extends ChangeNotifier {
   /// 每次起播、AB 直接跳回后量到的起播延迟：确认时刻 − 已走距离 ÷ 速度 − 发命令时刻（E5）。
   void Function(StartKind kind, Duration measured)? onStartLatency;
 
+  /// 停着跳到这一段起点（[a]）、到跳好用了多久（BUG-08 2.4：这一段第一次跳回的估计）。
+  /// 刚打开视频时那一跳不算（播放器还在起步）。
+  void Function(Duration took, Duration a)? onSeekProbe;
+
+  /// 开始前最多等跳转跳好这么久，还没好就照常开始、这次不记起播延迟（BUG-08 2.1）。
+  static const Duration maxSeekWait = Duration(seconds: 2);
+
   Duration _latency(StartKind kind) {
     final d = startLatency?.call(kind) ?? Duration.zero;
     if (d < Duration.zero) return Duration.zero;
@@ -219,12 +236,16 @@ class PracticeEngine extends ChangeNotifier {
     final lat = _latency(StartKind.resume);
     if (lat <= Duration.zero || _now < playAt - lat) return;
     _launched = true;
+    final p = player;
+    // 倒计时、休息结束时播放器还没跳好：这次量到的里面有解码时间，不记（BUG-08 2.3）。
+    final busy = p is SeekAwarePort && (p as SeekAwarePort).seekBusy;
     _beginSettle(
       _settling ? _settleTarget : position.value,
       kind: StartKind.resume,
     );
     await player.play();
     _afterPlayCommand();
+    if (busy) _sampleOk = false;
   }
 
   // 离 B 点这么近时每帧精确查位置。至少比跳回延迟长一点，跳回延迟接近 1 秒时也来得及按时刻
@@ -773,6 +794,23 @@ class PracticeEngine extends ChangeNotifier {
   /// [fresh]：用户点播放（不是倒计时、休息结束）。这时界面来不及提前安排第一拍，
   /// 先问 [preRoll] 要等多久再开始播（OPT-03 3.1）；视频要过"起播延迟"才真正走起来（OPT-05）。
   Future<void> _play({bool fresh = false}) async {
+    // 先跳好再开始（BUG-08 2.1）：刚跳过（⟲、换段、退 / 进、自由播放从头、停着改了速度……）
+    // 就等播放器解码到目标，再排第一拍、发播放命令。没跳过的不等。
+    var ready = true;
+    final p = player;
+    if (fresh && p is SeekAwarePort && (p as SeekAwarePort).seekBusy) {
+      ready = await (p as SeekAwarePort).untilSeekDone(maxSeekWait);
+      if (_disposed) return;
+      if (_pending > 1) {
+        // 等的时候用户又点了别的（排在后面）：这一次作废，不出声（2.1 第 4 条）。正在播放中
+        // 退 / 进的，先接着放，后面那个命令会按它的意思处理（暂停、再跳……）。
+        if (_phase == PracticePhase.playing) {
+          _beginSettle(_settling ? _settleTarget : position.value);
+          await player.play();
+        }
+        return;
+      }
+    }
     final serial = ++_startSerial;
     final pre = preRoll;
     if (fresh && pre != null) {
@@ -795,8 +833,23 @@ class PracticeEngine extends ChangeNotifier {
       );
       await player.play();
       _afterPlayCommand();
+      // 等了 [maxSeekWait] 还没跳好：照常开始，这次量到的不记（2.1 第 3 条）。
+      if (!ready) _sampleOk = false;
     }
     _notify();
+  }
+
+  /// 停着跳到这一段的起点，顺便量从发命令到跳好用了多久（BUG-08 2.4）。
+  Future<void> _seekToStart(Duration start) async {
+    final cmd = _now;
+    await player.seekTo(start);
+    final p = player;
+    final probe = onSeekProbe;
+    if (probe != null && p is SeekAwarePort && (p as SeekAwarePort).seekBusy) {
+      (p as SeekAwarePort).untilSeekDone(maxSeekWait).then((ok) {
+        if (ok && !_disposed) probe(_now - cmd, start);
+      });
+    }
   }
 
   Future<void> _applySpeed(double s) async {
@@ -820,7 +873,7 @@ class PracticeEngine extends ChangeNotifier {
     await player.pause();
     await _applyLoopSpeed();
     final start = startPoint;
-    await player.seekTo(start);
+    await _seekToStart(start);
     _markSeek(start);
     _ignoreEndUntil = Duration.zero;
     if (_countdownActiveFor(1)) {
@@ -906,7 +959,7 @@ class PracticeEngine extends ChangeNotifier {
     if (_config.restSeconds > 0 || needCountdown) {
       await player.pause();
       await _applyLoopSpeed();
-      await player.seekTo(start);
+      await _seekToStart(start);
       _markSeek(start);
       if (_config.restSeconds > 0) {
         _phase = PracticePhase.resting;
@@ -1087,6 +1140,31 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   });
 
+  /// 播放中退 / 进一个八拍（BUG-08 2.2）：先停、跳好、排好第一拍，再接着放；页面一直是
+  /// "播放中"。没在播放时和 [seek] 一样。遍数、分解练习第几步、渐进加速的速度都不变。
+  Future<void> moveTo(Duration target) {
+    if (_phase != PracticePhase.playing) return seek(target);
+    return _serialMove(() async {
+      // 连着点：后面还有排着的命令（下一下退 / 进是从这一下的目标接着算的），这一下就不做了，
+      // 只有最后一下出声（FEAT-07 4.6）。
+      if (_pending > 1) return;
+      _cancelJump();
+      final t = _clamp(target);
+      if (_phase != PracticePhase.playing) {
+        await player.seekTo(t);
+        _markSeek(t);
+        _notify();
+        return;
+      }
+      await player.pause();
+      await player.seekTo(t);
+      _markSeek(t);
+      _ignoreEndUntil = Duration.zero;
+      await _play(fresh: true);
+      _notify();
+    });
+  }
+
   Future<void> seek(Duration target) => _serial(() async {
     _cancelJump();
     final t = _clamp(target);
@@ -1263,7 +1341,7 @@ class PracticeEngine extends ChangeNotifier {
     _resetDrill();
     await _applySpeed(_config.speed);
     final start = startPoint;
-    await player.seekTo(start);
+    await _seekToStart(start);
     _markSeek(start);
     _notify();
   });

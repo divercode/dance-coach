@@ -449,7 +449,11 @@ class HarnessVideo extends VideoPlayerPlatform {
   Duration commandLatency = Duration.zero;
 
   /// 跳转后要从前一个关键帧解码到目标，过这么久才能接着放（BUG-07 2.6；默认不花时间）。
+  /// 这期间 `isBuffering` 是 true（BUG-08：插件在跳转命令返回时已经报 bufferingStart）。
   Duration seekDecode = Duration.zero;
+
+  /// 按跳去的位置算解码要多久（BUG-08：落点离前一个关键帧越远越久）；给了时优先用它。
+  Duration Function(Duration target)? seekDecodeFor;
 
   /// 换速度时，已经按旧速度缓冲好的声音（视频里的时长）还按旧速度放完，真插件约 0.5 秒；
   /// 跳转会清掉。插件没在播时不把速度发过来（BUG-07 1.3，AC-5）。设成 0 就是"马上生效"。
@@ -482,7 +486,9 @@ class HarnessVideo extends VideoPlayerPlatform {
   Stream<VideoEvent> videoEventsFor(int playerId) {
     final p = _players[playerId]!;
     late final StreamController<VideoEvent> c;
-    c = StreamController<VideoEvent>(
+    // 同步送出：插件在跳转命令返回时 isBuffering 已经是 true（BUG-08）。
+    c = p._events = StreamController<VideoEvent>(
+      sync: true,
       // 要返回当前 zone 里的 Future：默认的取消结果属于根 zone，假时钟里 await 不到。
       onCancel: () => Future<void>.value(),
       onListen: () => scheduleMicrotask(
@@ -564,6 +570,27 @@ class HarnessPlayer {
   /// 跳转以后，这个时刻之前不能走（还在解码）。
   DateTime? _readyAt;
 
+  /// 发给插件的事件（缓冲开始、结束）。
+  StreamController<VideoEvent>? _events;
+  Timer? _bufferTimer;
+
+  /// 正在解码跳转（插件报的 isBuffering）。
+  bool buffering = false;
+
+  void _setBuffering(bool v) {
+    if (buffering == v) return;
+    buffering = v;
+    final e = _events;
+    if (e == null || e.isClosed) return;
+    e.add(
+      VideoEvent(
+        eventType: v
+            ? VideoEventType.bufferingStart
+            : VideoEventType.bufferingEnd,
+      ),
+    );
+  }
+
   bool get playing => _from != null;
 
   Duration _media(Duration run) {
@@ -632,12 +659,19 @@ class HarnessPlayer {
     }
     _base = target;
     final now = _v.clock.now();
-    _readyAt = now.add(_v.seekDecode);
+    final decode = _v.seekDecodeFor?.call(target) ?? _v.seekDecode;
+    _readyAt = now.add(decode);
     if (_from != null) {
-      final wait = _v.seekDecode > _v.seekLatency
-          ? _v.seekDecode
-          : _v.seekLatency;
+      final wait = decode > _v.seekLatency ? decode : _v.seekLatency;
       _from = now.add(wait);
+    }
+    // 解码期间报"在缓冲"，跳好报"缓冲完了"（停着也会报）。
+    _bufferTimer?.cancel();
+    if (decode > Duration.zero) {
+      _setBuffering(true);
+      _bufferTimer = Timer(decode, () => _setBuffering(false));
+    } else {
+      _setBuffering(false);
     }
   }
 
