@@ -305,9 +305,7 @@ void main() {
     expect(remoteKeyName(LogicalKeyboardKey.f5), 'F5');
     expect(remoteKeyName(LogicalKeyboardKey.keyB), 'B');
     expect(
-      remoteKeyName(
-        const LogicalKeyboardKey(LogicalKeyboardKey.androidPlane | 188),
-      ),
+      remoteKeyName(const LogicalKeyboardKey(LogicalKeyboardKey.androidPlane | 188)),
       '键码 188',
     );
     expect(remoteKeyName(const LogicalKeyboardKey(0x99900000123)), isNotEmpty);

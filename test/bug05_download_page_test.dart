@@ -98,11 +98,7 @@ void main() {
     expect(d.token!.isCancelled, isTrue);
     d.finish.complete('/videos/旧的.mp4');
     await tester.pumpAndSettle();
-    expect(
-      find.byType(BiliDownloadPage),
-      findsOneWidget,
-      reason: '取消了，不该带着旧文件返回',
-    );
+    expect(find.byType(BiliDownloadPage), findsOneWidget, reason: '取消了，不该带着旧文件返回');
     expect(
       tester.widget<TextField>(find.byType(TextField)).controller!.text,
       '第二个分享',
@@ -115,9 +111,6 @@ void main() {
     final gone = File('${dir.path}/gone.mp4');
     final b = File('${dir.path}/b.mp4')..writeAsBytesSync(List.filled(20, 0));
     final sized = await VideoLibrary.withSizes([a, gone, b]);
-    expect(
-      [for (final (f, n) in sized) (f.path, n)],
-      [(a.path, 10), (b.path, 20)],
-    );
+    expect([for (final (f, n) in sized) (f.path, n)], [(a.path, 10), (b.path, 20)]);
   });
 }

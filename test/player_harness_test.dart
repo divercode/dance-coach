@@ -89,7 +89,10 @@ void main() {
     final p = await pumpPlayer(tester, state: null);
     expect(await p.savedState(), isNull);
     await p.advance(s(3));
-    expect(p.nativeCalls.map((c) => c.method), contains('decodeAudio'));
+    expect(
+      p.nativeCalls.map((c) => c.method),
+      contains('decodeAudio'),
+    );
     expect((await p.savedState())?.beatDetected, 'silent');
     expect(await p.savedDefaults(), isNotNull);
   });

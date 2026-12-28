@@ -11,7 +11,11 @@ Duration sec(num v) => ms(v * 1000);
 
 /// 120 BPM：一拍 0.5 秒，一个八拍 4 秒，"1"在 1、5、9、13……秒。
 const grid = BeatGrid(bpm: 120, downbeat: Duration(seconds: 1));
-const four = BeatGrid(bpm: 120, downbeat: Duration(seconds: 1), beatsPerBar: 4);
+const four = BeatGrid(
+  bpm: 120,
+  downbeat: Duration(seconds: 1),
+  beatsPerBar: 4,
+);
 
 void main() {
   group('UT-01 退、进的目标位置', () {
@@ -303,8 +307,13 @@ void main() {
       int direction, {
       BeatGrid? g = grid,
       num duration = 60,
-    }) =>
-        shiftRange(sec(a), sec(b), direction, duration: sec(duration), grid: g);
+    }) => shiftRange(
+      sec(a),
+      sec(b),
+      direction,
+      duration: sec(duration),
+      grid: g,
+    );
 
     test('一个八拍、两个八拍、4 拍、3 拍：按拍数平移', () {
       expect(shift(9, 13, 1), SegmentRange(sec(13), sec(17)));
@@ -325,9 +334,15 @@ void main() {
     });
 
     test('离拍子 30ms 以内算在拍子上，偏差原样保留', () {
-      expect(shift(9.02, 12.98, 1), SegmentRange(sec(13.02), sec(16.98)));
+      expect(
+        shift(9.02, 12.98, 1),
+        SegmentRange(sec(13.02), sec(16.98)),
+      );
       // 31ms 就不算了：按时间长度 3.949 秒平移。
-      expect(shift(9.031, 12.98, 1), SegmentRange(sec(12.98), sec(16.929)));
+      expect(
+        shift(9.031, 12.98, 1),
+        SegmentRange(sec(12.98), sec(16.929)),
+      );
     });
 
     test('按时间平移会越挪越偏的 BPM，按拍数平移后每一段都正好在网格上', () {
@@ -375,7 +390,8 @@ void main() {
         path.add(r);
       }
       // 路上确实有两点都离拍子不到 30ms 的。
-      bool on(Duration t) => (t - g.nearest(t).time).abs() <= kOnBeatTolerance;
+      bool on(Duration t) =>
+          (t - g.nearest(t).time).abs() <= kOnBeatTolerance;
       expect(path.any((x) => on(x.a) && on(x.b)), isTrue);
       for (var i = 0; i < 6; i++) {
         r = shiftRange(r.a, r.b, -1, duration: sec(60), grid: g, last: r)!;
@@ -383,7 +399,13 @@ void main() {
       expect(r, SegmentRange(a, b));
       // 不带上一次的结果时按现在的位置判断。
       final near = path.firstWhere((x) => on(x.a) && on(x.b));
-      final moved = shiftRange(near.a, near.b, 1, duration: sec(60), grid: g)!;
+      final moved = shiftRange(
+        near.a,
+        near.b,
+        1,
+        duration: sec(60),
+        grid: g,
+      )!;
       expect(moved.byTime, isFalse);
     });
 
@@ -405,8 +427,7 @@ void main() {
           // 在拍子上，可能带一点存盘取整或手工微调留下的偏差。
           final from = rnd.nextInt(60);
           Duration near(int k) =>
-              g.beatTime(k) +
-              Duration(microseconds: rnd.nextInt(60001) - 30000);
+              g.beatTime(k) + Duration(microseconds: rnd.nextInt(60001) - 30000);
           a = near(from);
           b = near(from + 1 + rnd.nextInt(24));
         } else {
@@ -439,7 +460,14 @@ void main() {
         // 原路返回，每一步都和去的时候一样。
         var r = path.last;
         for (var s = path.length - 2; s >= 0; s--) {
-          r = shiftRange(r.a, r.b, -way, duration: duration, grid: g, last: r)!;
+          r = shiftRange(
+            r.a,
+            r.b,
+            -way,
+            duration: duration,
+            grid: g,
+            last: r,
+          )!;
           expect(r.a, path[s].a, reason: '$g 视频 $duration，$path 第 $s 步');
           expect(r.b, path[s].b, reason: '$g 视频 $duration，$path 第 $s 步');
         }
@@ -493,17 +521,32 @@ void main() {
       expect(r.trimmed, isTrue);
       final want = SegmentRange(sec(9), sec(13));
       expect(
-        shiftRange(r.a, r.b, -1, duration: sec(16.6), grid: grid, last: r),
+        shiftRange(
+          r.a,
+          r.b,
+          -1,
+          duration: sec(16.6),
+          grid: grid,
+          last: r,
+        ),
         want,
       );
       // 重新打开 App 后不记得上一次的结果，有网格时也还原得了。
-      expect(shiftRange(r.a, r.b, -1, duration: sec(16.6), grid: grid), want);
+      expect(
+        shiftRange(r.a, r.b, -1, duration: sec(16.6), grid: grid),
+        want,
+      );
     });
 
     test('不是一个八拍的段：正好超出 1 拍还可以，再多就不动', () {
       // 12 拍，下一段是 15～21 秒。
-      SegmentRange? go(num duration) =>
-          shiftRange(sec(9), sec(15), 1, duration: sec(duration), grid: grid);
+      SegmentRange? go(num duration) => shiftRange(
+        sec(9),
+        sec(15),
+        1,
+        duration: sec(duration),
+        grid: grid,
+      );
       expect(go(21)!.trimmed, isFalse);
       expect(go(20.5)!.b, sec(20.5));
       expect(go(20.4), isNull);
@@ -511,8 +554,13 @@ void main() {
     });
 
     test('正好一个八拍：末尾剩下至少 2 拍就能去，截到视频末尾', () {
-      SegmentRange? go(num duration) =>
-          shiftRange(sec(9), sec(13), 1, duration: sec(duration), grid: grid);
+      SegmentRange? go(num duration) => shiftRange(
+        sec(9),
+        sec(13),
+        1,
+        duration: sec(duration),
+        grid: grid,
+      );
       expect(go(17)!.trimmed, isFalse);
       expect((go(15)!.a, go(15)!.b), (sec(13), sec(15)));
       expect((go(14)!.a, go(14)!.b), (sec(13), sec(14)));
@@ -856,7 +904,11 @@ void main() {
         // 不在两头时一定包含现在的位置。
         final bar = g.beatLength * g.beatsPerBar;
         if (p > bar && p < duration - bar) {
-          expect(r.a <= p + kSeekSlack && p < r.b, isTrue, reason: why);
+          expect(
+            r.a <= p + kSeekSlack && p < r.b,
+            isTrue,
+            reason: why,
+          );
         }
       }
     });
@@ -1001,7 +1053,14 @@ void main() {
         expect(r.fullA, to.nearest(r.fullA).time, reason: why);
         expect(r.fullB, to.nearest(r.fullB).time, reason: why);
         expect(
-          realignRange(r.a, r.b, from: to, to: to, duration: duration, last: r),
+          realignRange(
+            r.a,
+            r.b,
+            from: to,
+            to: to,
+            duration: duration,
+            last: r,
+          ),
           isNull,
           reason: why,
         );
@@ -1026,7 +1085,10 @@ void main() {
     });
 
     test('不在拍子上、不到一个八拍：带上时间，连着换段看得出动了', () {
-      expect(segmentLabel(sec(17.2), sec(19.3), grid), '第 5 个八拍 0:17.2～0:19.3');
+      expect(
+        segmentLabel(sec(17.2), sec(19.3), grid),
+        '第 5 个八拍 0:17.2～0:19.3',
+      );
       // 只差一点点的还是一个八拍。
       expect(segmentLabel(sec(17.05), sec(21), grid), '第 5 个八拍');
       const g = BeatGrid(bpm: 70);
@@ -1084,7 +1146,10 @@ void main() {
       expect(need(UndoableAction.clear, none, none), isFalse);
       expect(need(UndoableAction.loadSegment, none, (1, 5)), isTrue);
       expect(need(UndoableAction.loadSegment, (1, 5), (1, 5)), isTrue);
-      for (final x in [UndoableAction.setPoint, UndoableAction.practiceHere]) {
+      for (final x in [
+        UndoableAction.setPoint,
+        UndoableAction.practiceHere,
+      ]) {
         expect(need(x, (1, 5), (9, 13)), isTrue);
         expect(need(x, (1, null), (1, 5)), isFalse);
         expect(need(x, none, (1, 5)), isFalse);
@@ -1092,7 +1157,10 @@ void main() {
     });
 
     test('A、B 没有变：不算一次', () {
-      for (final x in [UndoableAction.setPoint, UndoableAction.practiceHere]) {
+      for (final x in [
+        UndoableAction.setPoint,
+        UndoableAction.practiceHere,
+      ]) {
         expect(need(x, (1, 5), (1, 5)), isFalse);
         // 重新打开 App 后读出来的只到毫秒。
         expect(need(x, (1.983, 5.95), (1.983471, 5.950413)), isFalse);

@@ -310,9 +310,7 @@ void main() {
             '仅第一遍' => 1,
             _ => repeat,
           };
-          expect(h.ticks, [
-            for (var i = 0; i < counts; i++) ...const [3, 2, 1],
-          ]);
+          expect(h.ticks, [for (var i = 0; i < counts; i++) ...const [3, 2, 1]]);
         });
       }
     }
@@ -388,7 +386,15 @@ void main() {
       expect((h.engine.drillStepIndex, h.engine.loopIndex), (0, 1));
       await h.run(sec(33));
       // 第 1 步、第 2 步、整段各练满 2 遍。
-      expect(h.loops, [(0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 1), (2, 2)]);
+      expect(h.loops, [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (1, 1),
+        (1, 2),
+        (2, 1),
+        (2, 2),
+      ]);
       expect(h.engine.phase, PracticePhase.finished);
     });
 

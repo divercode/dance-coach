@@ -52,9 +52,7 @@ void main() {
     });
 
     test('数据正常时不备份', () async {
-      SharedPreferences.setMockInitialValues({
-        key: jsonEncode([seg('a')]),
-      });
+      SharedPreferences.setMockInitialValues({key: jsonEncode([seg('a')])});
       expect((await Store.loadSegments(key)).length, 1);
       final prefs = await SharedPreferences.getInstance();
       expect(prefs.getString(Store.segmentsBackupKey(key)), isNull);

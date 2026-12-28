@@ -151,10 +151,7 @@ void main() {
         await tester.pump();
         expect(focus.hasPrimaryFocus, isTrue);
 
-        for (final key in [
-          LogicalKeyboardKey.enter,
-          LogicalKeyboardKey.space,
-        ]) {
+        for (final key in [LogicalKeyboardKey.enter, LogicalKeyboardKey.space]) {
           final seeks = p.player.seeks.length;
           await r.press(key);
           await p.advance(ms(300));
@@ -345,8 +342,9 @@ void main() {
       await tester.tap(find.text('从 B 站下载'));
       await r.p.advance(ms(500));
       await r.p.settle();
-      Navigator.of(tester.element(find.byType(BiliDownloadPage)))
-          .pop(r.p.videoPath);
+      Navigator.of(
+        tester.element(find.byType(BiliDownloadPage)),
+      ).pop(r.p.videoPath);
       await r.p.advance(ms(500));
       await r.p.settleUntil(() => r.p.engineOrNull != null, '视频没有载入');
       expect(r.intercepts.last, interceptOn);
@@ -448,9 +446,7 @@ void main() {
     testWidgets('倒计时中按一下取消，控件也出来', (tester) async {
       final r = await hidden(
         tester,
-        config: countdown3.copyWith(
-          countdownTrigger: CountdownTrigger.everyLoop,
-        ),
+        config: countdown3.copyWith(countdownTrigger: CountdownTrigger.everyLoop),
       );
       await r.press(LogicalKeyboardKey.f5);
       await r.p.advance(ms(1000));
@@ -474,11 +470,9 @@ void main() {
       final r = await hidden(tester, config: countdown3);
       await r.native(24);
       await r.p.advance(ms(600));
-      await tester.tap(
-        find.byTooltip('镜像', skipOffstage: false).evaluate().isEmpty
-            ? find.byTooltip('取消镜像')
-            : find.byTooltip('镜像'),
-      );
+      await tester.tap(find.byTooltip('镜像', skipOffstage: false).evaluate().isEmpty
+          ? find.byTooltip('取消镜像')
+          : find.byTooltip('镜像'));
       await r.press(LogicalKeyboardKey.f5);
       await r.p.advance(ms(300));
       expect(r.p.engine.phase, PracticePhase.countdown);
@@ -687,7 +681,12 @@ void main() {
 
     testWidgets('不顶掉别的提示，等它到时间消失以后再说', (tester) async {
       for (final noticeFirst in [true, false]) {
-        final r = await openRemote(tester, a: 8, b: 12, hintShown: false);
+        final r = await openRemote(
+          tester,
+          a: 8,
+          b: 12,
+          hintShown: false,
+        );
         final p = r.p;
         if (noticeFirst) await p.tapTooltip('打开节拍器');
         await r.press(LogicalKeyboardKey.enter);
@@ -731,7 +730,9 @@ void main() {
 
   group('动作名的位置', () {
     for (final skin in Skin.all) {
-      testWidgets('${skin.name}：盖在倒计时、大字板上面，底色不透，字体 1.3 倍不溢出', (tester) async {
+      testWidgets('${skin.name}：盖在倒计时、大字板上面，底色不透，字体 1.3 倍不溢出', (
+        tester,
+      ) async {
         final r = await openRemote(
           tester,
           a: 24,

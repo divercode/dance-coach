@@ -122,9 +122,7 @@ class Remote {
   }
 
   /// 单键自拍器连按两下，中间隔 [gap]。
-  Future<void> doubleTap({
-    Duration gap = const Duration(milliseconds: 300),
-  }) async {
+  Future<void> doubleTap({Duration gap = const Duration(milliseconds: 300)}) async {
     await native(24);
     await p.advance(gap);
     await native(24);

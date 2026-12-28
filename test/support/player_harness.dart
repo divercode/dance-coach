@@ -389,10 +389,7 @@ class PlayerHarness {
       },
     );
     // 滴答声（audioplayers）当作用不了：TickSound 会静默降级，不会留下等播放器准备好的计时器。
-    for (final name in [
-      'xyz.luan/audioplayers',
-      'xyz.luan/audioplayers.global',
-    ]) {
+    for (final name in ['xyz.luan/audioplayers', 'xyz.luan/audioplayers.global']) {
       m.setMockMethodCallHandler(MethodChannel(name), (call) async {
         if (call.method == 'create') _mockPlayerEvents(call);
         if (call.method == 'setAudioContext') {
@@ -595,7 +592,9 @@ Future<void> loadAppFonts() async {
     if (found.isEmpty) return;
     final loader = FontLoader(family);
     for (final f in found) {
-      loader.addFont(f.readAsBytes().then((b) => ByteData.sublistView(b)));
+      loader.addFont(
+        f.readAsBytes().then((b) => ByteData.sublistView(b)),
+      );
     }
     await loader.load();
   }
@@ -603,7 +602,8 @@ Future<void> loadAppFonts() async {
   final sdk = _materialFonts();
   if (sdk != null) {
     await load('Roboto', [
-      for (final w in ['regular', 'medium', 'bold']) File('$sdk/roboto-$w.ttf'),
+      for (final w in ['regular', 'medium', 'bold'])
+        File('$sdk/roboto-$w.ttf'),
     ]);
     await load('MaterialIcons', [File('$sdk/materialicons-regular.otf')]);
   }

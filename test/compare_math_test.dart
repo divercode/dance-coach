@@ -15,10 +15,7 @@ void main() {
 
     test('慢放时原视频按速度走，录像按真实时间走', () {
       expect(base.srcAt(Duration.zero), const Duration(seconds: 10));
-      expect(
-        base.srcAt(const Duration(seconds: 4)),
-        const Duration(seconds: 12),
-      );
+      expect(base.srcAt(const Duration(seconds: 4)), const Duration(seconds: 12));
       expect(base.recAt(Duration.zero), ms(300));
       expect(base.recAt(const Duration(seconds: 4)), ms(4300));
     });
@@ -133,10 +130,8 @@ void main() {
         recordingDuration: Duration(seconds: 25),
         lead: Duration(milliseconds: 300),
       );
-      expect(
-        timing.tAtSource(const Duration(seconds: 12)),
-        const Duration(seconds: 4),
-      );
+      expect(timing.tAtSource(const Duration(seconds: 12)),
+          const Duration(seconds: 4));
       for (final t in [0, 1234, 9999]) {
         expect(timing.tAtSource(timing.srcAt(ms(t))), ms(t));
       }

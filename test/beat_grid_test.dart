@@ -7,11 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 Duration ms(num v) => Duration(microseconds: (v * 1000).round());
 
 /// 120 BPM、第 2 秒是"1"的理想敲击点（从 [startBeat] 拍开始敲 [count] 下）。
-List<Duration> idealTaps({
-  int count = 16,
-  int startBeat = 0,
-  double bpm = 120,
-}) {
+List<Duration> idealTaps({int count = 16, int startBeat = 0, double bpm = 120}) {
   final beat = 60000 / bpm;
   return [for (var i = 0; i < count; i++) ms(2000 + (startBeat + i) * beat)];
 }
@@ -21,10 +17,7 @@ void main() {
 
   group('拍子位置', () {
     test('UT-01 0～10 秒内的拍子位置和拍号', () {
-      final beats = grid.beatsBetween(
-        Duration.zero,
-        const Duration(seconds: 10),
-      );
+      final beats = grid.beatsBetween(Duration.zero, const Duration(seconds: 10));
       // 每 0.5 秒一拍，0 秒到 9.5 秒共 20 拍。
       expect(beats.length, 20);
       expect(beats.first.time, Duration.zero);
@@ -66,9 +59,7 @@ void main() {
       // 真机上的情形：A 存成整毫秒，比那一拍早一点。
       const g = BeatGrid(bpm: 128.3, downbeat: Duration(milliseconds: 1234));
       for (var bar = 1; bar < 60; bar++) {
-        final saved = Duration(
-          milliseconds: g.beatTime(bar * 8).inMilliseconds,
-        );
+        final saved = Duration(milliseconds: g.beatTime(bar * 8).inMilliseconds);
         expect(g.shownAt(saved).number, 1, reason: '第 $bar 组');
       }
     });
@@ -97,14 +88,13 @@ void main() {
       final rnd = math.Random(7);
       for (var trial = 0; trial < 20; trial++) {
         final taps = [
-          for (final t in idealTaps()) t + ms((rnd.nextDouble() * 2 - 1) * 30),
+          for (final t in idealTaps())
+            t + ms((rnd.nextDouble() * 2 - 1) * 30),
         ];
         final fit = fitTaps(taps) as TapFitOk;
         expect(fit.grid.bpm, closeTo(120, 1));
-        expect(
-          (fit.grid.downbeat - const Duration(seconds: 2)).abs(),
-          lessThan(ms(40)),
-        );
+        expect((fit.grid.downbeat - const Duration(seconds: 2)).abs(),
+            lessThan(ms(40)));
       }
     });
 
@@ -135,9 +125,7 @@ void main() {
     });
 
     test('只敲每两拍一下时得出半速，可以 ×2', () {
-      final taps = [
-        for (var i = 0; i < 10; i++) ms(1000 + i * 2 * 60000 / 170),
-      ];
+      final taps = [for (var i = 0; i < 10; i++) ms(1000 + i * 2 * 60000 / 170)];
       final fit = fitTaps(taps) as TapFitOk;
       expect(fit.grid.bpm, closeTo(85, 0.2));
       expect(fit.grid.withBpm(fit.grid.bpm * 2)!.bpm, closeTo(170, 0.3));
@@ -199,7 +187,10 @@ void main() {
       );
       final back = MetronomeSettings.fromJson(s.toJson());
       expect(back.toJson(), s.toJson());
-      expect(MetronomeSettings.fromJson({'soundLeadMs': 900}).soundLeadMs, 200);
+      expect(
+        MetronomeSettings.fromJson({'soundLeadMs': 900}).soundLeadMs,
+        200,
+      );
     });
 
     test('FEAT-02：声音默认报数，旧版升级也是报数，选择能记住', () {
@@ -209,10 +200,7 @@ void main() {
         MetronomeSound.voice,
       );
       const s = MetronomeSettings(sound: MetronomeSound.click);
-      expect(
-        MetronomeSettings.fromJson(s.toJson()).sound,
-        MetronomeSound.click,
-      );
+      expect(MetronomeSettings.fromJson(s.toJson()).sound, MetronomeSound.click);
     });
 
     test('BUG-02：新增设置的默认值，旧数据兼容', () {

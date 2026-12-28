@@ -56,7 +56,7 @@ class FakePlayer implements PlayerPort {
 
 class Harness {
   Harness({PracticeConfig config = const PracticeConfig()})
-    : player = FakePlayer() {
+      : player = FakePlayer() {
     engine = PracticeEngine(player, config: config, onCountTick: ticks.add);
   }
 
@@ -120,11 +120,8 @@ void main() {
 
     test('完成后回到 A 点', () async {
       final h = Harness(
-        config: noCountdown.copyWith(
-          repeatCount: 1,
-          endAction: EndAction.backToA,
-        ),
-      );
+          config: noCountdown.copyWith(
+              repeatCount: 1, endAction: EndAction.backToA));
       h.engine
         ..setA(const Duration(seconds: 5))
         ..setB(const Duration(seconds: 6));
@@ -136,11 +133,8 @@ void main() {
 
     test('完成后继续往后播', () async {
       final h = Harness(
-        config: noCountdown.copyWith(
-          repeatCount: 1,
-          endAction: EndAction.continuePlaying,
-        ),
-      );
+          config: noCountdown.copyWith(
+              repeatCount: 1, endAction: EndAction.continuePlaying));
       h.engine
         ..setA(const Duration(seconds: 5))
         ..setB(const Duration(seconds: 6));
@@ -193,11 +187,8 @@ void main() {
   group('倒计时', () {
     test('按秒：数完才开始播', () async {
       final h = Harness(
-        config: const PracticeConfig(
-          countdownType: CountdownType.seconds,
-          countdownSeconds: 3,
-        ),
-      );
+          config: const PracticeConfig(
+              countdownType: CountdownType.seconds, countdownSeconds: 3));
       h.engine
         ..setA(const Duration(seconds: 10))
         ..setB(const Duration(seconds: 12));
@@ -220,12 +211,10 @@ void main() {
 
     test('选“仅第一遍”时只倒计时一次', () async {
       final h = Harness(
-        config: const PracticeConfig(
-          countdownType: CountdownType.seconds,
-          countdownSeconds: 3,
-          countdownTrigger: CountdownTrigger.firstLoopOnly,
-        ),
-      );
+          config: const PracticeConfig(
+              countdownType: CountdownType.seconds,
+              countdownSeconds: 3,
+              countdownTrigger: CountdownTrigger.firstLoopOnly));
       h.engine
         ..setA(const Duration(seconds: 10))
         ..setB(const Duration(seconds: 11));
@@ -237,12 +226,10 @@ void main() {
 
     test('默认每一遍开头都倒计时', () async {
       final h = Harness(
-        config: const PracticeConfig(
-          countdownType: CountdownType.seconds,
-          countdownSeconds: 3,
-          repeatCount: 3,
-        ),
-      );
+          config: const PracticeConfig(
+              countdownType: CountdownType.seconds,
+              countdownSeconds: 3,
+              repeatCount: 3));
       h.engine
         ..setA(const Duration(seconds: 10))
         ..setB(const Duration(seconds: 11));
@@ -254,13 +241,11 @@ void main() {
 
     test('有休息时先休息，再倒计时，再播', () async {
       final h = Harness(
-        config: const PracticeConfig(
-          countdownType: CountdownType.seconds,
-          countdownSeconds: 3,
-          restSeconds: 2,
-          repeatCount: 2,
-        ),
-      );
+          config: const PracticeConfig(
+              countdownType: CountdownType.seconds,
+              countdownSeconds: 3,
+              restSeconds: 2,
+              repeatCount: 2));
       h.engine
         ..setA(const Duration(seconds: 10))
         ..setB(const Duration(seconds: 11));
@@ -280,12 +265,10 @@ void main() {
     test('按拍：间隔跟随 BPM 和播放速度', () async {
       // 120 BPM、0.5 倍速 → 每拍 1 秒，4 拍共 4 秒。
       final h = Harness(
-        config: const PracticeConfig(
-          countdownType: CountdownType.beats,
-          countdownBeats: 4,
-          speed: 0.5,
-        ),
-      );
+          config: const PracticeConfig(
+              countdownType: CountdownType.beats,
+              countdownBeats: 4,
+              speed: 0.5));
       h.engine
         ..setBpm(120)
         ..setA(const Duration(seconds: 10))
@@ -300,11 +283,8 @@ void main() {
 
     test('按拍但没有 BPM 时退回按秒', () async {
       final h = Harness(
-        config: const PracticeConfig(
-          countdownType: CountdownType.beats,
-          countdownSeconds: 5,
-        ),
-      );
+          config: const PracticeConfig(
+              countdownType: CountdownType.beats, countdownSeconds: 5));
       h.engine.setA(const Duration(seconds: 10));
       await h.engine.togglePlay();
       expect(h.engine.countdownRemaining, 5);
@@ -325,14 +305,12 @@ void main() {
   group('速度', () {
     test('渐进加速：每 2 遍加 0.1，到目标为止', () async {
       final h = Harness(
-        config: noCountdown.copyWith(
-          trainerEnabled: true,
-          trainerStart: 0.6,
-          trainerTarget: 0.8,
-          trainerStep: 0.1,
-          trainerEveryLoops: 2,
-        ),
-      );
+          config: noCountdown.copyWith(
+              trainerEnabled: true,
+              trainerStart: 0.6,
+              trainerTarget: 0.8,
+              trainerStep: 0.1,
+              trainerEveryLoops: 2));
       h.engine
         ..setA(const Duration(seconds: 10))
         ..setB(const Duration(seconds: 11));
@@ -413,11 +391,8 @@ void main() {
 
     test('暂停后继续不会重新倒计时', () async {
       final h = Harness(
-        config: const PracticeConfig(
-          countdownType: CountdownType.seconds,
-          countdownSeconds: 3,
-        ),
-      );
+          config: const PracticeConfig(
+              countdownType: CountdownType.seconds, countdownSeconds: 3));
       h.engine
         ..setA(const Duration(seconds: 10))
         ..setB(const Duration(seconds: 20));
@@ -489,10 +464,8 @@ void main() {
       expect(h.engine.loopIndex, 2);
       expect(h.player.seeks.last, const Duration(seconds: 5));
       // 跳回后已经播了一点点，不会超过两帧。
-      expect(
-        h.player.pos - const Duration(seconds: 5),
-        lessThanOrEqualTo(const Duration(milliseconds: 20)),
-      );
+      expect(h.player.pos - const Duration(seconds: 5),
+          lessThanOrEqualTo(const Duration(milliseconds: 20)));
     });
 
     test('恢复上次的 A/B 点和设置', () async {

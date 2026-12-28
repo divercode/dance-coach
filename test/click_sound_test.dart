@@ -49,8 +49,7 @@ void main() {
     expect(s.status, ClickStatus.ready);
     expect(s.engine, 'pool');
     expect(s.hasVoice, isTrue);
-    final args =
-        calls.firstWhere((c) => c.method == 'clickLoad').arguments as Map;
+    final args = calls.firstWhere((c) => c.method == 'clickLoad').arguments as Map;
     final wavs = (args['wavs'] as List).cast<Uint8List>();
     expect(wavs.length, 3 + ClickSound.voiceAssets.length);
     // 都是 44.1kHz（报数素材 22050Hz，载入时转换）。
@@ -157,13 +156,7 @@ void main() {
     expect(s.hasVoice, isFalse);
     expect(s.sound, MetronomeSound.voice);
     expect(s.effectiveSound, MetronomeSound.click);
-    expect(
-      ((calls.firstWhere((c) => c.method == 'clickLoad').arguments
-                  as Map)['wavs']
-              as List)
-          .length,
-      3,
-    );
+    expect(((calls.firstWhere((c) => c.method == 'clickLoad').arguments as Map)['wavs'] as List).length, 3);
     calls.clear();
     s.play(ClickLevel.strong, 1, 1);
     await pumpEventQueue();
@@ -185,7 +178,8 @@ void main() {
   });
 
   test('FEAT-02 采样率转换：22050Hz 转 44.1kHz，长度翻倍，形状不变', () {
-    final src = ByteData(44 + 4 * 2)..setUint32(24, 22050, Endian.little);
+    final src = ByteData(44 + 4 * 2)
+      ..setUint32(24, 22050, Endian.little);
     for (final (i, v) in [0, 1000, -1000, 500].indexed) {
       src.setInt16(44 + i * 2, v, Endian.little);
     }
@@ -193,9 +187,7 @@ void main() {
     final d = ByteData.sublistView(out);
     expect(d.getUint32(24, Endian.little), 44100);
     expect((out.length - 44) ~/ 2, 8);
-    final samples = [
-      for (var i = 0; i < 8; i++) d.getInt16(44 + i * 2, Endian.little),
-    ];
+    final samples = [for (var i = 0; i < 8; i++) d.getInt16(44 + i * 2, Endian.little)];
     expect(samples, [0, 500, 1000, 0, -1000, -250, 500, 500]);
   });
 

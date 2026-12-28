@@ -274,10 +274,7 @@ void main() {
         expect(f.cx, inInclusiveRange(0, 1));
         expect(f.cy, inInclusiveRange(0, 1));
         // 屏幕中心在黑边上时会挪到视频边上，不在往返一致的范围里。
-        if (!videoRectIn(
-          viewport,
-          aspect,
-        ).contains(_sceneCenter(m, viewport))) {
+        if (!videoRectIn(viewport, aspect).contains(_sceneCenter(m, viewport))) {
           continue;
         }
         checked++;
@@ -402,7 +399,12 @@ void main() {
         const Size(400, double.infinity),
       ]) {
         expect(
-          framingFromMatrix(m, viewport: viewport, aspect: 1, mirrored: false),
+          framingFromMatrix(
+            m,
+            viewport: viewport,
+            aspect: 1,
+            mirrored: false,
+          ),
           isNull,
         );
         expect(

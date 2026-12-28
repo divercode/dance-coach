@@ -317,35 +317,14 @@ void drillTests() {
     final m = StartLatencyModel();
     const o = 'speaker';
     const v = 'vid';
-    m.record(
-      o,
-      StartKind.seek,
-      380,
-      video: v,
-      segment: StartLatencyModel.segmentOf(v, sec(8.10)),
-    );
-    m.record(
-      o,
-      StartKind.seek,
-      120,
-      video: 'other',
-      segment: StartLatencyModel.segmentOf('other', sec(3)),
-    );
+    m.record(o, StartKind.seek, 380, video: v, segment: StartLatencyModel.segmentOf(v, sec(8.10)));
+    m.record(o, StartKind.seek, 120, video: 'other', segment: StartLatencyModel.segmentOf('other', sec(3)));
     final moved = StartLatencyModel.segmentOf(v, sec(8.15));
     expect(moved, isNot(StartLatencyModel.segmentOf(v, sec(8.10))));
     expect(m.estimateMs(o, StartKind.seek, video: v, segment: moved), 380);
     // 差两格（0.5 秒）以上就不算同一段，退到这个视频的。
-    m.record(
-      o,
-      StartKind.seek,
-      200,
-      video: v,
-      segment: StartLatencyModel.segmentOf(v, sec(20)),
-    );
+    m.record(o, StartKind.seek, 200, video: v, segment: StartLatencyModel.segmentOf(v, sec(20)));
     final far = StartLatencyModel.segmentOf(v, sec(9));
-    expect(
-      m.estimateMs(o, StartKind.seek, video: v, segment: far),
-      290,
-    ); // 这个视频的中位数
+    expect(m.estimateMs(o, StartKind.seek, video: v, segment: far), 290); // 这个视频的中位数
   });
 }
