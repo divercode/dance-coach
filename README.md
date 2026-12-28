@@ -96,6 +96,7 @@ v0.2.0 已知问题里的"跳回时'八'到'一'变长""蓝牙报数晚""识别�
 | `lib/beat/mic_calibrate.dart` + `android/.../MicRecorder.kt` | 麦克风自动校准（FEAT-05）：在录音里找起音（1ms 能量包络）、按高低频分出参考声和节拍器、按参考声拟合拍子直线、算偏差的中位数和四分位距（纯逻辑，有合成录音的单元测试）；录音接口（原生端用 `AudioRecord` 的 `VOICE_RECOGNITION` 来源、关掉降噪 / 自动增益 / 回声消除，只录在内存里）。录音权限由 `MainActivity.kt` 的 `micPermission` 申请 |
 | `lib/bili/` | B 站解析和下载（流程参考 yt-dlp 的 bilibili 提取器：view 接口 → WBI 签名的 playurl → DASH 音视频流） |
 | `lib/native_bridge.dart` + `MainActivity.kt` | 安卓端用 MediaMuxer 合并音视频（不转码，不需要 ffmpeg）；接收分享过来的链接；声音输出设备列表（种类和名字，Android 13 起用媒体声音实际走的设备，插拔时推给 Dart）和系统输出延迟（`ClickPlayer.kt` 的 AudioTrack 时间戳推算，加上隐藏接口）（OPT-05、OPT-07、OPT-08）；申请录音权限（FEAT-05） |
+| `integration_test/perf_tc09_test.dart` + `perf_stats.dart`、`test_driver/integration_test.dart`、`tool/perf_tc09.sh` | 性能测试（OPT-06 TC-09）：在设备上自动打开视频、播放、播放中识别，"只播放"和"播放 + 识别"交替跑 N 轮（单双数轮换先后），用 `FrameTiming` 统计最慢帧、p99、超过 50 / 100ms 的帧占比、平均帧率和识别用时，输出汇总表（中位数 / 最差值、两者之差、每轮配对的差）。用法见"运行"里的"性能测试" |
 | `tool/bili_probe.dart` | 在电脑上调试 B 站解析：`dart run tool/bili_probe.dart <链接>` |
 | `tool/voice/` | 生成节拍器报数素材：`generate.sh` 用 espeak-ng 合成“一”～“八”，`process.dart` 去静音、按响度统一（固定目标响度 + 前瞻限幅，不削波）、测每个字的听感起点，写到 `assets/voice/`（真人录音也用它处理） |
 | `lib/remote/` + `android/.../RemoteKeys.kt` | 免手遥控（FEAT-08）：`remote_keys.dart` 是按键对应、连按和去重（纯逻辑），`remote_controller.dart` 收按键、决定什么时候响应，`remote_flash.dart` 是闪一下的动作名，`remote_panel.dart` 是设置里的“遥控器”；原生端只管音量键、拍照键：分辨是不是外接设备、要不要拦截 |
@@ -106,7 +107,7 @@ v0.2.0 已知问题里的"跳回时'八'到'一'变长""蓝牙报数晚""识别�
 | `lib/ui/big_board.dart`、`view_framing.dart` | 全屏大字板：放在黑边还是画面上、字号多大（FEAT-06）；双指放大的位置怎么记、怎么在不同尺寸和镜像下还原（FEAT-06） |
 | `lib/ui/segment_nav_row.dart`、`notice_bar.dart` | 换段那一行（FEAT-07）；播放页的提示条：放在画面上方，不挡播放键，可以带“撤销”，到时间自己收起（BUG-06） |
 | `test/support/` | 播放页组件测试的底座 `player_harness.dart`：用假播放器跑真正的播放页（BUG-06 起），用法在文件开头 |
-| `test/` | 单元测试：练习引擎、节拍网格和节拍器、按八拍练习（`feat03_eights_test.dart`）、循环起点第一拍（`opt03_first_beat_test.dart`，引擎和节拍器连起来用假时钟模拟）、校准和倒计时报数（`opt04_calibrate_countdown_test.dart`）、起播延迟和参考声（`opt05_start_latency_test.dart`）、循环接缝和蓝牙（`opt07_loop_seam_bluetooth_test.dart`）、麦克风自动校准（`feat05_mic_calibrate_test.dart` 用合成录音，`feat05_countdown_seed_test.dart` 蓝牙倒计时、第一次跳回、校准流程和对话框）、自动识别节拍（`feat04_beat_detect_test.dart` 用合成音频，`feat04_auto_beat_state_test.dart` 缓存、来源、待生效和取消，`opt06_beat_eval_test.dart` 测试集评估，`opt06_detect_delay_test.dart` 播放中识别前的等待，`opt09_beat_speech_test.dart` 有讲解的视频和"1"没把握）、对比时间换算、本地存储、B 站链接解析 |
+| `test/` | 单元测试：练习引擎、节拍网格和节拍器、按八拍练习（`feat03_eights_test.dart`）、循环起点第一拍（`opt03_first_beat_test.dart`，引擎和节拍器连起来用假时钟模拟）、校准和倒计时报数（`opt04_calibrate_countdown_test.dart`）、起播延迟和参考声（`opt05_start_latency_test.dart`）、循环接缝和蓝牙（`opt07_loop_seam_bluetooth_test.dart`）、麦克风自动校准（`feat05_mic_calibrate_test.dart` 用合成录音，`feat05_countdown_seed_test.dart` 蓝牙倒计时、第一次跳回、校准流程和对话框）、自动识别节拍（`feat04_beat_detect_test.dart` 用合成音频，`feat04_auto_beat_state_test.dart` 缓存、来源、待生效和取消，`opt06_beat_eval_test.dart` 测试集评估，`opt06_detect_delay_test.dart` 播放中识别前的等待，`opt09_beat_speech_test.dart` 有讲解的视频和"1"没把握）、性能测试的统计（`perf_stats_test.dart`）、对比时间换算、本地存储、B 站链接解析 |
 
 ## 文档
 
@@ -128,7 +129,7 @@ v0.2.0 已知问题里的"跳回时'八'到'一'变长""蓝牙报数晚""识别�
 | FEAT-06 | 远看模式：全屏大字、点一下就停、放大的位置不丢 | [需求](docs/需求-FEAT06-远看模式.md) | [测试](docs/测试-FEAT06-远看模式.md) | 已完成（PR #62），待真机验收，随 v0.4.0 发布 |
 | FEAT-07 | 一下退回一个八拍，一下换到下一段；A、B 能撤销 | [需求](docs/需求-FEAT07-八拍前后和换段.md) | [测试](docs/测试-FEAT07-八拍前后和换段.md) | 已完成（PR #63），待真机验收，随 v0.4.0 发布 |
 | FEAT-08 | 免手遥控：自拍器、翻页笔、键盘 | [需求](docs/需求-FEAT08-免手遥控.md) | [测试](docs/测试-FEAT08-免手遥控.md) | 已完成（PR #64），待真机验收，随 v0.4.0 发布 |
-| OPT-06 | 自动识别节拍补齐（时间轴对齐、不打断练习、旧网格、低端机） | [需求](docs/需求-OPT06-自动识别节拍补齐.md) | [测试](docs/测试-OPT06-自动识别节拍补齐.md) | 已完成（`1ef9060`、`4db7281`，PR #39），产品经理已验收（250 个测试全过）；单元测试和模拟器补测通过（含时间轴 AC-1）；验收后修了播放时识别卡顿、旧版安卓 B 站合并失败（`379e99d`，分支 `fix/opt06-playback-mux`），又去掉了播放时弹对话框的卡顿（对话框不再淡入淡出）、设置面板随识别进度整个重建（PR #57，合并提交 `222a3b5`）；随 v0.3.0 发布；低端机、真机待验证 |
+| OPT-06 | 自动识别节拍补齐（时间轴对齐、不打断练习、旧网格、低端机） | [需求](docs/需求-OPT06-自动识别节拍补齐.md) | [测试](docs/测试-OPT06-自动识别节拍补齐.md) | 已完成（`1ef9060`、`4db7281`，PR #39），产品经理已验收（250 个测试全过）；单元测试和模拟器补测通过（含时间轴 AC-1）；验收后修了播放时识别卡顿、旧版安卓 B 站合并失败（`379e99d`，分支 `fix/opt06-playback-mux`），又去掉了播放时弹对话框的卡顿（对话框不再淡入淡出）、设置面板随识别进度整个重建（PR #57，合并提交 `222a3b5`）；随 v0.3.0 发布；有了可重复的性能测试工具（`tool/perf_tc09.sh`，复测结果见测试 3.2.1，分支 `tool/perf-bench`）；低端机、真机待验证 |
 | OPT-01 | 合成视频画幅与对比页一致 | [需求](docs/需求-OPT01-合成视频画幅与对比页一致.md) | [测试](docs/测试-OPT01-合成视频画幅与对比页一致.md) | 已完成（`4169e14`，随 v0.1.0 发布），待真机验收 |
 | OPT-02 | 节拍器发声打磨（报数对拍、音量一致、省电） | [需求](docs/需求-OPT02-节拍器发声打磨.md) | [测试](docs/测试-OPT02-节拍器发声打磨.md) | 已完成（`8232e9a`，PR #13），产品经理已验收，随 v0.2.0 发布，待真机 |
 | OPT-03 | 循环起点的第一拍：不晚、不丢、不重复；报数再响一点 | [需求](docs/需求-OPT03-循环起点第一拍.md) | [测试](docs/测试-OPT03-循环起点第一拍.md) | 已完成（`6a9b0ff`，PR #20），产品经理已验收，随 v0.2.0 发布，待真机 |
@@ -169,6 +170,22 @@ flutter build apk --debug
 ```powershell
 flutter build apk --release --split-per-abi
 ```
+
+### 性能测试（播放时识别节拍，OPT-06 TC-09）
+
+模拟器和手机前后快慢差别很大（同一个包可能一会儿 13 秒、一会儿 25 秒），只测一两次不可靠。`tool/perf_tc09.sh` 在设备上自动跑：打开视频 → 从头播放 → 统计 15 秒（"只播放"，基线）；再从头播放 → 打开"练习设置"点"自动识别"→ 确认 → 关掉面板，统计到识别出结果（"播放 + 识别"）。两种交替跑 N 轮（默认 5）：设备往往越跑越慢，所以单数轮先"只播放"、双数轮先"播放 + 识别"，抵消先后顺序的影响。全部按按钮的提示文字找按钮，不依赖屏幕坐标。
+
+在仓库根目录用 Git Bash 跑（`flutter`、`adb` 要在 PATH 里，设备只能是模拟器或测试机：会覆盖安装 profile 包）：
+
+```bash
+tool/perf_tc09.sh <视频> [轮数，默认 5] [设备号]
+```
+
+`<视频>` 可以是电脑上的 mp4（会推到设备上），也可以是设备上的路径（`/sdcard/...`）。脚本把视频复制进 App 自己的目录（App 没有读存储卡的权限），构建 `integration_test/perf_tc09_test.dart` 的 profile 包，用 `flutter drive` 跑。每轮约 1 分钟，5 轮约 10 分钟。
+
+结果：终端打印每一次的数据（`PERF base#1 …`、`PERF detect#1 …`）和汇总表，同时写到 `build/perf/tc-09-<时间>.json`（每次的明细）和 `.md`（汇总表）。汇总表有最慢一帧、p99 帧、超过 50 / 100ms 的帧**占总帧数的百分比**（两种情况统计的时长不同，不能直接比帧数）、平均帧率和识别用时；每项给中位数和最差值，"差（中位数）"是两种情况中位数之差，"每轮配对的差"是同一轮里识别减基线、再取中位数和范围，范围跨过 0 时表里直接写"看不出差别"。帧时间是 `FrameTiming.totalSpan`（从 vsync 到画完）。开始播放后先等 3 秒再统计，`PERF_BASE_SECONDS` 可以改基线统计多久。
+
+注意：要用 profile 包（脚本已经是），debug 包的帧时间没有意义；跑完 App 留在设备上（`--keep-app-running`），下次再跑不用重新识别。
 
 ### 正式签名
 
