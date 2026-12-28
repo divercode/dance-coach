@@ -67,13 +67,46 @@ Future<void> recordReleaseIdle() => _releaseChain;
 @visibleForTesting
 void resetRecordReleaseChain() => _releaseChain = Future<void>.value();
 
+/// 在释放链上先占的位置：页面要离开了（按了返回、去了对比页），但要等退场动画放完
+/// 才 `dispose`、才知道要放掉什么。占了位，新页面准备时就会等它（BUG-04 第二轮：按返回后
+/// 0.5 秒内又点进来，新摄像头会被旧页面晚到的 `dispose` 一起关掉，预览全黑）。
+class _ReleaseSlot {
+  _ReleaseSlot(this.before);
+
+  /// 占位之前链上排着的。
+  final Future<void> before;
+  final Completer<void> done = Completer<void>();
+}
+
+_ReleaseSlot _reserveRelease() {
+  final slot = _ReleaseSlot(_releaseChain);
+  _releaseChain = slot.done.future;
+  return slot;
+}
+
+/// 把一套摄像头、播放器放掉。[slot] 不为空时放在占好的位置上，否则排到链的最后。
 void _release(
   CameraController? camera,
   VideoPlayerController? video,
-  Future<void>? busy,
-) {
+  Future<void>? busy, {
+  _ReleaseSlot? slot,
+}) {
+  if (slot != null) {
+    slot.before.then((_) => _releaseNow(camera, video, busy)).whenComplete(() {
+      if (!slot.done.isCompleted) slot.done.complete();
+    });
+    return;
+  }
   if (camera == null && video == null) return;
-  _releaseChain = _releaseChain.then((_) async {
+  _releaseChain = _releaseChain.then((_) => _releaseNow(camera, video, busy));
+}
+
+Future<void> _releaseNow(
+  CameraController? camera,
+  VideoPlayerController? video,
+  Future<void>? busy,
+) async {
+  {
     try {
       if (busy != null) {
         await busy.timeout(recordStopTimeout, onTimeout: () {});
@@ -91,7 +124,7 @@ void _release(
         await video?.dispose();
       } catch (_) {}
     }
-  });
+  }
 }
 
 /// 删掉临时录像。用同步删除：文件不大，而且测试的假时钟里异步文件操作不会完成。
@@ -132,6 +165,14 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
 
   /// 基准每秒最多跟多少秒。
   static const double trackRate = 0.15;
+
+  /// 页面要离开时在释放链上占的位置（真正 dispose 时放在这里）。
+  _ReleaseSlot? _slot;
+
+  /// 准备摄像头失败时可以点"重试"。
+  bool _canRetry = false;
+
+  void _reserve() => _slot ??= _reserveRelease();
 
   /// 页面上提示（作废、被打断），显示在按钮上面，不挡按钮（验收第 11 条）。
   String? _notice;
@@ -189,8 +230,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     _attempt++;
     _countTimer?.cancel();
     _watch?.cancel();
-    // 没录完就离开：先等"开始录制"返回，再停掉、删掉、释放（排进释放链）。
-    _release(_camera, _video, _cameraBusy);
+    // 没录完就离开：先等"开始录制"返回，再停掉、删掉、释放（放在离开时占好的位置上，
+    // 没占过就排进释放链）。
+    _release(_camera, _video, _cameraBusy, slot: _slot);
     _camera = null;
     _video = null;
     _sound.dispose();
@@ -253,23 +295,38 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
                   e.code == 'CameraAccessDeniedWithoutPrompt' ||
                   e.code == 'CameraAccessRestricted'
               ? '没有摄像头权限。请到手机设置里给“舞蹈跟练”打开相机权限。'
-              : '摄像头打不开：${e.description ?? e.code}',
+              : '摄像头打不开。请点"重试"；还不行就退出这一页再进来。',
+          retry: true,
         );
+        debugPrint('DanceCoach camera open failed: ${e.code} ${e.description}');
       }
     } catch (e) {
-      if (!stale()) _fail('准备失败：$e');
+      if (!stale()) {
+        _fail('准备失败。请点"重试"；还不行就退出这一页再进来。', retry: true);
+        debugPrint('DanceCoach record prepare failed: $e');
+      }
     } finally {
       // 没交给页面的（过期了或出错了）都放掉。
       _release(camera, video, null);
     }
   }
 
-  void _fail(String message) {
+  void _fail(String message, {bool retry = false}) {
     if (!mounted) return;
     setState(() {
       _stage = _Stage.failed;
       _error = message;
+      _canRetry = retry;
     });
+  }
+
+  void _retryPrepare() {
+    setState(() {
+      _stage = _Stage.preparing;
+      _error = null;
+      _canRetry = false;
+    });
+    _prepare();
   }
 
   // ------------------------------------------------------------ 流程
@@ -585,6 +642,8 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
         deleteRecording(file.path);
         return;
       }
+      // 去对比页后马上点"重录"也一样：先占位，新的录制页等这一页放完摄像头再建。
+      _reserve();
       await Navigator.of(context).pushReplacement(
         MaterialPageRoute<void>(
           builder: (_) => ComparePage(
@@ -641,6 +700,8 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
         if (didPop) {
           _attempt++;
           _countTimer?.cancel();
+          // 退场动画放完才 dispose；先在释放链上占位，马上又点进来的新页面会等旧的放完。
+          _reserve();
         }
       },
       child: Scaffold(
@@ -822,9 +883,21 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
               style: const TextStyle(color: Colors.white, fontSize: 16),
             ),
             const SizedBox(height: 20),
-            OutlinedButton(
-              onPressed: () => Navigator.of(context).maybePop(),
-              child: const Text('返回'),
+            Wrap(
+              spacing: 12,
+              runSpacing: 8,
+              alignment: WrapAlignment.center,
+              children: [
+                if (_canRetry)
+                  FilledButton(
+                    onPressed: _retryPrepare,
+                    child: const Text('重试'),
+                  ),
+                OutlinedButton(
+                  onPressed: () => Navigator.of(context).maybePop(),
+                  child: const Text('返回'),
+                ),
+              ],
             ),
           ],
         ),

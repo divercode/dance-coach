@@ -999,6 +999,77 @@ void main() {
       await tester.pumpWidget(const SizedBox());
     });
   });
+  group('第二轮：按返回后马上又进来', () {
+    testWidgets('倒计时中按返回，隔 0～0.7 秒（每 50ms）再进来：预览都活着，都能录完', (tester) async {
+      final f = installFakes(tester);
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(navigatorKey: nav, home: const Text('首页')),
+      );
+      Future<void> open() async {
+        nav.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => _recordPage(b: _a + const Duration(seconds: 1)),
+          ),
+        );
+        await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      }
+
+      for (var gap = 0; gap <= 700; gap += 50) {
+        await open();
+        await tester.tap(find.text('开始'));
+        await tester.pump(const Duration(milliseconds: 1500));
+        await tester.binding.handlePopRoute(); // 退场动画放完才 dispose
+        if (gap > 0) await tester.pump(Duration(milliseconds: gap));
+        final before = f.native.exports.length;
+        await open();
+        await _frames(tester);
+        expect(find.text('黑屏'), findsNothing, reason: '隔 ${gap}ms 再进来，预览黑了');
+        expect(f.camera.alive, hasLength(1), reason: '隔 ${gap}ms');
+        await _startRecording(tester);
+        await _pumpUntil(tester, () => f.native.exports.length > before);
+        nav.currentState!.popUntil((r) => r.isFirst);
+        await _frames(tester);
+      }
+    });
+
+    testWidgets('录完去对比页，马上点"重录"：新录制页的预览活着，能录完', (tester) async {
+      final f = installFakes(tester);
+      await tester.pumpWidget(
+        _app(_recordPage(b: _a + const Duration(seconds: 1))),
+      );
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      // 对比页一出来就点"重录"、选"不要了"（旧录制页的退场动画还没放完）。
+      await _pumpUntil(tester, () => find.text('重录').evaluate().isNotEmpty);
+      await tester.tap(find.text('重录'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.text('不要了'));
+      await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      await _frames(tester);
+      expect(find.text('黑屏'), findsNothing);
+      expect(f.camera.alive, hasLength(1));
+      final before = f.native.exports.length;
+      await _startRecording(tester);
+      await _pumpUntil(tester, () => f.native.exports.length > before);
+      await tester.pumpWidget(const SizedBox());
+      await _frames(tester);
+    });
+
+    testWidgets('摄像头打不开：只写中文一句，有"重试"，重试能打开', (tester) async {
+      final f = installFakes(tester);
+      f.camera.failInit = true;
+      await tester.pumpWidget(_app(_recordPage()));
+      await _frames(tester);
+      expect(find.textContaining('摄像头打不开'), findsOneWidget);
+      expect(find.textContaining('Exception'), findsNothing);
+      f.camera.failInit = false;
+      await tester.tap(find.text('重试'));
+      await _pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      await tester.pumpWidget(const SizedBox());
+      await _frames(tester);
+    });
+  });
 }
 
 Future<void> _lifecycle(

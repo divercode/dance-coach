@@ -29,6 +29,9 @@ class FakeCamera extends CameraPlatform {
   Duration firstFrameDelay = const Duration(milliseconds: 60);
   Duration returnDelay = Duration.zero;
 
+  /// 打开摄像头时报错（真机上见过 IllegalStateException）。
+  bool failInit = false;
+
   /// 释放要多久（真插件关摄像头要一会儿）。
   Duration disposeDelay = Duration.zero;
 
@@ -100,6 +103,12 @@ class FakeCamera extends CameraPlatform {
     int cameraId, {
     ImageFormatGroup imageFormatGroup = ImageFormatGroup.unknown,
   }) async {
+    if (failInit) {
+      throw CameraException(
+        'IllegalStateException',
+        'java.lang.IllegalStateException: surfaceProducerHandlesCropAndRotation() cannot be called',
+      );
+    }
     scheduleMicrotask(
       () => _init.add(
         CameraInitializedEvent(
