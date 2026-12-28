@@ -16,6 +16,7 @@ import '../beat/beat_grid.dart';
 import '../beat/beat_widgets.dart';
 import '../beat/eights.dart';
 import '../beat/metronome.dart';
+import '../beat/pending_detect.dart';
 import '../beat/start_latency.dart';
 import '../compare/record_page.dart';
 import '../models.dart';
@@ -1228,6 +1229,11 @@ class _PlayerScreenState extends State<PlayerScreen>
         _tapAlong = false;
         _controller = controller;
         _engine = engine;
+        // 先换成新视频、丢掉上一个视频挂起的识别结果，再加载网格：下面这句会通知引擎，
+        // 引擎状态一变就会检查挂起的结果（OPT-06 U2）。
+        _videoKey = key;
+        _videoPath = path;
+        _pendingDetect.clear();
         _beat.load(
           saved?.beatGrid,
           legacy: saved?.beatGridLegacy ?? false,
@@ -1236,8 +1242,6 @@ class _PlayerScreenState extends State<PlayerScreen>
           reviewPrompted: saved?.beatReviewPrompted ?? false,
           detectErrors: saved?.beatDetectErrors ?? 0,
         );
-        _videoKey = key;
-        _videoPath = path;
         _segments = segments;
         _framing = saved?.framing;
         _zoomStale = true;
@@ -1250,7 +1254,6 @@ class _PlayerScreenState extends State<PlayerScreen>
       // FEAT-04：没有网格、也没识别过的视频，后台自动识别一次。
       // 修订 V6：旧版本只存了 BPM 的网格（起拍点不可信）也识别，识别出来先问再替换。
       if ((_beat.grid == null || _beat.legacy) && _beat.detected == null) {
-        _pendingDetect = null;
         _autoDetect(delay: kDetectStartDelay);
       }
       if (saved != null && !silent && (saved.a != null || saved.b != null)) {
@@ -1368,7 +1371,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
       // 倒计时、休息完进入播放时从头计时，离开播放时取消（BUG-06 2.5）。
       if (_fullscreen) _scheduleHide();
-      // OPT-06 TC-09：正在识别时开始 / 停止播放，解码那边跟着少开 / 多开几段。
+      // OPT-06 TC-09、M2：正在识别时开始 / 停止播放，解码那边同时解的段数跟着减少 / 增加。
       if (_beat.detecting) BeatDetectService.setPlaying(_practicing);
       if (!_practicing) {
         _sincePlayStart
@@ -1467,7 +1470,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _beat.markReviewPrompted();
       // 小屏上只放得下两行；怎么改，设置里写着。
       _toast(
-        '节拍是自动识别的，建议核对：报数的"一"不对就去改',
+        '节拍是自动识别的，建议核对：报数快慢差一倍或"一"不对，都去设置里改',
         actionLabel: '去设置',
         onAction: _showSettings,
         long: true,
@@ -1482,9 +1485,8 @@ class _PlayerScreenState extends State<PlayerScreen>
   int _detectSerial = 0;
   Timer? _detectSlowTimer;
 
-  /// 识别完了但正在练，先存着（修订 V4）。
-  ({String outcome, BeatGrid grid, bool oneUnsure, bool manual, int loop})?
-  _pendingDetect;
+  /// 识别完了但正在练，先存着（修订 V4）。换视频时清空，用之前核对是不是这个视频的（OPT-06 U2）。
+  final _pendingDetect = PendingDetectSlot();
 
   /// 正在练：播放、倒计时、休息。
   bool get _practicing {
@@ -1506,7 +1508,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     final key = _videoKey;
     if (path == null || key == null || _beat.detecting) return;
     final serial = ++_detectSerial;
-    _pendingDetect = null;
+    _pendingDetect.clear();
     _beat.setDetecting(true);
     // 修订 V7：超过 5 秒显示进度、可以取消。
     _detectSlowTimer?.cancel();
@@ -1556,12 +1558,15 @@ class _PlayerScreenState extends State<PlayerScreen>
     final oneUnsure = r != null && !r.downbeatSure;
     if (grid != null && _practicing) {
       // 修订 V4：正在练时不打断，这一遍结束或停下后再用。
-      _pendingDetect = (
-        outcome: outcome,
-        grid: grid,
-        oneUnsure: oneUnsure,
-        manual: manual,
-        loop: _engine?.loopIndex ?? 0,
+      _pendingDetect.hold(
+        PendingDetect(
+          videoKey: key,
+          outcome: outcome,
+          grid: grid,
+          oneUnsure: oneUnsure,
+          manual: manual,
+          loop: _engine?.loopIndex ?? 0,
+        ),
       );
       _beat.setDetectPending(true);
       return;
@@ -1584,14 +1589,16 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 正在练时挂起的识别结果：这一遍结束（换到下一遍）或停下、暂停时再用。
   void _checkPendingDetect() {
-    final p = _pendingDetect;
     final engine = _engine;
-    final key = _videoKey;
-    if (p == null || engine == null || key == null) return;
-    if (_practicing && engine.loopIndex == p.loop) return;
-    _pendingDetect = null;
+    if (engine == null) return;
+    final p = _pendingDetect.take(
+      videoKey: _videoKey,
+      practicing: _practicing,
+      loop: engine.loopIndex,
+    );
+    if (p == null) return;
     _applyDetect(
-      key,
+      p.videoKey,
       p.outcome,
       p.grid,
       oneUnsure: p.oneUnsure,

@@ -28,8 +28,8 @@ class BeatDetectService {
   /// 识别 [path] 的节拍。视频没有声音轨道时返回"静音"；
   /// 取消时抛 [DecodeCancelled]；解码出错时抛异常。
   /// [onProgress]：0～100（解码占 90%，分析占最后 10%）。
-  /// [playing]：视频正在播放（OPT-06 TC-09）：少开几段（6 核及以上 2 段，否则 1 段）；中途开始播放时
-  /// 多开的几段改成按顺序解（见 [setPlaying]）。[delay]：先等一下再开始解码（刚打开视频、
+  /// [playing]：视频正在播放（OPT-06 TC-09）：同时只解一两段（6 核及以上 2 段，否则 1 段），
+  /// 中途停下或开始播放时跟着变（见 [setPlaying]）。[delay]：先等一下再开始解码（刚打开视频、
   /// 刚开始播放时用 [kDetectStartDelay]、[playingDetectDelay]），不和播放器抢开头那几秒。
   static Future<BeatDetection> detectVideo(
     String path, {
@@ -69,7 +69,8 @@ class BeatDetectService {
     return r;
   }
 
-  /// 视频开始 / 停止播放（OPT-06 TC-09）。没在识别时也可以调，开销很小。
+  /// 视频开始 / 停止播放：开始时同时解的段数减少，停下后剩下的几段一起解（OPT-06 TC-09、M2）。
+  /// 没在识别时也可以调，开销很小。
   static Future<void> setPlaying(bool playing) =>
       NativeBridge.setDecodePlaying(playing);
 
