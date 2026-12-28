@@ -155,11 +155,19 @@ void main() {
   });
 
   group('AC-5 存档', () {
-    test('旧版本存的样本能读（只有"输出方式:种类"，超过 400ms 的以前存不进去）', () {
-      final old = StartLatencyModel.fromJson({
+    // BUG-09 2.4 改过：旧的跳回样本（`seek`）是走起来那一刻量的，偏小，读进来就丢掉；
+    // 现在这套量法的（`seek3`）照样能读。
+    test('现在这套量法存的样本能读；旧版本的（只有"输出方式:种类"）不再用', () {
+      final gone = StartLatencyModel.fromJson({
         'speaker:resume': [110, 120, 130],
         'speaker:seek': [200, 210, 220],
         'bluetooth:seek': [300],
+      });
+      expect(gone.estimateMs('speaker', StartKind.seek), 100);
+      expect(gone.toJson(), isEmpty);
+      final old = StartLatencyModel.fromJson({
+        'speaker:seek3': [200, 210, 220],
+        'bluetooth:seek3': [300],
       });
       expect(old.estimateMs('speaker', StartKind.seek), 210);
       // 新的一段没有样本：这个视频没有 → 全局的跳回 → 起播。

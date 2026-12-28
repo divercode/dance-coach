@@ -328,6 +328,8 @@ void main() {
     final base = await _baseline(tester);
     // A=13：离前一个关键帧 3 秒，跳过去要 200ms（不借用起播的 100ms 估计）。
     final p = await _open(tester, a: 13, b: 17);
+    // BUG-09 2.3：解码完还要一个起播延迟才出声，第一次跳回的估计 = 停着量的 + 起播的。
+    p.video.seekThenStart = true;
     // 停着拖到别处，再点播放：开始前停着跳回 A 点一次，量出要多久（刚打开时那一跳不算）。
     await dragTo(p, 30);
     await p.advance(ms(500));

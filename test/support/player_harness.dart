@@ -208,8 +208,8 @@ class PlayerHarness {
   /// 当前视频的假播放器。
   HarnessPlayer get player => video.current!;
 
-  /// 假播放器真正播到哪里了。
-  Duration get position => player.position;
+  /// 假播放器真正播到哪里了（不是它报给 App 的，BUG-09 [HarnessVideo.earlyReport]）。
+  Duration get position => player.truePosition;
 
   // ------------------------------------------------------------ 时间
 
@@ -459,6 +459,21 @@ class HarnessVideo extends VideoPlayerPlatform {
   /// 跳转会清掉。插件没在播时不把速度发过来（BUG-07 1.3，AC-5）。设成 0 就是"马上生效"。
   Duration speedBuffer = const Duration(milliseconds: 500);
 
+  /// 播放中跳转：解码完以后还要再过 [playLatency] 才出声（BUG-09 2.3，模拟器上量到的：停着量
+  /// "跳好"210ms，加起播 64ms ≈ 真正跳回 256ms）。默认 false：解码和 [seekLatency] 取长的。
+  bool seekThenStart = false;
+
+  /// 走起来（起播、播放中跳转）以后头 [earlyFor] 报给 App 的位置比真正的偏前这么多（视频里的
+  /// 时长），之后变准（BUG-09 1.2）。偏前的那一段从真正走起来之前就开始报了（它以为声音已经出来了）。
+  /// 默认 0：报的就是真的。
+  Duration earlyReport = Duration.zero;
+
+  /// 偏前持续多久（真实时间）。
+  Duration earlyFor = const Duration(milliseconds: 100);
+
+  /// true：在 [earlyFor] 里慢慢变准；false：到点一下子变准（报的位置停住，等真正的追上来）。
+  bool earlyGradual = false;
+
   Future<void> _command(void Function() run) async {
     if (commandLatency > Duration.zero) {
       await Future<void>.delayed(commandLatency);
@@ -603,14 +618,57 @@ class HarnessPlayer {
     return _switchAt + (run - tSwitch) * p;
   }
 
-  Duration get position {
+  /// 真正播到哪里（声音、画面）。
+  Duration get truePosition {
     final from = _from;
     if (from == null) return _base;
     final run = _v.clock.now().difference(from);
     if (run.isNegative) return _base;
     final p = _media(run);
-    // 真的播放器只报到毫秒。
+    // 真的播放器只报到毫秒（报的位置也是这样算的）。
     return p > duration ? duration : Duration(milliseconds: p.inMilliseconds);
+  }
+
+  /// 这一次走起来的时刻、位置（[HarnessVideo.earlyReport] 用）。暂停、跳转后重新算。
+  DateTime? _movedAt;
+  Duration _movedFrom = Duration.zero;
+
+  /// 这一次真正走起来的时刻（假时钟）、从哪里走起来；停着时是 null（BUG-09 的测试量拍子用）。
+  DateTime? get movedAt => _from == null ? null : _movedAt;
+  Duration get movedFrom => _movedFrom;
+
+  /// 报给 App 的位置：走起来以后头一会儿偏前（BUG-09），只报到毫秒。
+  Duration get position {
+    var p = truePosition;
+    final early = _v.earlyReport;
+    final at = _movedAt;
+    if (early > Duration.zero && at != null && _from != null) {
+      final run = _v.clock.now().difference(at);
+      final lead = Duration(
+        microseconds: (early.inMicroseconds / speed).round(),
+      );
+      final span = _v.earlyFor;
+      if (run >= -lead && run < Duration.zero) {
+        // 还没真正走起来，就报"已经走了"。
+        p = _movedFrom + early + run * speed;
+      } else if (run >= Duration.zero && run < span) {
+        final left = _v.earlyGradual
+            ? Duration(
+                microseconds:
+                    (early.inMicroseconds *
+                            (1 - run.inMicroseconds / span.inMicroseconds))
+                        .round(),
+              )
+            : early;
+        p += left;
+      } else if (run >= span && !_v.earlyGradual) {
+        // 到点变准：报的停住，等真正的追上来。
+        final held = _movedFrom + span * speed + early;
+        if (held > p) p = held;
+      }
+      if (p > duration) p = duration;
+    }
+    return Duration(milliseconds: p.inMilliseconds);
   }
 
   /// 走到这一刻：把基点挪到现在（换速度、暂停前用），放过了换速度的地方就换掉。
@@ -634,11 +692,14 @@ class HarnessPlayer {
     final ready = _readyAt;
     if (ready != null && ready.isAfter(at)) at = ready;
     _from = at;
+    _movedAt = at;
+    _movedFrom = _base;
   }
 
   void _pause() {
     _rebase();
     _from = null;
+    _movedAt = null;
   }
 
   void _seek(Duration to) {
@@ -674,8 +735,12 @@ class HarnessPlayer {
     final decode = _v.seekDecodeFor?.call(target) ?? _v.seekDecode;
     _readyAt = now.add(decode);
     if (_from != null) {
-      final wait = decode > _v.seekLatency ? decode : _v.seekLatency;
+      final wait = _v.seekThenStart
+          ? decode + _v.playLatency
+          : (decode > _v.seekLatency ? decode : _v.seekLatency);
       _from = now.add(wait);
+      _movedAt = _from;
+      _movedFrom = target;
     }
     // 解码期间报"在缓冲"，跳好报"缓冲完了"（停着也会报）。
     _bufferTimer?.cancel();

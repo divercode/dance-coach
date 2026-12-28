@@ -3,7 +3,7 @@
 | 项 | 内容 |
 |---|---|
 | 需求 | [需求-BUG08-跳转后第一拍对不上.md](需求-BUG08-跳转后第一拍对不上.md) |
-| 状态 | 第二轮（模拟器录音、`5f903fb` 的检查）提了 4 处，已改，待再验：`bug08_seek_first_beat_test.dart` 18 个、`bug08_interrupt_test.dart` 17 个、`bug08_interrupt2_test.dart` 10 个，全过；UT-06、UT-07、UT-14、UT-15 没单独写；真机没测 |
+| 状态 | 产品经理已验收 `a37bb10`（模拟器），待真机。`bug08_seek_first_beat_test.dart` 18 个、`bug08_interrupt_test.dart` 17 个、`bug08_interrupt2_test.dart` 10 个，全过；UT-06、UT-07、UT-14、UT-15 没单独写。BUG-09 改了第一次跳回的估计（停着量的 + 起播的），AC-7 那一条的假播放器跟着改成"解码完还要一个起播延迟" |
 
 "差"都是第一声"一"和音乐的差，减去平时每一遍都有的固定差。
 

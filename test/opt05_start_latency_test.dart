@@ -105,13 +105,15 @@ void main() {
       ]);
       expect(back.estimateMs(bt, StartKind.seek), 220);
       final bad = StartLatencyModel.fromJson({
-        'speaker:resume2': [30, 'x', 2500, -5],
+        'speaker:resume3': [30, 'x', 2500, -5],
         'x': 3,
       });
       expect(bad.samples(speaker, StartKind.resume), [30]);
-      // BUG-08 2.3：升级前的起播样本（`speaker:resume`）混着跳转的时间，读进来就丢掉。
+      // BUG-08 2.3：升级前的起播样本（`speaker:resume`）混着跳转的时间，读进来就丢掉；
+      // BUG-09 2.4：`resume2` 是走起来那一刻量的，偏小，也丢掉。
       final old = StartLatencyModel.fromJson({
         'speaker:resume': [240, 250, 230],
+        'speaker:resume2': [10, 12, 9],
       });
       expect(old.count(speaker, StartKind.resume), 0);
       expect(

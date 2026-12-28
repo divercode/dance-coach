@@ -172,10 +172,23 @@ void main() {
       expect(m.count(bt, StartKind.seek), 0);
     });
 
-    test('这一段停着跳到起点量过（210ms）：第一次跳回用它；有了真正的跳回样本就用自己的', () {
+    // BUG-09 2.3：停着量的只到"跳好"，跳好以后还要一会儿才出声，加上起播的估计。
+    test('这一段停着跳到起点量过（210ms）：第一次跳回用它 + 起播的估计；有了真正的跳回样本就用自己的', () {
       const seg = 'v#32';
       final m = StartLatencyModel()..recordProbe(bt, 210, segment: seg);
-      expect(m.estimateMs(bt, StartKind.seek, segment: seg), 210);
+      expect(
+        m.estimateMs(bt, StartKind.seek, segment: seg),
+        210 + StartLatencyModel.defaultMs,
+        reason: '起播还没有样本：加默认值',
+      );
+      m.record(bt, StartKind.resume, 64);
+      expect(m.estimateMs(bt, StartKind.seek, segment: seg), 274);
+      m.record(sp, StartKind.resume, 10);
+      expect(
+        m.estimateMs(bt, StartKind.seek, segment: seg),
+        274,
+        reason: '只加同一输出方式的起播',
+      );
       expect(
         m.estimateMs(bt, StartKind.seek, segment: 'v#80'),
         StartLatencyModel.defaultMs,
