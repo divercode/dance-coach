@@ -31,7 +31,9 @@ object AudioDecoder {
 
     /**
      * OPT-06 TC-09：视频正在播放。播放时几段按顺序同时只解 [playingParts] 段（前面的段解完，
-     * 后面的才接着解），不和界面、播放器抢 CPU；停下后剩下的几段接着并行。解码线程都是后台优先级。
+     * 后面的才接着解），不和界面、播放器抢 CPU；停下后剩下的几段一起解。不管开始时是不是在播放，
+     * 段数都一样（OPT-06 M2：以前播放中开始的只切 [playingParts] 段，停下后也不会变快）。
+     * 解码线程都是后台优先级。
      */
     val playing = AtomicBoolean(false)
 
@@ -44,7 +46,7 @@ object AudioDecoder {
 
     /**
      * [onProgress] 在解码线程里调用，参数是 0～100。
-     * 开始时正在播放（[playing]）最多开 [playingParts] 段（OPT-06 TC-09）。
+     * 正在播放（[playing]）时同时只解 [playingParts] 段，中途可以改（OPT-06 TC-09）。
      */
     fun decode(path: String, outRate: Int, maxSeconds: Int, onProgress: (Int) -> Unit = {}): ByteArray {
         cancelled.set(false)
@@ -70,14 +72,11 @@ object AudioDecoder {
         // OPT-06 G7：优先软件解码器；只有软件解码器时才并行（硬件解码器实例有限，不和播放器抢）。
         // 时长不明或很短时也只开一段。
         val swName = softwareDecoderName(mime)
-        val atStartPlaying = playing.get()
-        val maxParts = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
+        // 正在播放时也按最多的段数切，同时解几段由 mayRun 控制（OPT-06 M2）。
         val parts = if (swName == null || durationUs <= 0 || totalUs < 30_000_000L) {
             1
-        } else if (atStartPlaying) {
-            playingParts
         } else {
-            maxParts
+            Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
         }
         val done = DoubleArray(parts)
         var lastReported = -1
@@ -91,7 +90,7 @@ object AudioDecoder {
                 }
             }
         }
-        Log.i("DanceCoach", "decodeAudio codec=${swName ?: "hardware"} parts=$parts playing=$atStartPlaying")
+        Log.i("DanceCoach", "decodeAudio codec=${swName ?: "hardware"} parts=$parts playing=${playing.get()}")
         var written: Int
         if (parts == 1) {
             written = decodeRange(path, { true }, 0, total, outRate, out, shiftUs, swName) { report(0, it) }
@@ -187,6 +186,9 @@ object AudioDecoder {
         codecName: String?,
         progress: (Double) -> Unit,
     ): Int {
+        // 正在播放、还没轮到这一段：先等着，不占解码器（OPT-06 M2）。
+        while (!mayRun() && !cancelled.get()) Thread.sleep(100)
+        if (cancelled.get()) throw Cancelled()
         val extractor = MediaExtractor()
         extractor.setDataSource(path)
         val track = audioTrack(extractor) ?: run {
@@ -228,7 +230,7 @@ object AudioDecoder {
         try {
             while (!outputDone) {
                 if (cancelled.get()) throw Cancelled()
-                // 正在播放：一次只解一段，轮不到的先等着（OPT-06 TC-09）。
+                // 解到一半开始播放了：轮不到的先停下等着（OPT-06 TC-09）。
                 while (!mayRun() && !cancelled.get()) Thread.sleep(100)
                 // 能喂就一直喂（不等待），输出那边再短暂等一下。
                 while (!inputDone) {

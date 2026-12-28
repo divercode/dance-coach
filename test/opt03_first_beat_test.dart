@@ -50,6 +50,9 @@ class FakePlayer implements PlayerPort {
   /// 跳转后过这么久才接着走（OPT-05：跳回和起播的延迟可能不同）；不设时和 [latency] 一样。
   Duration? seekLatency;
 
+  /// 按跳去的位置给跳回延迟（BUG-03：每一段离前一个关键帧远近不同）；给了时优先用它。
+  Duration Function(Duration target)? seekLatencyFor;
+
   /// 每次发播放命令的时刻（OPT-05：看视频是不是提前起播）。
   final List<Duration> playCalls = [];
 
@@ -83,7 +86,7 @@ class FakePlayer implements PlayerPort {
     _old = pos;
     _staleUntil = clock() + staleFor;
     pos = p;
-    _moveAt = clock() + (seekLatency ?? latency);
+    _moveAt = clock() + (seekLatencyFor?.call(p) ?? seekLatency ?? latency);
   }
 
   @override
@@ -127,6 +130,7 @@ class Sim {
         final d = driver.startDelay(
           grid: grid,
           settings: settings,
+          soundLeadMs: beatLeadMs,
           from: from,
           speed: speed,
           latency: latency,
@@ -134,6 +138,7 @@ class Sim {
         driver.prime(
           grid: grid,
           settings: settings,
+          soundLeadMs: beatLeadMs,
           from: from,
           at: now + d + latency, // 视频在"发命令 + 起播延迟"时走起来（OPT-05）
           speed: speed,
@@ -149,6 +154,17 @@ class Sim {
   final FakeAsync async;
   final BeatGrid grid;
   final int leadMs;
+
+  /// 和界面一样：直接循环的段太短时，节拍器用的提前量不超过引擎给的上限（OPT-08 Y2）。
+  /// 听到的时刻仍按真实的 [leadMs] 算。
+  int get beatLeadMs => driver.loopLeadMs(
+    leadMs: leadMs,
+    limit: engine.loopLeadLimit,
+    grid: grid,
+    settings: settings,
+    from: engine.startPoint,
+    speed: engine.currentSpeed,
+  );
   final Duration frame;
   late final MetronomeSettings settings;
   late final player = FakePlayer(() => async.elapsed);
@@ -170,6 +186,7 @@ class Sim {
       driver.prime(
         grid: grid,
         settings: settings,
+        soundLeadMs: beatLeadMs,
         from: p.from,
         at: p.at,
         speed: p.speed,
@@ -183,6 +200,7 @@ class Sim {
     driver.onFrame(
       grid: grid,
       settings: settings,
+      soundLeadMs: beatLeadMs,
       position: engine.positionNow,
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing && engine.positionSettled,

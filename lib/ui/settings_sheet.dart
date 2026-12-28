@@ -5,7 +5,10 @@ import '../beat/eights.dart';
 import '../beat/metronome.dart';
 import '../models.dart';
 import '../practice_engine.dart';
+import '../remote/remote_controller.dart';
+import '../remote/remote_panel.dart';
 import '../skin/skin_widgets.dart';
+import '../store.dart';
 
 /// 练习设置：节拍、循环、倒计时、渐进加速。改动立即生效。
 class SettingsSheet extends StatefulWidget {
@@ -14,6 +17,9 @@ class SettingsSheet extends StatefulWidget {
     required this.engine,
     required this.beat,
     required this.click,
+    required this.bigBoard,
+    required this.remote,
+    this.toTrainer = false,
     required this.onStartTapAlong,
     required this.onAutoDetect,
     required this.onCancelDetect,
@@ -24,6 +30,15 @@ class SettingsSheet extends StatefulWidget {
 
   /// 节拍器声音：试听、显示载入状态（BUG-02）。
   final ClickSound click;
+
+  /// 全屏大字板用特大号（FEAT-06 2.4），改了马上生效。
+  final ValueNotifier<bool> bigBoard;
+
+  /// 遥控器（FEAT-08 2.6）：点“遥控器”打开的面板用它试键、改音量键开关。
+  final RemoteController remote;
+
+  /// 打开时直接停在“渐进加速”那一组，不从头开始（BUG-06 2.7）。
+  final bool toTrainer;
 
   /// 关掉设置面板，开始跟拍。
   final VoidCallback onStartTapAlong;
@@ -40,6 +55,19 @@ class SettingsSheet extends StatefulWidget {
 
 class _SettingsSheetState extends State<SettingsSheet> {
   PracticeEngine get engine => widget.engine;
+
+  final _trainerTitle = GlobalKey();
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.toTrainer) return;
+    // 面板里的内容第一帧就全部排好了，直接跳过去：升上来时已经停在那一组。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final title = _trainerTitle.currentContext;
+      if (title != null) Scrollable.ensureVisible(title);
+    });
+  }
 
   void _set(PracticeConfig next) => engine.updateConfig(next);
 
@@ -58,6 +86,26 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 const _SectionTitle('界面风格'),
                 const SizedBox(height: 4),
                 const SkinPicker(),
+                ValueListenableBuilder<bool>(
+                  valueListenable: widget.bigBoard,
+                  builder: (context, large, _) => SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('全屏大字'),
+                    subtitle: const Text('站得更远时打开，数字会挡住更多画面'),
+                    value: large,
+                    onChanged: (v) {
+                      widget.bigBoard.value = v;
+                      Store.saveBigBoard(v);
+                    },
+                  ),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('遥控器'),
+                  subtitle: const Text('用自拍器、翻页笔、键盘控制，不用走回来点屏幕'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => showRemotePanel(context, widget.remote),
+                ),
                 const SizedBox(height: 8),
                 const _SectionTitle('节拍'),
                 BeatSettingsSection(
@@ -197,7 +245,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     onChanged: (v) => _set(c.copyWith(countdownSound: v)),
                   ),
                 ],
-                const _SectionTitle('渐进加速'),
+                _SectionTitle('渐进加速', key: _trainerTitle),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
                   title: const Text('每练几遍自动加速'),
@@ -349,7 +397,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
 }
 
 class _SectionTitle extends StatelessWidget {
-  const _SectionTitle(this.text);
+  const _SectionTitle(this.text, {super.key});
 
   final String text;
 

@@ -50,6 +50,20 @@ void main() {
       expect(grid.at(const Duration(seconds: 2)).number, 1);
     });
 
+    test('BUG-06：显示的拍号放宽 1 毫秒，停在"1"前面不到 1 毫秒写"1"，算拍子的不变', () {
+      expect(grid.shownAt(ms(5999.4)).number, 1);
+      expect(grid.shownAt(ms(5999.4)).bar, 2);
+      expect(grid.at(ms(5999.4)).number, 8);
+      expect(grid.shownAt(ms(5998)).number, 8);
+      expect(grid.shownAt(ms(6000)).number, 1);
+      // 真机上的情形：A 存成整毫秒，比那一拍早一点。
+      const g = BeatGrid(bpm: 128.3, downbeat: Duration(milliseconds: 1234));
+      for (var bar = 1; bar < 60; bar++) {
+        final saved = Duration(milliseconds: g.beatTime(bar * 8).inMilliseconds);
+        expect(g.shownAt(saved).number, 1, reason: '第 $bar 组');
+      }
+    });
+
     test('这里是 1、挪一拍、平移、改 BPM', () {
       final g = grid.downbeatAt(const Duration(milliseconds: 4100));
       expect(g.downbeat, const Duration(seconds: 4));

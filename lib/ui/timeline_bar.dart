@@ -47,35 +47,92 @@ class TimelineBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final skin = SkinScope.of(context);
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final width = constraints.maxWidth;
-        return GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTapDown: (d) => _seekAt(d.localPosition.dx, width),
-          onHorizontalDragStart: (d) => _seekAt(d.localPosition.dx, width),
-          onHorizontalDragUpdate: (d) => _seekAt(d.localPosition.dx, width),
-          child: ValueListenableBuilder<Duration>(
-            valueListenable: position,
-            builder: (context, pos, _) => CustomPaint(
-              size: Size(width, height),
-              painter: _TimelinePainter(
-                duration: duration,
-                position: pos,
-                a: a,
-                b: b,
-                grid: grid,
-                highlight: highlight,
-                inset: _inset,
-                skin: skin,
-                scheme: Theme.of(context).colorScheme,
+    return _SpokenProgress(
+      position: position,
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final width = constraints.maxWidth;
+          return GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTapDown: (d) => _seekAt(d.localPosition.dx, width),
+            onHorizontalDragStart: (d) => _seekAt(d.localPosition.dx, width),
+            onHorizontalDragUpdate: (d) => _seekAt(d.localPosition.dx, width),
+            child: ValueListenableBuilder<Duration>(
+              valueListenable: position,
+              builder: (context, pos, _) => CustomPaint(
+                size: Size(width, height),
+                painter: _TimelinePainter(
+                  duration: duration,
+                  position: pos,
+                  a: a,
+                  b: b,
+                  grid: grid,
+                  highlight: highlight,
+                  inset: _inset,
+                  skin: skin,
+                  scheme: Theme.of(context).colorScheme,
+                ),
               ),
             ),
-          ),
-        );
-      },
+          );
+        },
+      ),
     );
   }
+}
+
+/// 给读屏的名字和当前时间（FEAT-06 2.2）。播放位置每帧都在变，到了下一秒才重建一次，
+/// 而且只重建这一层，不动里面的画布。
+class _SpokenProgress extends StatefulWidget {
+  const _SpokenProgress({required this.position, required this.child});
+
+  final ValueListenable<Duration> position;
+  final Widget child;
+
+  @override
+  State<_SpokenProgress> createState() => _SpokenProgressState();
+}
+
+class _SpokenProgressState extends State<_SpokenProgress> {
+  late int _seconds = widget.position.value.inSeconds;
+
+  @override
+  void initState() {
+    super.initState();
+    widget.position.addListener(_update);
+  }
+
+  @override
+  void didUpdateWidget(_SpokenProgress old) {
+    super.didUpdateWidget(old);
+    if (old.position != widget.position) {
+      old.position.removeListener(_update);
+      widget.position.addListener(_update);
+    }
+    _seconds = widget.position.value.inSeconds;
+  }
+
+  @override
+  void dispose() {
+    widget.position.removeListener(_update);
+    super.dispose();
+  }
+
+  void _update() {
+    final next = widget.position.value.inSeconds;
+    if (next != _seconds) setState(() => _seconds = next);
+  }
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    container: true,
+    label: '播放进度',
+    // 不写“1:05”：读屏可能念成几点几分。
+    value: _seconds < 60
+        ? '$_seconds 秒'
+        : '${_seconds ~/ 60} 分 ${_seconds % 60} 秒',
+    child: widget.child,
+  );
 }
 
 class _TimelinePainter extends CustomPainter {

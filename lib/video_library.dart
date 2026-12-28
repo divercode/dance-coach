@@ -82,6 +82,19 @@ class VideoLibrary {
     return [for (final s in stamped) s.$1];
   }
 
+  /// 每个文件连同大小（字节）。读不到的（刚被删掉）跳过（BUG-05 1.3：原来画界面时才读，文件没了整页变灰）。
+  static Future<List<(File, int)>> withSizes(List<File> files) async {
+    final out = <(File, int)>[];
+    for (final f in files) {
+      try {
+        out.add((f, await f.length()));
+      } on FileSystemException {
+        // 列出来以后又没了
+      }
+    }
+    return out;
+  }
+
   static bool _isVideo(String path) {
     final p = path.toLowerCase();
     return p.endsWith('.mp4') ||

@@ -12,10 +12,12 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import android.util.Log
+import android.view.KeyEvent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -42,7 +44,7 @@ class MainActivity : FlutterActivity() {
 
     // ------------------------------------------------------------ 录音权限（FEAT-05）
 
-    private val mic by lazy { MicRecorder() }
+    private val mic by lazy { MicRecorder(applicationContext) }
     private var pendingMic: MethodChannel.Result? = null
 
     /** 有录音权限返回 "granted"；没有就申请，用户拒绝返回 "denied"，选了"不再询问"返回 "blocked"。 */
@@ -74,12 +76,38 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    // ------------------------------------------------------------ 遥控器（FEAT-08）
+
+    private val remoteKeys by lazy { RemoteKeys(applicationContext) }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean = remoteKeys.onKey(event) || super.dispatchKeyEvent(event)
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) remoteKeys.takeFocus(this)
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        remoteKeys.detach()
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     // 冷启动时收到的分享文字，等 Dart 端准备好后来取。
     private var pendingShare: String? = null
 
+    // 被系统回收后重开（或从最近任务重开）时，intent 还是当初那次分享的，不能再解析一遍（BUG-05 1.1）。
+    private var restored = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        restored = savedInstanceState != null
+        super.onCreate(savedInstanceState)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        pendingShare = sharedText(intent)
+        remoteKeys.attach(flutterEngine.dartExecutor.binaryMessenger)
+        pendingShare = if (restored) null else sharedText(intent)
+        clearShare(intent)
         val ch = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dance_coach/native")
         channel = ch
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -108,7 +136,8 @@ class MainActivity : FlutterActivity() {
                             mainHandler.post { result.success(null) }
                         } catch (e: Throwable) {
                             Log.e(TAG, "mux failed", e)
-                            File(out).delete()
+                            // 只删写到一半的 .part；正式文件可能是以前下好的那份，不能删（BUG-05 1.3）。
+                            File("$out.part").delete()
                             mainHandler.post { result.error("MUX", e.message ?: e.toString(), null) }
                         }
                     }, "dance-mux").start()
@@ -367,6 +396,7 @@ class MainActivity : FlutterActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         val text = sharedText(intent) ?: return
+        clearShare(intent)
         val ch = channel
         if (ch == null) pendingShare = text else ch.invokeMethod("sharedText", text)
     }
@@ -407,8 +437,14 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    /// 取过的分享从 intent 里清掉，之后重建页面不再当成新的分享。
+    private fun clearShare(i: Intent?) {
+        i?.removeExtra(Intent.EXTRA_TEXT)
+    }
+
     private fun sharedText(i: Intent?): String? {
         if (i?.action != Intent.ACTION_SEND) return null
+        if (i.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return null
         return i.getStringExtra(Intent.EXTRA_TEXT)
     }
 
@@ -494,9 +530,21 @@ class MainActivity : FlutterActivity() {
             v.release()
             a.release()
         }
-        val out = File(outPath)
-        out.delete()
-        if (!tmp.renameTo(out)) throw IllegalStateException("无法保存合并后的文件")
+        // 直接改名覆盖，不先删旧的：改名失败时以前下好的那份还在（BUG-05 1.3）。
+        replaceFile(tmp, File(outPath))
+    }
+
+    private fun replaceFile(from: File, to: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            java.nio.file.Files.move(
+                from.toPath(), to.toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+            )
+        } else if (!from.renameTo(to)) {
+            // Linux 上 rename 会覆盖已有文件；失败了就是真的存不了。
+            throw IllegalStateException("无法保存合并后的文件")
+        }
     }
 
     /** 视频开头 300 帧里最小的时间戳（带 B 帧时第一帧不一定最小）。 */

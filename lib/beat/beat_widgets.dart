@@ -40,7 +40,7 @@ class BeatBadge extends StatelessWidget {
       child: ValueListenableBuilder<Duration>(
         valueListenable: position,
         builder: (context, pos, _) {
-          final b = grid.at(pos);
+          final b = grid.shownAt(pos);
           final number = countdown ?? b.number;
           final one = number == 1;
           final groupName = grid.beatsPerBar == 8 ? '八拍' : '四拍';
@@ -399,7 +399,9 @@ class BeatSettingsSection extends StatelessWidget {
           _hint('播放时跟着音乐敲出拍子，就能打开节拍器、显示当前拍，按拍倒计时也会用它。', muted, theme)
         else if (beat.autoConfidence == 'medium')
           _hint(
-            '自动识别，建议核对：打开节拍器听报数，该念"一"的地方不是"一"，就用下面的"\'1\'不对？"改。',
+            // OPT-06 U1：给"中"多半是因为速度可能差一倍，先教怎么改速度，再说"1"。
+            '自动识别，建议核对：打开节拍器听报数。快了或慢了一倍，点下面的 BPM 数字改成一半或两倍；'
+            '该念"一"的地方不是"一"，用"\'1\'不对？"改。',
             theme.colorScheme.tertiary,
             theme,
           )
@@ -668,41 +670,51 @@ class BeatSettingsSection extends StatelessWidget {
 
   Future<void> _editBpm(BuildContext context, BeatGrid grid) async {
     final controller = TextEditingController(text: grid.bpm.toStringAsFixed(1));
-    final value = await showDialog<double>(
+    String? error;
+    final next = await showDialog<BeatGrid>(
       context: context,
       animationStyle: AnimationStyle.noAnimation, // OPT-06：同"重新自动识别？"
-      builder: (context) => AlertDialog(
-        title: const Text('输入 BPM'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          keyboardType: const TextInputType.numberWithOptions(decimal: true),
-          decoration: const InputDecoration(helperText: '40～240'),
-          onSubmitted: (v) => Navigator.pop(context, double.tryParse(v)),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () =>
-                Navigator.pop(context, double.tryParse(controller.text)),
-            child: const Text('确定'),
-          ),
-        ],
+      builder: (context) => StatefulBuilder(
+        builder: (context, setState) {
+          // 输错了就在输入框下面说，对话框不关：关掉再提示会被设置面板挡住（BUG-06 2.3）。
+          void submit() {
+            final value = double.tryParse(controller.text.trim());
+            final next = value == null || !value.isFinite
+                ? null
+                : grid.withBpm(value);
+            if (next != null) {
+              Navigator.pop(context, next);
+            } else {
+              setState(() => error = 'BPM 要在 40～240 之间');
+            }
+          }
+
+          return AlertDialog(
+            title: const Text('输入 BPM'),
+            content: TextField(
+              controller: controller,
+              autofocus: true,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              decoration: InputDecoration(
+                helperText: '40～240',
+                errorText: error,
+              ),
+              onSubmitted: (_) => submit(),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(context),
+                child: const Text('取消'),
+              ),
+              FilledButton(onPressed: submit, child: const Text('确定')),
+            ],
+          );
+        },
       ),
     );
-    if (value == null) return;
-    final next = grid.withBpm(value);
-    if (next == null) {
-      if (context.mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('BPM 要在 40～240 之间')));
-      }
-      return;
-    }
-    beat.setGrid(next);
+    if (next != null) beat.setGrid(next);
   }
 
   static Widget _hint(String text, Color color, ThemeData theme) => Padding(
@@ -980,10 +992,18 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
     } finally {
       _restoreSound();
     }
+    // X2：校准中途输出设备变了（连上 / 断开蓝牙、插拔耳机），量的就不是这种输出方式，这次作废。
+    await _latency.refreshOutput();
+    final switched = _latency.output != _output;
     if (!mounted) return;
     debugPrint('mic calibrate output=$_output lead=${lead}ms $r');
     setState(() {
       _micRunning = false;
+      if (switched && r != null) {
+        _micText = '校准时声音输出变了（现在是${AudioOutput.label(_latency.output)}），这次结果作废。'
+            '请关掉校准页重新打开，再自动校准一次。';
+        return;
+      }
       if (r == null) {
         if (broken) _micText = '录音没能开始，请再试一次，或者用下面的"听两声对齐"。';
         return;
