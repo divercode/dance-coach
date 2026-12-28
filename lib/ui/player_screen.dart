@@ -119,6 +119,10 @@ class _PlayerScreenState extends State<PlayerScreen>
   List<Segment> _segments = [];
 
   bool _loading = false;
+
+  /// 选相册到导入完成之间（BUG-05 1.2）：插件要把整个文件复制进缓存才返回，这期间显示"正在导入…"，
+  /// 选视频的按钮不能再点。
+  bool _importing = false;
   bool _mirrored = true;
   _NudgeTarget _nudgeTarget = _NudgeTarget.a;
   _NudgeUnit _nudgeUnit = _NudgeUnit.ms;
@@ -1109,21 +1113,23 @@ class _PlayerScreenState extends State<PlayerScreen>
   }
 
   Future<void> _pickVideo() async {
-    if (_loading) return;
+    if (_loading || _importing) return;
+    setState(() => _importing = true);
     try {
       _engine?.stop();
       final picked = await ImagePicker().pickVideo(source: ImageSource.gallery);
       if (picked == null) return;
-      setState(() => _loading = true);
-      final String path;
-      try {
-        path = await VideoLibrary.importPicked(picked.path, name: picked.name);
-      } finally {
-        if (mounted) setState(() => _loading = false);
-      }
+      final path = await VideoLibrary.importPicked(
+        picked.path,
+        name: picked.name,
+      );
+      if (!mounted) return;
+      setState(() => _importing = false);
       await _open(path);
     } catch (e) {
       _toast('无法打开相册：$e');
+    } finally {
+      if (mounted && _importing) setState(() => _importing = false);
     }
   }
 
@@ -1913,15 +1919,22 @@ class _PlayerScreenState extends State<PlayerScreen>
       ),
     );
     if (name == null || !mounted) return;
+    // 弹框期间可能换了视频（分享进来、相册导入完成）：按记下的 key 重新读那个视频的段落再追加，
+    // 不用现在的 _segments，那可能已经是新视频的（BUG-05 1.2）。
+    final saved = await Store.loadSegments(key);
+    if (!mounted) return;
     final segment = Segment(
       id: DateTime.now().microsecondsSinceEpoch.toString(),
-      name: name.trim().isEmpty ? '段落 ${_segments.length + 1}' : name.trim(),
+      name: name.trim().isEmpty ? '段落 ${saved.length + 1}' : name.trim(),
       a: engine.effectiveA,
       b: engine.b ?? engine.player.duration,
       config: engine.config,
     );
-    setState(() => _segments = [..._segments, segment]);
-    await Store.saveSegments(key, _segments);
+    final next = [...saved, segment];
+    await Store.saveSegments(key, next);
+    if (!mounted) return;
+    // 界面上的列表只在还是这个视频时更新。
+    if (_videoKey == key) setState(() => _segments = next);
     _toast('已保存“${segment.name}”');
   }
 
@@ -2715,6 +2728,14 @@ class _PlayerScreenState extends State<PlayerScreen>
               const SizedBox(height: 32),
               if (_loading)
                 const CircularProgressIndicator()
+              else if (_importing)
+                const Column(
+                  children: [
+                    CircularProgressIndicator(),
+                    SizedBox(height: 10),
+                    Text('正在导入…'),
+                  ],
+                )
               else ...[
                 _hardShadow(
                   skin,
@@ -2873,6 +2894,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             ),
           ),
           if (_loading) const Center(child: CircularProgressIndicator()),
+          if (_importing && !_loading) const _ImportingHint(),
           // 上面让开一排按钮和拍号，下面让开右下角那排按钮。矮屏上画面只剩两百多高，
           // 都让开就放不下了：长的提示可以伸到那排按钮上，点上去还是点按钮。
           // 倒计时、休息时挪到最上面，盖住那排按钮，给大数字让地方（FEAT-07 2.3）。
@@ -3457,6 +3479,42 @@ class _PlayerScreenState extends State<PlayerScreen>
           ),
         ),
       ],
+    );
+  }
+}
+
+/// 选相册到导入完成之间的提示（BUG-05 1.2）。不挡别的按钮。
+class _ImportingHint extends StatelessWidget {
+  const _ImportingHint();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return IgnorePointer(
+      child: Center(
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: Colors.black54,
+            borderRadius: BorderRadius.circular(12),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const CircularProgressIndicator(),
+                const SizedBox(height: 10),
+                Text(
+                  '正在导入…',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: Colors.white,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 }

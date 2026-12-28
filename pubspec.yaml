@@ -51,6 +51,7 @@ dev_dependencies:
   clock: any
   camera_platform_interface: any
   video_player_platform_interface: any
+  image_picker_platform_interface: any
   integration_test:
     sdk: flutter
 
