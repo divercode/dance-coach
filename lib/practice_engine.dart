@@ -900,9 +900,8 @@ class PracticeEngine extends ChangeNotifier {
   /// 停着跳到这一段的起点，顺便量从发命令到跳好用了多久（BUG-08 2.4）。
   ///
   /// 本来就停在这一毫秒：播放器其实没跳（真插件的 isBuffering 会闪一下 1～3ms），不量，
-  /// 不然会记成"跳好只要 3ms"（第一次验收）。[waiting]：接下来要倒计时 / 休息，这一段又还
-  /// 没有跳回的估计（[needSeekProbe]）时，趁倒计时跳到旁边再跳回来真的量一次；要在提前发
-  /// 播放命令之前量完，没量完就不记。不倒计时的不为了量去跳（会拖慢开始）。
+  /// 不然会记成"跳好只要 3ms"（第一次验收）。返回是不是真的跳了；没跳又要倒计时 / 休息时，
+  /// 由 [_probeWhileWaiting] 趁倒计时跳到旁边再跳回来量一次。
   Future<bool> _seekToStart(Duration start) async {
     final before = await player.position();
     final cmd = _now;
