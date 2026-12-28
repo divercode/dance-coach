@@ -168,6 +168,15 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   Duration? _frozenSince;
   Duration? _frozenAt;
 
+  /// 开播后头这么久里拿到过一个来回快的读数当基准没有。
+  bool _haveBase = false;
+
+  /// 开播后这么久里按"只会晚报、不会早报"处理基准。
+  static const Duration warmup = Duration(seconds: 1);
+
+  /// 查询来回不超过这么久才算快（头 [warmup] 里慢的读数不用）。
+  static const Duration fastQuery = Duration(milliseconds: 20);
+
   /// 位置一直不动超过这么久才算停住（短一点的多半是播放器忙、没更新位置）。
   static const Duration frozenLimit = Duration(milliseconds: 500);
 
@@ -452,6 +461,7 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       _lastPos = null;
       _frozenSince = null;
       _frozenAt = null;
+      _haveBase = false;
       _returnedAt = returnedAt;
       setState(() => _stage = _Stage.recording);
       await video.play();
@@ -503,6 +513,10 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       if (!mounted || _stage != _Stage.recording) return;
       // 正常放完（B 点就是结尾）不算中途停住（验收第 8 条）。
       if (_reachedEnd(video, pos)) return;
+      // 开播后头 [warmup]：手机最忙，读数可能是旧的、查询来回可能很慢（第三轮验收 R8）。
+      // 来回慢的读数不用。
+      final warm = asked - startedAt < warmup;
+      if (warm && session.elapsed - asked > fastQuery) return;
       final last = _lastAsked;
       _lastAsked = asked;
       final playing = video.value.isPlaying;
@@ -521,6 +535,17 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       _frozenSince = null;
       final expected = from + _scale(asked - startedAt, widget.speed);
       final raw = _scale(pos - expected, 1 / widget.speed);
+      if (warm && playing && (!_haveBase || raw > _track)) {
+        // 播放器只会晚报位置、不会早报：头 [warmup] 里第一个来回快的读数直接当基准
+        // （开播时刻可能估晚或估早，正负都行），之后有更靠前的马上跟到它。往后落的照旧
+        // 每秒最多跟 [trackRate] 秒，真停照样查得出。
+        _track = raw;
+        _haveBase = true;
+        _offCount = 0;
+        _lastGood = pos;
+        _frozenAt = null;
+        return;
+      }
       final off = raw - _track;
       final behind = off < -stallLimit;
       // 超前也算（例如原视频自己往前跳了），验收第 7 条。

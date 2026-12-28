@@ -16,6 +16,11 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
 
 String _norm(String p) => p.replaceAll('\\', '/').toLowerCase();
 
+/// 这个测试进程自己的临时目录：并行跑的测试文件、假时钟时间相同时，录像文件不会重名互删。
+final Directory fakeTempDir = Directory.systemTemp.createTempSync(
+  'dance_fake_',
+);
+
 /// 录像文件的时长（假摄像头写，假播放器读）。
 final Map<String, Duration> fakeFileDurations = {};
 
@@ -160,7 +165,7 @@ class FakeCamera extends CameraPlatform {
     recording = false;
     await Future<void>.delayed(stopDelay);
     final f = File(
-      '${Directory.systemTemp.path}/fake_rec_${starts}_${stop.microsecondsSinceEpoch}.mp4',
+      '${fakeTempDir.path}/fake_rec_${starts}_${stop.microsecondsSinceEpoch}.mp4',
     )..writeAsBytesSync([0, 0, 0, 0]);
     fakeFileDurations[_norm(f.absolute.path)] = stop.difference(frame0!);
     files.add(f.path);
@@ -207,6 +212,17 @@ class FakeVideo extends VideoPlayerPlatform {
   Duration? staleFrom;
   Duration staleFor = Duration.zero;
   Duration? _stale;
+
+  /// 刚开播手机最忙：开播后 [startLagFor] 里，报的位置是 [startLag] 之前的（模拟器满负载时实测，
+  /// 第三轮验收 R8）；过后就准了。
+  Duration startLag = Duration.zero;
+  Duration startLagFor = Duration.zero;
+
+  /// 开播 [slowAt] 之后的第一次查询要 [slowFor] 才回来；[slowLate]：位置是快回来时才取的。
+  Duration? slowAt;
+  Duration slowFor = Duration.zero;
+  bool slowLate = false;
+  bool _slowDone = false;
 
   /// 查位置的回包要多久（验收第 6 条）。
   Duration positionDelay = Duration.zero;
@@ -296,6 +312,19 @@ class FakeVideo extends VideoPlayerPlatform {
         if (left > 0) {
           pos += Duration(microseconds: correction.isNegative ? -left : left);
         }
+      }
+    }
+    if (!p.isRecording && p.playing && at != null) {
+      final run = clock.now().difference(at);
+      if (!run.isNegative && run < startLagFor) {
+        final r = run - startLag;
+        pos = p._anchorPos + (r.isNegative ? Duration.zero : r * p.rate);
+      }
+      final sa = slowAt;
+      if (sa != null && run >= sa && !_slowDone) {
+        _slowDone = true;
+        await Future<void>.delayed(slowFor);
+        return slowLate ? p.position : pos;
       }
     }
     final sf = staleFrom;
