@@ -399,7 +399,9 @@ class BeatSettingsSection extends StatelessWidget {
           _hint('播放时跟着音乐敲出拍子，就能打开节拍器、显示当前拍，按拍倒计时也会用它。', muted, theme)
         else if (beat.autoConfidence == 'medium')
           _hint(
-            '自动识别，建议核对：打开节拍器听报数，该念"一"的地方不是"一"，就用下面的"\'1\'不对？"改。',
+            // OPT-06 U1：给"中"多半是因为速度可能差一倍，先教怎么改速度，再说"1"。
+            '自动识别，建议核对：打开节拍器听报数。快了或慢了一倍，点下面的 BPM 数字改成一半或两倍；'
+            '该念"一"的地方不是"一"，用"\'1\'不对？"改。',
             theme.colorScheme.tertiary,
             theme,
           )

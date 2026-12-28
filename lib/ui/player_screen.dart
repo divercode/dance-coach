@@ -684,8 +684,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       // FEAT-04 2.3：可信度中的网格，第一次打开节拍器时提示核对。
       _beat.markReviewPrompted();
       _toast(
-        '节拍是自动识别的，建议核对：听报数，该念"一"的地方不是"一"，'
-        '就在设置里点"\'1\'不对？"改',
+        '节拍是自动识别的，建议核对：听报数，快了或慢了一倍，'
+        '或者该念"一"的地方不是"一"，都可以在设置里改',
         actionLabel: '去设置',
         onAction: _showSettings,
         long: true,
