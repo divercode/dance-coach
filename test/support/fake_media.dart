@@ -290,8 +290,13 @@ class FakeVideo extends VideoPlayerPlatform {
   Future<void> setPlaybackSpeed(int playerId, double speed) async =>
       _players[playerId]!.setSpeed(speed);
   @override
-  Future<void> seekTo(int playerId, Duration position) async =>
-      _players[playerId]!.seek(position);
+  Future<void> seekTo(int playerId, Duration position) async {
+    seekCalls++;
+    _players[playerId]!.seek(position);
+  }
+
+  /// 发到"安卓端"的跳转次数（BUG-07 AC-4：速度没变时不多跳）。
+  int seekCalls = 0;
   @override
   Future<void> play(int playerId) async => _players[playerId]!.play();
   @override
