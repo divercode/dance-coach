@@ -37,7 +37,7 @@ List<int> loopSeg(
     var jump = 1;
     s.player.seekLatency = ms(seekFor(jump));
     s.player.latency = ms(120);
-    s.engine.startLatency = (k) => t.estimate(k, a: s.engine.startPoint);
+    s.engine.startLatency = (k) => t.estimate(k, a: s.engine.nextStartPoint);
     s.engine.onStartLatency = (k, d) {
       t.record(k, d, a: s.engine.startPoint);
       if (k == StartKind.seek) s.player.seekLatency = ms(seekFor(++jump));
@@ -83,6 +83,7 @@ void expectFrom(List<int> offs, int from, {String what = ''}) {
 }
 
 void main() {
+  drillTests();
   shortSegTests();
   group('AC-1 跳回 100～1000ms：第 2 次跳回起每遍偏差 ≤ 20ms', () {
     for (final seek in [100, 200, 300, 390, 420, 500, 600, 800, 1000]) {
@@ -258,5 +259,72 @@ void shortSegTests() {
         }
       }
     }
+  });
+}
+
+// 分解练习：每个八拍的跳回延迟不同。换到下一步时按要跳去的那一段取估计值（产品经理验收发现）。
+void drillTests() {
+  const table = {8: 100, 12: 350, 16: 180, 20: 300, 24: 90, 28: 390};
+  int latOf(Duration a) => table[(a.inMilliseconds / 1000).round()] ?? 150;
+
+  for (final rest in [0, 2]) {
+    test('逐个八拍每步 3 遍（休息 $rest 秒）：第二次练时每次跳回都 ≤ 20ms，换步的第一遍也一样', () {
+      final t = tracker();
+      for (var pass = 1; pass <= 2; pass++) {
+        fakeAsync((async) {
+          final s = o3.Sim(
+            async,
+            config: PracticeConfig(
+              countdownType: CountdownType.off,
+              repeatCount: 3,
+              drillMode: DrillMode.each,
+              restSeconds: rest,
+            ),
+          );
+          s.player.latency = ms(120);
+          s.player.seekLatencyFor = (p) => ms(latOf(p));
+          s.engine.startLatency = (k) =>
+              t.estimate(k, a: s.engine.nextStartPoint);
+          s.engine.onStartLatency = (k, d) =>
+              t.record(k, d, a: s.engine.startPoint);
+          s.engine
+            ..setA(sec(8))
+            ..setB(sec(32));
+          s.engine.togglePlay();
+          s.run(sec(rest == 0 ? 110 : 160));
+          if (pass == 1 || rest > 0) return; // 休息后是起播，不是跳回
+          final ones = [
+            for (final (at, n) in s.heard)
+              if (n == 1) at.inMilliseconds,
+          ];
+          final bad = <String>[];
+          for (final (at, to) in s.player.seekCalls) {
+            if (at == Duration.zero || to >= sec(32)) continue; // 开头、练完停下
+            final st = at.inMilliseconds + latOf(to);
+            var best = 99999;
+            for (final o in ones) {
+              if ((o - st).abs() < best.abs()) best = o - st;
+            }
+            if (best.abs() > 20) bad.add('${to.inSeconds}秒:$best');
+          }
+          expect(bad, isEmpty, reason: '偏差超过 20ms 的跳回：$bad');
+        });
+      }
+    });
+  }
+
+  test('A 点微调跨过 0.25 秒取整的边界：这一段没样本时用相邻一格的', () {
+    final m = StartLatencyModel();
+    const o = 'speaker';
+    const v = 'vid';
+    m.record(o, StartKind.seek, 380, video: v, segment: StartLatencyModel.segmentOf(v, sec(8.10)));
+    m.record(o, StartKind.seek, 120, video: 'other', segment: StartLatencyModel.segmentOf('other', sec(3)));
+    final moved = StartLatencyModel.segmentOf(v, sec(8.15));
+    expect(moved, isNot(StartLatencyModel.segmentOf(v, sec(8.10))));
+    expect(m.estimateMs(o, StartKind.seek, video: v, segment: moved), 380);
+    // 差两格（0.5 秒）以上就不算同一段，退到这个视频的。
+    m.record(o, StartKind.seek, 200, video: v, segment: StartLatencyModel.segmentOf(v, sec(20)));
+    final far = StartLatencyModel.segmentOf(v, sec(9));
+    expect(m.estimateMs(o, StartKind.seek, video: v, segment: far), 290); // 这个视频的中位数
   });
 }

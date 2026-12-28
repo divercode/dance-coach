@@ -242,6 +242,13 @@ class PracticeEngine extends ChangeNotifier {
   /// 每遍实际开始播放的位置（A 点减去提前量）。
   Duration get startPoint => _startPointFor(_stepIndex);
 
+  /// 到 B 点以后要跳去的起点：分解练习换到下一步时是下一步的起点，否则是这一步的。
+  /// 跳回延迟按这一段取（BUG-03 2.2）：提前发跳转命令、排第一拍用的都是要跳去的那一段的延迟。
+  Duration get nextStartPoint {
+    final n = _peekLoopEnd();
+    return n != null && n.restart ? n.from : startPoint;
+  }
+
   /// 分解练习第 [step] 步（不在分解练习时就是 A 点）每遍开始播放的位置。
   Duration _startPointFor(int step) {
     var a = effectiveA;

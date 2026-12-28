@@ -50,6 +50,9 @@ class FakePlayer implements PlayerPort {
   /// 跳转后过这么久才接着走（OPT-05：跳回和起播的延迟可能不同）；不设时和 [latency] 一样。
   Duration? seekLatency;
 
+  /// 按跳去的位置给跳回延迟（BUG-03：每一段离前一个关键帧远近不同）；给了时优先用它。
+  Duration Function(Duration target)? seekLatencyFor;
+
   /// 每次发播放命令的时刻（OPT-05：看视频是不是提前起播）。
   final List<Duration> playCalls = [];
 
@@ -83,7 +86,7 @@ class FakePlayer implements PlayerPort {
     _old = pos;
     _staleUntil = clock() + staleFor;
     pos = p;
-    _moveAt = clock() + (seekLatency ?? latency);
+    _moveAt = clock() + (seekLatencyFor?.call(p) ?? seekLatency ?? latency);
   }
 
   @override

@@ -138,7 +138,8 @@ class StartLatencyModel {
   static String _segmentKey(String output, String segment) =>
       '$output:seek@s:$segment';
 
-  /// 一段的标识：视频 + A 点按 0.25 秒取整（A 点微调几十毫秒不算新的一段）。
+  /// 一段的标识：视频 + A 点按 0.25 秒取整（A 点微调几十毫秒不算新的一段；跨过取整边界时，
+  /// 估计值先找相邻一格的样本，见 [_segmentMedian]）。
   static String segmentOf(String video, Duration a) =>
       '$video#${(a.inMilliseconds / 250).round()}';
 
@@ -192,9 +193,7 @@ class StartLatencyModel {
     String? segment,
   }) {
     if (kind == StartKind.seek) {
-      return (segment != null
-              ? _median(_samples[_segmentKey(output, segment)])
-              : null) ??
+      return (segment != null ? _segmentMedian(output, segment) : null) ??
           (video != null
               ? _median(_samples[_videoKey(output, video)])
               : null) ??
@@ -203,6 +202,21 @@ class StartLatencyModel {
           defaultMs;
     }
     return _median(_samples[_key(output, kind)]) ?? defaultMs;
+  }
+
+  /// 这一段的中位数；这一段没有样本时用相邻一格（A 点差 0.25 秒左右，取整跨过边界的微调）的。
+  int? _segmentMedian(String output, String segment) {
+    final own = _median(_samples[_segmentKey(output, segment)]);
+    if (own != null) return own;
+    final i = segment.lastIndexOf('#');
+    final bucket = i < 0 ? null : int.tryParse(segment.substring(i + 1));
+    if (bucket == null) return null;
+    final video = segment.substring(0, i);
+    for (final b in [bucket - 1, bucket + 1]) {
+      final m = _median(_samples[_segmentKey(output, '$video#$b')]);
+      if (m != null) return m;
+    }
+    return null;
   }
 
   /// 记一次实测。负数（测量误差）当作 0；超过 [maxMs] 的不计入。跳回同时记进这一段、这个视频、

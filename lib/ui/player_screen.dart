@@ -491,7 +491,9 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 起播延迟补偿（OPT-05）：按当前输出方式的估计值补偿，每次起播量一次记下来。
       // 跳回延迟按"视频 + A 点"记（BUG-03 2.2）。
       _latency.video = key;
-      engine.startLatency = (k) => _latency.estimate(k, a: engine.startPoint);
+      // 估计值按要跳去的那一段取（分解练习换步时是下一步），实测记进刚跳到的这一段。
+      engine.startLatency = (k) =>
+          _latency.estimate(k, a: engine.nextStartPoint);
       engine.onStartLatency = (k, d) =>
           _latency.record(k, d, a: engine.startPoint);
       if (saved != null) {
