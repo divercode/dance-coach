@@ -30,13 +30,25 @@ RecordPage _recordPage({double speed = 1, Duration b = _b, Duration a = _a}) =>
 
 /// 打开录制页，点"开始"，走完倒计时，进入录制。
 Future<void> _startRecording(WidgetTester tester) async {
+  await _tapStart(tester);
+  // OPT-10：先录上再数拍，数完原视频走起来才进入录制；等到显示"录制中"（原来是固定走 3 秒）。
+  for (var i = 0; i < 1000; i++) {
+    if (find.textContaining('录制中').evaluate().isNotEmpty) return;
+    await tester.pump(const Duration(milliseconds: 20));
+  }
+  fail('20 秒还没进入录制');
+}
+
+/// 等准备好（OPT-10：准备时引擎要跳到起播点、查位置，查位置慢时 0.1 秒还没好），点"开始"。
+/// 点完摄像头先开始录（"正在打开录像…"），录上以后才数拍。
+Future<void> _tapStart(WidgetTester tester) async {
   await tester.pump();
-  await tester.pump(const Duration(milliseconds: 100));
+  for (var i = 0; i < 500; i++) {
+    if (find.text('开始').evaluate().isNotEmpty) break;
+    await tester.pump(const Duration(milliseconds: 20));
+  }
   expect(find.text('开始'), findsOneWidget);
   await tester.tap(find.text('开始'));
-  for (var i = 0; i < 3; i++) {
-    await tester.pump(const Duration(seconds: 1));
-  }
 }
 
 /// 一直往前走，直到 [done]（最多 [limit]）。
@@ -501,8 +513,10 @@ void main() {
       f.camera.firstFrameDelay = const Duration(milliseconds: 800);
       f.camera.returnDelay = const Duration(milliseconds: 400);
       await tester.pumpWidget(_app(_recordPage()));
-      await _startRecording(tester);
-      // 倒计时完了，摄像头还在启动，按钮还是"取消"。
+      // OPT-10：先录上再数拍，摄像头启动就在点"开始"之后（原来在倒计时完了以后）。
+      await _tapStart(tester);
+      await tester.pump(const Duration(milliseconds: 300));
+      // 摄像头还在启动，按钮是"取消"。
       expect(find.text('取消'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await _frames(tester);
@@ -734,15 +748,19 @@ void main() {
       final f = installFakes(tester);
       f.camera.firstFrameDelay = const Duration(milliseconds: 800);
       await tester.pumpWidget(_app(_recordPage()));
-      await _startRecording(tester);
+      // OPT-10：摄像头启动就在点"开始"之后。
+      await _tapStart(tester);
+      await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.text('取消'));
       await tester.pump();
       await tester.tap(find.text('开始'));
       await tester.pump(const Duration(milliseconds: 1500));
-      // 新的一次还在倒计时，旧的那次启动回来后被停掉了。
+      // 新的一次还在倒计时，旧的那次启动回来后被停掉了。OPT-10：先录上再数拍，新的一次
+      // 数拍时摄像头本来就在录；改成查旧的那条停掉、删掉了（原来查"摄像头没在录"）。
       expect(find.text('取消'), findsOneWidget);
       expect(find.textContaining('录制中'), findsNothing);
-      expect(f.camera.recording, isFalse);
+      expect(f.camera.stops, 1);
+      expect(File(f.camera.files.first).existsSync(), isFalse);
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
       expect(find.textContaining('中途停过'), findsNothing);
       await tester.pumpWidget(const SizedBox());
@@ -752,7 +770,9 @@ void main() {
       final f = installFakes(tester);
       f.camera.firstFrameDelay = const Duration(milliseconds: 600);
       await tester.pumpWidget(_app(_recordPage()));
-      await _startRecording(tester);
+      // OPT-10：摄像头启动就在点"开始"之后。
+      await _tapStart(tester);
+      await tester.pump(const Duration(milliseconds: 300));
       await _lifecycle(tester, [AppLifecycleState.inactive]);
       await tester.pump(const Duration(milliseconds: 100));
       await _lifecycle(tester, [AppLifecycleState.resumed]);
@@ -796,6 +816,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('取消'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
+      // OPT-10：点"开始"摄像头就开始录了，等它的启动、停录、释放做完。
+      await tester.pump(const Duration(seconds: 2));
     });
 
     testWidgets('第 6 条：查位置的回包慢 0.15 秒，不会把好好的录像截掉', (tester) async {

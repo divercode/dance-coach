@@ -6,6 +6,7 @@ import 'dart:io';
 
 import 'package:camera_platform_interface/camera_platform_interface.dart';
 import 'package:clock/clock.dart';
+import 'package:dance_coach/beat/start_latency.dart';
 import 'package:dance_coach/compare/record_page.dart';
 import 'package:dance_coach/tick_sound.dart';
 import 'package:flutter/services.dart';
@@ -559,15 +560,20 @@ class FakeNative {
   }
 }
 
-/// 不出声的倒计时音效（不碰 audioplayers）。
+/// 不出声的倒计时音效（不碰 audioplayers），每一声记下时刻（OPT-10：滴答声要会记录）。
 class SilentTick extends TickSound {
   @override
   Future<void> init() async {}
   @override
-  void tick({required bool last}) {}
+  void tick({required bool last}) =>
+      fakeTicks.add((at: _tickClock?.now() ?? DateTime.now(), last: last));
   @override
   Future<void> dispose() async {}
 }
+
+/// [SilentTick] 记下的每一声：什么时候、是不是最后一下。[installFakes] 时清空。
+final List<({DateTime at, bool last})> fakeTicks = [];
+Clock? _tickClock;
 
 /// 装好假摄像头、假播放器、假通道，返回它们。
 ({FakeCamera camera, FakeVideo video, FakeNative native}) installFakes(
@@ -583,7 +589,12 @@ class SilentTick extends TickSound {
   SharedPreferences.setMockInitialValues({});
   recordStopwatch = () => clock.stopwatch();
   recordTickSound = SilentTick.new;
+  fakeTicks.clear();
+  _tickClock = clock;
   resetRecordReleaseChain();
+  // 录制页、练习页的起播延迟样本都从空的开始（OPT-10：录制页自己记一份）。
+  resetRecordStartLatency();
+  StartLatencyTracker.instance.load(StartLatencyModel());
   fakeFileDurations.clear();
   return (camera: camera, video: video, native: native);
 }

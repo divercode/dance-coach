@@ -2111,6 +2111,9 @@ class _PlayerScreenState extends State<PlayerScreen>
           mirrored: _mirrored,
           config: engine.config,
           bpm: engine.bpm,
+          // OPT-10：有网格才按拍数；滴答声按这种输出方式的声音提前量提前发。
+          grid: _beat.grid,
+          soundLeadMs: _leadMs,
         ),
       ),
     );

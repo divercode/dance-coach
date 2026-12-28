@@ -9,7 +9,8 @@ import 'support/fake_media.dart';
 
 const _a = Duration(seconds: 10);
 
-Future<(Map<Object?, Object?>?, String)> _take(
+/// 返回合成参数、页面上怎么说的、录像里原视频经过 A 点的真实时刻（毫秒，从录像第 0 帧算）。
+Future<(Map<Object?, Object?>?, String, int?)> _take(
   WidgetTester tester,
   double speed,
   void Function(FakeVideo v) setup,
@@ -33,6 +34,8 @@ Future<(Map<Object?, Object?>?, String)> _take(
   );
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 100));
+  // 录制页的原视频（对比页会再开一个，要在那之前拿到）。
+  final src = f.video.source!;
   await tester.tap(find.text('开始'));
   for (var i = 0; i < 3; i++) {
     await tester.pump(const Duration(seconds: 1));
@@ -47,9 +50,16 @@ Future<(Map<Object?, Object?>?, String)> _take(
   final voided = find.textContaining('作废').evaluate().isNotEmpty;
   await tester.pump(const Duration(milliseconds: 300));
   final said = find.textContaining('中途停过').evaluate().isNotEmpty;
+  // OPT-10：先录上再数拍，录像开头多出数拍的几秒，不再是固定的 87～153ms；和真实的比
+  // （起播点就是 A，原视频真正走起来的时刻就是经过 A 点的时刻）。
+  final started = src.startedAt;
+  final frame0 = f.camera.frame0;
   return (
     f.native.exports.isEmpty ? null : f.native.exports.first,
     voided ? '作废' : (said ? '说中途停过' : '没提示'),
+    started == null || frame0 == null
+        ? null
+        : started.difference(frame0).inMilliseconds,
   );
 }
 
@@ -59,7 +69,7 @@ void main() {
       testWidgets('R8 $speed× 开播头 0.25 秒报的是 ${lag}ms 前的位置：照常录到 B 点、对准', (
         tester,
       ) async {
-        final (e, said) = await _take(tester, speed, (v) {
+        final (e, said, truth) = await _take(tester, speed, (v) {
           v.startLag = Duration(milliseconds: lag);
           v.startLagFor = const Duration(milliseconds: 250);
         });
@@ -68,7 +78,10 @@ void main() {
           'R8 $speed×/旧 $lag：录到 ${e?['sourceEndMs']}，$said，录像从 ${e?['recordingStartMs']} 开始',
         );
         expect(e?['sourceEndMs'] as int? ?? 0, greaterThan(15800));
-        expect(e?['recordingStartMs'], inInclusiveRange(87, 153));
+        expect(
+          ((e?['recordingStartMs'] as int? ?? -9999) - truth!).abs(),
+          lessThanOrEqualTo(33),
+        );
         await tester.pumpWidget(const SizedBox());
       });
     }
@@ -77,7 +90,7 @@ void main() {
         testWidgets(
           'R8b $speed× 查到开播的那一次要 ${slow}ms 才回来（${late ? '回来前' : '一发出'}取的位置）：照常录到 B 点、对准',
           (tester) async {
-            final (e, said) = await _take(tester, speed, (v) {
+            final (e, said, truth) = await _take(tester, speed, (v) {
               v.slowAt = Duration(microseconds: (15100 / speed).round());
               v.slowFor = Duration(milliseconds: slow);
               v.slowLate = late;
@@ -87,7 +100,10 @@ void main() {
               'R8b $speed×/慢 $slow ${late ? '后取' : '先取'}：录到 ${e?['sourceEndMs']}，$said，录像从 ${e?['recordingStartMs']} 开始',
             );
             expect(e?['sourceEndMs'] as int? ?? 0, greaterThan(15800));
-            expect(e?['recordingStartMs'], inInclusiveRange(87, 153));
+            expect(
+              ((e?['recordingStartMs'] as int? ?? -9999) - truth!).abs(),
+              lessThanOrEqualTo(33),
+            );
             await tester.pumpWidget(const SizedBox());
           },
         );
@@ -97,7 +113,7 @@ void main() {
   // 头 1 秒里真停，还是要查得出来。
   for (final at in [200, 500, 900, 1500]) {
     testWidgets('R8c 开播 ${at}ms 后真停 300ms：不能当成开播估错', (tester) async {
-      final (e, said) = await _take(tester, 1, (v) {
+      final (e, said, truth) = await _take(tester, 1, (v) {
         v.stallAt = _a + Duration(milliseconds: at);
         v.stallFor = const Duration(milliseconds: 300);
       });
