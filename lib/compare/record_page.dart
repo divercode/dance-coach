@@ -163,6 +163,14 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
   /// "开始录制"返回的时刻（[_session] 上的时间），录完按跟到最后的基准重算旧算法的提前量。
   Duration _returnedAt = Duration.zero;
 
+  /// 上一次查到的位置；从什么时候起（[_session] 上的时间）位置没再动过、停在哪。
+  Duration? _lastPos;
+  Duration? _frozenSince;
+  Duration? _frozenAt;
+
+  /// 位置一直不动超过这么久才算停住（短一点的多半是播放器忙、没更新位置）。
+  static const Duration frozenLimit = Duration(milliseconds: 500);
+
   /// 基准每秒最多跟多少秒。
   static const double trackRate = 0.15;
 
@@ -232,7 +240,13 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     _watch?.cancel();
     // 没录完就离开：先等"开始录制"返回，再停掉、删掉、释放（放在离开时占好的位置上，
     // 没占过就排进释放链）。
-    _release(_camera, _video, _cameraBusy, slot: _slot);
+    _release(
+      _camera,
+      _video,
+      // 换成 Future<void>：Future<List<void>> 上调 timeout(onTimeout: () {}) 会类型出错。
+      Future.wait([_cameraBusy, _prepareTask]).then((_) {}),
+      slot: _slot,
+    );
     _camera = null;
     _video = null;
     _sound.dispose();
@@ -240,13 +254,25 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
     super.dispose();
   }
 
-  Future<void> _prepare() async {
+  /// 这一页最近一次准备（做完时，它过期没交出去的摄像头、播放器也已经放掉了）。
+  Future<void> _prepareTask = Future<void>.value();
+
+  Future<void> _prepare() {
+    final previous = _prepareTask;
+    final task = _prepareOnce(previous);
+    _prepareTask = task.catchError((Object _) {});
+    return task;
+  }
+
+  Future<void> _prepareOnce(Future<void> previous) async {
     final serial = ++_prepareSerial;
     CameraController? camera;
     VideoPlayerController? video;
     // 准备过程中离开、切走、又开始了一次新的准备：建好的都放掉。
     bool stale() => !mounted || _suspended || serial != _prepareSerial;
     try {
+      // 这一页上一次准备收完尾（例如切走又很快切回来），再开始。
+      await previous;
       // 上一次（可能是上一个页面）的摄像头放完了再建新的，不然新的会被一起关掉。
       await _releaseChain;
       if (stale()) return;
@@ -306,8 +332,11 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
         debugPrint('DanceCoach record prepare failed: $e');
       }
     } finally {
-      // 没交给页面的（过期了或出错了）都放掉。
-      _release(camera, video, null);
+      // 没交给页面的（过期了或出错了）当场放掉、放完这次准备才算做完：离开时占的位置要等
+      // 这一步（第三轮验收：摄像头还没打开完就按返回、马上再进，新的会被它晚到的释放关掉）。
+      if (camera != null || video != null) {
+        await _releaseNow(camera, video, null);
+      }
     }
   }
 
@@ -420,6 +449,9 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       _lastGood = from;
       _track = Duration.zero;
       _lastAsked = null;
+      _lastPos = null;
+      _frozenSince = null;
+      _frozenAt = null;
       _returnedAt = returnedAt;
       setState(() => _stage = _Stage.recording);
       await video.play();
@@ -471,28 +503,45 @@ class _RecordPageState extends State<RecordPage> with WidgetsBindingObserver {
       if (!mounted || _stage != _Stage.recording) return;
       // 正常放完（B 点就是结尾）不算中途停住（验收第 8 条）。
       if (_reachedEnd(video, pos)) return;
-      final expected = from + _scale(asked - startedAt, widget.speed);
-      final raw = _scale(pos - expected, 1 / widget.speed);
-      // 基准慢慢跟着走（每秒最多 [trackRate] 秒），比的是偏离基准多少。
       final last = _lastAsked;
       _lastAsked = asked;
-      if (last != null) {
-        final step = _scale(asked - last, trackRate);
-        final d = raw - _track;
-        _track += d > step ? step : (d < -step ? -step : d);
+      final playing = video.value.isPlaying;
+      // 位置和上次查到的一样：手机忙时播放器会有 0.15～0.2 秒不更新位置、过后一下补齐，
+      // 声音画面其实没停（第三轮验收）。先不下结论，基准也不跟，等它再动了再比；一直不动
+      // 超过 [frozenLimit] 才算停住。
+      if (playing && pos == _lastPos) {
+        final since = _frozenSince ??= last ?? asked;
+        _frozenAt ??= pos;
+        if (asked - since > frozenLimit) {
+          await _stopAtStall(pos < from ? from : pos, from);
+        }
+        return;
       }
+      _lastPos = pos;
+      _frozenSince = null;
+      final expected = from + _scale(asked - startedAt, widget.speed);
+      final raw = _scale(pos - expected, 1 / widget.speed);
       final off = raw - _track;
       final behind = off < -stallLimit;
       // 超前也算（例如原视频自己往前跳了），验收第 7 条。
       final ahead = off > stallLimit + _queryAllowance(session, asked);
-      if (!behind && !ahead && video.value.isPlaying) {
+      if (!behind && !ahead && playing) {
+        // 正常：基准慢慢跟着走（每秒最多 [trackRate] 秒）。不正常时不跟，免得真停一次
+        // 把对齐带偏（第三轮验收）。
+        if (last != null) {
+          final step = _scale(asked - last, trackRate);
+          final d = raw - _track;
+          _track += d > step ? step : (d < -step ? -step : d);
+        }
         _offCount = 0;
         _lastGood = pos;
+        _frozenAt = null;
         return;
       }
       if (++_offCount < offLimit) return;
-      // 落后（停住）：停在的位置就是最后一个好的画面；超前（跳走）：截到上一次正常的位置。
-      final cut = behind ? pos : (_lastGood ?? from);
+      // 落后（停住）：截到停住的地方（停过时就是不动的那个位置）；超前（跳走）：截到
+      // 上一次正常的位置。
+      final cut = behind ? (_frozenAt ?? pos) : (_lastGood ?? from);
       await _stopAtStall(cut < from ? from : cut, from);
     } finally {
       _checkingStall = false;

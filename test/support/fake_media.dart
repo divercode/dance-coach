@@ -31,6 +31,7 @@ class FakeCamera extends CameraPlatform {
 
   /// 打开摄像头时报错（真机上见过 IllegalStateException）。
   bool failInit = false;
+  Duration initDelay = Duration.zero;
 
   /// 释放要多久（真插件关摄像头要一会儿）。
   Duration disposeDelay = Duration.zero;
@@ -109,6 +110,7 @@ class FakeCamera extends CameraPlatform {
         'java.lang.IllegalStateException: surfaceProducerHandlesCropAndRotation() cannot be called',
       );
     }
+    if (initDelay > Duration.zero) await Future<void>.delayed(initDelay);
     scheduleMicrotask(
       () => _init.add(
         CameraInitializedEvent(
@@ -200,6 +202,12 @@ class FakeVideo extends VideoPlayerPlatform {
   /// 慢慢改过来（MAX_POSITION_SMOOTHING_SPEED_CHANGE_PERCENT = 10，第二轮验收）。
   Duration correction = Duration.zero;
 
+  /// 播放器忙：开播 [staleFrom] 之后的 [staleFor] 里，报的位置一直是老的，过后一下补齐；
+  /// 声音和画面其实没停（模拟器上实测，第三轮验收）。
+  Duration? staleFrom;
+  Duration staleFor = Duration.zero;
+  Duration? _stale;
+
   /// 查位置的回包要多久（验收第 6 条）。
   Duration positionDelay = Duration.zero;
 
@@ -288,6 +296,13 @@ class FakeVideo extends VideoPlayerPlatform {
         if (left > 0) {
           pos += Duration(microseconds: correction.isNegative ? -left : left);
         }
+      }
+    }
+    final sf = staleFrom;
+    if (!p.isRecording && p.playing && at != null && sf != null) {
+      final run = clock.now().difference(at);
+      if (run >= sf && run < sf + staleFor) {
+        pos = _stale ??= pos;
       }
     }
     if (positionDelay > Duration.zero) {
