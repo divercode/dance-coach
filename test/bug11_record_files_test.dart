@@ -202,6 +202,25 @@ void main() {
           ..createSync(recursive: true)
           ..writeAsStringSync('x');
       }
+      // 从旧包升级上来的：缓存里以前的录像、对比视频也删；别的不动。
+      final cache = Directory.systemTemp.createTempSync('bug11_cache_');
+      addTearDown(() => cache.deleteSync(recursive: true));
+      final oldCache = RecordFiles.cacheBase;
+      RecordFiles.cacheBase = () async => cache;
+      addTearDown(() => RecordFiles.cacheBase = oldCache);
+      final oldOnes = [
+        File('${cache.path}/REC1234.mp4'),
+        File('${cache.path}/compare_99.mp4'),
+      ];
+      final cacheKeep = [
+        File('${cache.path}/tick_low.wav'),
+        File('${cache.path}/image_picker_123.mp4'),
+      ];
+      for (final x in [...oldOnes, ...cacheKeep]) {
+        x.writeAsStringSync('x');
+      }
+      files.addAll(oldOnes);
+      keep.addAll(cacheKeep);
       await RecordFiles.clearLeftovers();
       for (final x in files) {
         expect(x.existsSync(), isFalse, reason: x.path);

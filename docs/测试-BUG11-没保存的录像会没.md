@@ -89,3 +89,5 @@
 去掉"换目录"（`recordingsDir` 改回缓存目录）：UT-01、UT-02 失败。
 
 没测：模拟器、真机；真的 CameraX 写到指定路径（插件的代码读过，`startVideoCapturing` 认 `videoOutputPath`）。
+
+UT-04 补了：缓存里以前的 `REC1234.mp4`、`compare_99.mp4` 删了，`tick_low.wav`、相册选择器的拷贝不动。录像不开麦克风是安卓端的改动，没有单元测试，产品经理在模拟器上验过（录像只有画面轨，自动校准照常用麦克风）。

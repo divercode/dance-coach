@@ -28,6 +28,17 @@ private const val TAG = "DanceCoach"
 private const val REQ_MIC = 7305
 
 class MainActivity : FlutterActivity() {
+    // 录像不要声音：摄像头插件不管 enableAudio，只要查到有麦克风权限就会开麦克风（录像里多一条
+    // 没声音的音轨，手机亮麦克风的绿点），这里让它查不到。插件查权限走
+    // ContextCompat.checkSelfPermission(activity, …)，最后落到这个方法。自动校准自己用的是
+    // checkSelfPermission，不受影响（产品经理在安卓 16 模拟器上试过）。
+    override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
+        if (permission == Manifest.permission.RECORD_AUDIO) {
+            PackageManager.PERMISSION_DENIED
+        } else {
+            super.checkPermission(permission, pid, uid)
+        }
+
     private fun appInfo(): Map<String, Any?> {
         val info = try {
             if (Build.VERSION.SDK_INT >= 33) {

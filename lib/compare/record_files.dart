@@ -80,7 +80,29 @@ class RecordFiles {
         }
       } catch (_) {}
     }
+    // 从旧包升级上来的：缓存里还留着以前的录像、对比视频，新版不会再碰它们，这里删一次。
+    // 只删这两种名字的，缓存里的滴答声、校准视频、相册选择器的拷贝不动。
+    try {
+      final cache = await cacheBase();
+      for (final f in cache.listSync()) {
+        final name = f.uri.pathSegments.lastWhere(
+          (s) => s.isNotEmpty,
+          orElse: () => '',
+        );
+        if (f is File &&
+            name.endsWith('.mp4') &&
+            (name.startsWith('REC') || name.startsWith('compare_'))) {
+          try {
+            f.deleteSync();
+          } catch (_) {}
+        }
+      }
+    } catch (_) {}
   }
+
+  /// 测试用：换成临时目录。
+  @visibleForTesting
+  static Future<Directory> Function() cacheBase = getTemporaryDirectory;
 }
 
 /// 只在"开始录制"时补上录像路径（[RecordFiles.nextRecordingPath]），别的都照插件原样
