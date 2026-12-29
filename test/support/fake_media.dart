@@ -48,6 +48,13 @@ class FakeCamera extends CameraPlatform {
   /// 停录后收尾（写完文件）要多久才返回。
   Duration stopDelay = Duration.zero;
 
+  /// 停录报错（OPT-10 2.5）。
+  bool stopFails = false;
+
+  /// 同一条录像被叫停了两次的次数（第二次永远不返回）。
+  int doubleStops = 0;
+  int _stoppedRecording = -1;
+
   /// 录像的第 0 帧、停录的时刻。
   DateTime? frame0;
   DateTime? stoppedAt;
@@ -175,6 +182,17 @@ class FakeCamera extends CameraPlatform {
   @override
   Future<XFile> stopVideoRecording(int cameraId) async {
     stops++;
+    // 和 android_camera_camerax 一样：一条录像只有一个结束事件，同一条停第二次的那次永远等不到
+    // （OPT-10 第四批验收第 1 条）。
+    if (_stoppedRecording == starts) {
+      doubleStops++;
+      await Completer<void>().future;
+    }
+    _stoppedRecording = starts;
+    if (stopFails) {
+      recording = false;
+      throw PlatformException(code: 'stop', message: '停录失败');
+    }
     final stop = clock.now();
     stoppedAt = stop;
     recording = false;
@@ -259,6 +277,17 @@ class FakeVideo extends VideoPlayerPlatform {
   /// 最近一个打开的原视频（不是录像文件）。
   FakePlayer? get source =>
       _players.values.where((p) => !p.isRecording).lastOrNull;
+
+  /// 原视频的播放器报错（解码器被系统收走，OPT-10 第四批验收第 4、5 条）：从事件流报错，
+  /// `VideoPlayerController.value.hasError` 变成 true，之后不再走。
+  void failSource() {
+    final p = source!;
+    p.pause();
+    p.events?.addError(PlatformException(code: 'decoder', message: '解码器没了'));
+  }
+
+  /// 播放器放掉了几个（OPT-10 2.5：建了一半的原视频播放器也要放掉）。
+  int disposedPlayers = 0;
 
   @override
   Future<void> init() async {}
@@ -387,7 +416,7 @@ class FakeVideo extends VideoPlayerPlatform {
 
   @override
   Future<void> dispose(int playerId) async {
-    _players.remove(playerId);
+    if (_players.remove(playerId) != null) disposedPlayers++;
   }
 
   @override

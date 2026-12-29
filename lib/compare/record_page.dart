@@ -247,14 +247,28 @@ Future<XFile> _stopOnce(CameraController camera) =>
 bool _stopPending(CameraController camera) =>
     camera.value.isRecordingVideo || _stops[camera] != null;
 
-/// 等停录最多 [recordStopTimeout]；没等到的，晚到的文件到了就删掉（不留在缓存里）。
+/// 这台摄像头这一条的停录已经等满过一次、放弃了（释放时不再等第二轮）。
+final Expando<bool> _stopGaveUp = Expando<bool>('stopGaveUp');
+
+/// 已经等满过一次的停录，释放时最多再等这么久（晚到的文件趁摄像头还没关掉收下来删掉）。
+/// 新的一页等释放链是 10 秒，这里不能再等 10 秒，不然两边同时到点。
+const Duration _stuckStopExtraWait = Duration(seconds: 5);
+
+/// 等停录最多 [recordStopTimeout]（已经等满过一次的再等 [_stuckStopExtraWait]）；没等到的，
+/// 晚到的文件到了就删掉（不留在缓存里）。
 Future<XFile> _stopWithin(CameraController camera) {
   final stop = _stopOnce(camera);
+  final limit = _stopGaveUp[camera] == true
+      ? _stuckStopExtraWait
+      : recordStopTimeout;
   return stop.timeout(
-    recordStopTimeout,
+    limit,
     onTimeout: () {
-      stop.then((f) => deleteRecording(f.path), onError: (Object _) {});
-      throw TimeoutException('stopVideoRecording', recordStopTimeout);
+      if (_stopGaveUp[camera] != true) {
+        _stopGaveUp[camera] = true;
+        stop.then((f) => deleteRecording(f.path), onError: (Object _) {});
+      }
+      throw TimeoutException('stopVideoRecording', limit);
     },
   );
 }
@@ -1121,6 +1135,7 @@ class _RecordPageState extends State<RecordPage>
       _log.cameraStart = _clock.elapsed;
       _sourceStartedAt = null;
       _stops[camera] = null; // 新的一条录像，还没叫停过
+      _stopGaveUp[camera] = null;
       final starting = camera.startVideoRecording();
       _cameraBusy = starting.catchError((Object _) {});
       await starting;

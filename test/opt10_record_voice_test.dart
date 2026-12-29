@@ -150,6 +150,58 @@ void main() {
     await finishUp(tester);
   });
 
+  // 第四批验收"补测试"：报数开着时"八"到第一拍正好一拍，没有用例量过。A = 12 秒在拍子上，
+  // 原视频真正走起来的时刻就是第一拍；字的听感起点都是 0，听到的时刻 = 发声时刻 + 提前量。
+  for (final lead in [0, 200]) {
+    testWidgets('UT-01 报数开、提前量 ${lead}ms："八"到第一拍正好一拍（±30ms）', (tester) async {
+      final f = installFakes(tester, walkInSec: 5);
+      seedRecordLatency(120);
+      final click = await loadedClick(tester);
+      await tester.pumpWidget(
+        page(
+          click: click,
+          metronome: metro(lead: lead),
+        ),
+      );
+      await tapStart(tester);
+      final src = f.video.source!;
+      await pumpUntil(tester, () => src.startedAt != null);
+      final eight = f.native.clickPlays[3];
+      expect(_number[eight.sound], 8);
+      final heard = eight.at.add(ms(lead));
+      final gap = src.startedAt!.difference(heard).inMilliseconds;
+      expect((gap - 500).abs(), lessThanOrEqualTo(30), reason: '$gap');
+      await finishUp(tester);
+    });
+  }
+
+  testWidgets('UT-01 报数开，走位时连上蓝牙（提前量 0 → 300ms）："八"到第一拍还是一拍', (tester) async {
+    final f = installFakes(tester, walkInSec: 5);
+    seedRecordLatency(120);
+    final click = await loadedClick(tester);
+    const settings = MetronomeSettings(
+      enabled: true,
+      promptedOutputs: {'speaker', 'bluetooth'},
+      soundLeadMs: 0,
+      outputLeads: {'pool:bluetooth': 300, 'track:bluetooth': 300},
+    );
+    StartLatencyTracker.instance.setOutput(AudioOutput.speaker);
+    addTearDown(
+      () => StartLatencyTracker.instance.setOutput(AudioOutput.speaker),
+    );
+    await tester.pumpWidget(page(click: click, metronome: settings));
+    await tapStart(tester);
+    await tester.pump(sec(2));
+    StartLatencyTracker.instance.setOutput(AudioOutput.bluetooth);
+    final src = f.video.source!;
+    await pumpUntil(tester, () => src.startedAt != null);
+    final eight = f.native.clickPlays[3];
+    final heard = eight.at.add(ms(300));
+    final gap = src.startedAt!.difference(heard).inMilliseconds;
+    expect((gap - 500).abs(), lessThanOrEqualTo(30), reason: '$gap');
+    await finishUp(tester);
+  });
+
   testWidgets('UT-02 ③ 有网格、按拍、报数关：滴答声，大数字还是真实拍号', (tester) async {
     final f = installFakes(tester);
     seedRecordLatency(120);
@@ -328,8 +380,11 @@ void main() {
       // 再录一条，数拍时取消：关掉。
       await pumpUntil(tester, () => find.text('重录').evaluate().isNotEmpty);
       await retake(tester);
+      // 从这一条开始数（前两条的报数也在 clickPlays 里，原来取消时其实还在"正在打开录像"）。
+      final before = f.native.clickPlays.length;
       await tapStart(tester);
-      await pumpUntil(tester, () => f.native.clickPlays.length >= 2);
+      await pumpUntil(tester, () => f.native.clickPlays.length >= before + 2);
+      expect(find.text('准备'), findsOneWidget, reason: '真的在数拍');
       expect(f.native.clickActives.last, isTrue);
       await tester.tap(find.text('取消'));
       await tester.pump(sec(1));

@@ -86,6 +86,11 @@ void main() {
       await tester.pump(ms(300));
       expect(find.text(interruptedAt2), findsOneWidget);
       expect(find.byKey(const ValueKey('compare-notice')), findsOneWidget);
+      // 改过微调、重新合成完也还在（UT-11）。
+      await tester.tap(find.byTooltip('录像往后挪 0.04 秒'));
+      await tester.pump(sec(1));
+      await pumpUntil(tester, () => f.native.exports.length >= 2);
+      expect(find.text(interruptedAt2), findsOneWidget, reason: '改过微调以后还在');
       for (var i = 0; i < 60; i++) {
         await tester.pump(sec(1));
       }
@@ -160,14 +165,41 @@ void main() {
   });
 
   group('AC-4 走位、打开录像、数拍时被切走：回来写"还没开始录"', () {
-    for (final (name, walk, at) in [('走位', 10, 2000), ('数拍', 0, 1000)]) {
+    // 正在打开录像：摄像头 1.5 秒才录上，第 0.5 秒切走；画面已经动了：播放命令提前发出去、
+    // 原视频已经在走、还没到第一拍（起播估 300ms、实际 100ms，等到它真的走起来再切走）。
+    for (final (name, walk, at) in [
+      ('走位', 10, 2000),
+      ('正在打开录像', 0, 500),
+      ('数拍', 0, 1000),
+      ('画面已经动了', 0, 0),
+    ]) {
       testWidgets('$name时切走再回来', (tester) async {
         final f = installFakes(tester, walkInSec: walk);
-        seedRecordLatency(120);
+        seedRecordLatency(name == '画面已经动了' ? 300 : 120);
+        if (name == '正在打开录像') f.camera.firstFrameDelay = ms(1500);
+        if (name == '画面已经动了') f.video.playLatency = ms(100);
         await tester.pumpWidget(page());
         await tapStart(tester);
-        await tester.pump(ms(at));
-        if (walk == 0) expect(fakeTicks, isNotEmpty, reason: '已经在数拍');
+        if (name == '画面已经动了') {
+          final src = f.video.source!;
+          await pumpUntil(
+            tester,
+            () => src.playing && src.position > sec(10) + ms(20),
+          );
+          await tester.pump();
+        } else {
+          await tester.pump(ms(at));
+        }
+        switch (name) {
+          case '正在打开录像':
+            expect(find.text('正在打开录像…'), findsOneWidget);
+          case '数拍':
+            expect(fakeTicks, isNotEmpty, reason: '已经在数拍');
+          case '画面已经动了':
+            final src = f.video.source!;
+            expect(src.playing && src.position > sec(10), isTrue);
+            expect(find.text('准备'), findsOneWidget, reason: '还在数拍');
+        }
         final binding = tester.binding;
         binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
         binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
@@ -221,6 +253,7 @@ void main() {
       expect(find.text('重试'), findsOneWidget);
       await tester.pump(sec(1));
       expect(f.camera.disposed, greaterThan(0), reason: '建了一半的摄像头放掉了');
+      expect(f.video.disposedPlayers, greaterThan(0), reason: '建了一半的播放器也放掉了');
       f.video.openNever = false;
       await tester.tap(find.text('重试'));
       await tapStart(tester);

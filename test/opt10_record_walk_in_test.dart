@@ -466,7 +466,11 @@ void main() {
 
     testWidgets('走位 10 秒、摄像头一直不返回：剩 3 秒开始录，再过 5 秒提示；换成正常的能录完', (tester) async {
       final f = installFakes(tester, walkInSec: 10);
-      f.camera.hangStart = true;
+      // 真的摄像头关掉要一会儿（第四批验收第 2 条：关掉要 0 毫秒时，释放和新的准备同时到点
+      // 的问题查不出来）。
+      f.camera
+        ..hangStart = true
+        ..disposeDelay = ms(300);
       await tester.pumpWidget(page());
       final t0 = await tapStart(tester);
       await pumpTo(tester, t0, ms(10500));
@@ -477,6 +481,7 @@ void main() {
       f.camera.hangStart = false;
       await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
       expect(find.textContaining('摄像头还没准备好'), findsOneWidget);
+      expect(find.textContaining('摄像头还没关掉'), findsNothing);
       expect(fakeTicks, isEmpty);
       await tapStart(tester);
       await pumpUntil(tester, () => f.native.exports.isNotEmpty);
@@ -487,7 +492,9 @@ void main() {
   group('第三批验收的修改（产品经理验收 2c9081a）', () {
     testWidgets('第 2 条：摄像头 5 秒没录上，当场写"正在重新打开"；这时按返回再进来，不再白等一轮', (tester) async {
       final f = installFakes(tester, walkInSec: 0);
-      f.camera.hangStart = true;
+      f.camera
+        ..hangStart = true
+        ..disposeDelay = ms(300);
       final nav = GlobalKey<NavigatorState>();
       await tester.pumpWidget(
         MaterialApp(navigatorKey: nav, home: const Text('练习页')),
