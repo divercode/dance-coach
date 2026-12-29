@@ -235,8 +235,9 @@ class _RecordPageState extends State<RecordPage>
   /// 大数字上现在显示的。
   String _shownCount = '';
 
-  /// 走位时间（秒，2.3），会记住；读到存档之前先用默认的 10 秒。
+  /// 走位时间（秒，2.3），会记住。读到存档以后才算准备好（才能点"开始"）。
   int _walkInSec = 10;
+  Future<void> _walkInLoad = Future<void>.value();
 
   /// 走位走完的时刻（[_clock] 上的时间）。
   Duration _walkEnd = Duration.zero;
@@ -391,8 +392,8 @@ class _RecordPageState extends State<RecordPage>
     _sound.init();
     WidgetsBinding.instance.addObserver(this);
     _loadRecordLatency();
-    Store.loadRecordWalkIn().then((s) {
-      if (mounted) setState(() => _walkInSec = s);
+    _walkInLoad = Store.loadRecordWalkIn().then((s) {
+      if (mounted) _walkInSec = s;
     }, onError: (Object _) {});
     _prepare();
   }
@@ -481,6 +482,8 @@ class _RecordPageState extends State<RecordPage>
         bpm: widget.bpm,
         grid: widget.grid,
       );
+      if (stale()) return;
+      await _walkInLoad;
       if (stale()) return;
       _frontCamera = front.lensDirection == CameraLensDirection.front;
       final c = camera, v = video, e = engine;
@@ -1560,22 +1563,26 @@ class _RecordPageState extends State<RecordPage>
                 color: Colors.black.withValues(alpha: 0.6),
                 borderRadius: BorderRadius.circular(12),
               ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text('走位', style: TextStyle(color: Colors.white)),
-                  const SizedBox(width: 8),
-                  for (final s in const [0, 5, 10, 20])
-                    Padding(
-                      padding: const EdgeInsets.only(left: 4),
-                      child: ChoiceChip(
-                        key: ValueKey('record-walk-$s'),
-                        label: Text('$s 秒'),
-                        selected: _walkInSec == s,
-                        onSelected: (_) => _setWalkIn(s),
+              // 小屏放不下时整行缩小一点，不换行。
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const Text('走位', style: TextStyle(color: Colors.white)),
+                    const SizedBox(width: 8),
+                    for (final s in const [0, 5, 10, 20])
+                      Padding(
+                        padding: const EdgeInsets.only(left: 4),
+                        child: ChoiceChip(
+                          key: ValueKey('record-walk-$s'),
+                          label: Text('$s 秒'),
+                          selected: _walkInSec == s,
+                          onSelected: (_) => _setWalkIn(s),
+                        ),
                       ),
-                    ),
-                ],
+                  ],
+                ),
               ),
             ),
           // 录制页的"报数"开关（2.2）：进来时和练习页一样，可以关、也可以开；没有网格时不显示。

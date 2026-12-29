@@ -50,6 +50,12 @@ class FakeCamera extends CameraPlatform {
   DateTime? stoppedAt;
   bool recording = false;
   int starts = 0;
+
+  /// "开始录制"一直不返回（OPT-10 AC-5）。
+  bool hangStart = false;
+
+  /// 最近一次让摄像头开始录的时刻（OPT-10 2.3：走位剩 3 秒时）。
+  DateTime? startCalledAt;
   int stops = 0;
   int disposed = 0;
   final List<String> files = [];
@@ -152,6 +158,8 @@ class FakeCamera extends CameraPlatform {
       throw PlatformException(code: 'closed', message: '摄像头已经关了');
     }
     starts++;
+    startCalledAt = clock.now();
+    if (hangStart) await Completer<void>().future;
     await Future<void>.delayed(firstFrameDelay);
     frame0 = clock.now();
     recording = true;
@@ -614,6 +622,7 @@ Clock? _tickClock;
 ({FakeCamera camera, FakeVideo video, FakeNative native}) installFakes(
   WidgetTester tester, {
   bool frontCamera = true,
+  int? walkInSec = 0,
 }) {
   final clock = tester.binding.clock;
   final camera = FakeCamera(clock, frontCamera: frontCamera);
@@ -623,7 +632,11 @@ Clock? _tickClock;
     ..install(tester);
   CameraPlatform.instance = camera;
   VideoPlayerPlatform.instance = video;
-  SharedPreferences.setMockInitialValues({});
+  // 录制页的走位时间（OPT-10 2.3）：之前的用例都是按点"开始"马上让摄像头录写的，默认 0 秒；
+  // 测走位的传 10 之类，传 null 是没存过（用默认的 10 秒）。
+  SharedPreferences.setMockInitialValues({
+    'recordWalkInSec': ?walkInSec,
+  });
   recordStopwatch = () => clock.stopwatch();
   recordTickSound = SilentTick.new;
   fakeTicks.clear();
