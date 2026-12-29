@@ -82,9 +82,13 @@ class PlayerScreen extends StatefulWidget {
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
 
+/// 练习页的倒计时滴答声（测试里换成会记下每一声的，BUG-10）。
+@visibleForTesting
+TickSound Function() playerTickSound = TickSound.new;
+
 class _PlayerScreenState extends State<PlayerScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  final TickSound _sound = TickSound();
+  final TickSound _sound = playerTickSound();
   final TransformationController _zoom = TransformationController();
 
   /// 画面放大到哪里（FEAT-06 2.3），null 是没放大。只有手指让 [_zoom] 变了才更新它，
@@ -454,12 +458,43 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _onCountTick(PracticeEngine engine, int remaining) {
     if (!engine.config.countdownSound) return;
-    if (engine.countdownByBeats && _metroCountdown) {
+    if (engine.countdownByBeats) {
       // 倒计时一开始就把每一下排好，按听感起点和声音提前量提前发声，和节拍器一样准。
-      if (remaining == engine.countdownTotal) _scheduleCountdown(engine);
+      // 节拍器关着时用滴答声，也按声音提前量提前发（BUG-10 2.2：原来到时刻才响，最后一声
+      // 到第一拍少了提前量那么多）。按秒数的不动。
+      if (remaining == engine.countdownTotal) {
+        if (_metroCountdown) {
+          _scheduleCountdown(engine);
+        } else {
+          _scheduleTicks(engine);
+        }
+      }
       return;
     }
     _sound.tick(last: remaining == 1);
+  }
+
+  /// 按拍倒计时、节拍器关着：每一下的滴答声按声音提前量提前发（BUG-10 2.2）。滴答声一直
+  /// 走标准方式（SoundPool），用那一份提前量。
+  int get _tickLeadMs => _latency.leadFor(_beat.settings, 'pool');
+
+  void _scheduleTicks(PracticeEngine engine) {
+    _cancelCountdown();
+    final lead = Duration(milliseconds: _tickLeadMs);
+    final times = engine.countdownTimes;
+    final now = _clock.elapsed;
+    for (var i = 0; i < times.length; i++) {
+      final last = i == times.length - 1;
+      final delay = times[i] - lead - now;
+      _countTimers.add(
+        Timer(delay.isNegative ? Duration.zero : delay, () {
+          // 中途暂停、取消了：后面的不响。
+          if (_engine?.phase == PracticePhase.countdown) {
+            _sound.tick(last: last);
+          }
+        }),
+      );
+    }
   }
 
   void _scheduleCountdown(PracticeEngine engine) {
@@ -483,10 +518,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
-  /// 按拍倒计时由节拍器念时，字要提前多少（FEAT-05 3.1）：引擎先整体等这么久再开始倒计时。
+  /// 按拍倒计时的声音要提前多少（FEAT-05 3.1、BUG-10 2.2）：引擎先整体等这么久再开始倒计时。
   Duration _countdownLead(PracticeEngine engine) {
-    if (!engine.config.countdownSound || !_metroCountdown) return Duration.zero;
-    final d = Duration(milliseconds: _leadMs) + _click.maxLead;
+    if (!engine.config.countdownSound) return Duration.zero;
+    // 节拍器关着、用滴答声：先整体等滴答声的提前量，第一下也来得及提前（BUG-10 2.2）。
+    // 只有按拍倒计时会问这里（练习页按秒的不等）。
+    final d = _metroCountdown
+        ? Duration(milliseconds: _leadMs) + _click.maxLead
+        : Duration(milliseconds: _tickLeadMs);
     return d.isNegative ? Duration.zero : d;
   }
 
@@ -2093,8 +2132,13 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast('先设好 A、B 点，选出要录的那一段');
       return;
     }
+    // 太短的先说，不停练习（OPT-10 验收第一批修改的第 1 条）。
+    if (engine.effectiveB - engine.effectiveA < const Duration(seconds: 1)) {
+      _toast('A 到 B 太短了');
+      return;
+    }
     // 先停引擎再取 A、B（OPT-10 验收第一批第 10 条：有挂着的识别结果时，停下才会换成新的
-    // 网格和 A、B，不然传进去的是新网格、旧 A、B）。
+    // 网格和 A、B，不然传进去的是新网格、旧 A、B），停完再查一次长度。
     await engine.stop();
     if (!mounted) return;
     final a = engine.effectiveA;
@@ -2117,6 +2161,9 @@ class _PlayerScreenState extends State<PlayerScreen>
           // （进来以后才连上、断开蓝牙也对）。滴答声一直走标准方式（SoundPool），取那一份。
           grid: _beat.grid,
           soundLead: () => _latency.leadFor(_beat.settings, 'pool'),
+          // 录的时候报数（OPT-10 2.2）：跟练习页的节拍器，用已经载入的这一份声音。
+          metronome: _beat.settings,
+          click: _click,
         ),
       ),
     );

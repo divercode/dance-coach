@@ -347,6 +347,8 @@ void main() {
     testWidgets('④b 按秒数完不闪"0"（验收第一批第 4 条）', (tester) async {
       final f = installFakes(tester);
       seedRecordLatency(120);
+      // 查位置晚 50ms 回来：引擎数完以后要等一会儿才进入播放，这期间不能显示"0"。
+      f.video.positionDelay = ms(50);
       await tester.pumpWidget(
         page(config: const PracticeConfig(countdownSeconds: 3), grid: null),
       );
@@ -500,13 +502,11 @@ void main() {
         (f, src) => src.playing && src.position > sec(10) + ms(20),
       );
       final binding = tester.binding;
+      // 只发 inactive：播放器插件自己收到 paused 就会停，那样查不出录制页有没有停
+      // （验收第一批修改的第 4 条）。
       binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
       await tester.pump(ms(50));
       expect(src.playing, isFalse, reason: '切走时原视频马上停');
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
-      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
       binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
       for (final path in f.camera.files) {
@@ -517,44 +517,59 @@ void main() {
       await finishUp(tester);
     });
 
-    testWidgets('画面已经动了时按返回：原视频马上停（验收第一批第 5 条）', (tester) async {
-      final f = installFakes(tester);
-      f.camera.firstFrameDelay = ms(500);
-      f.video.playLatency = ms(100);
-      seedRecordLatency(300);
-      final nav = GlobalKey<NavigatorState>();
-      await tester.pumpWidget(
-        MaterialApp(navigatorKey: nav, home: const Text('练习页')),
-      );
-      nav.currentState!.push(
-        MaterialPageRoute<void>(
-          builder: (_) => RecordPage(
-            videoPath: 'source.mp4',
-            a: sec(10),
-            b: sec(12),
-            speed: 1,
-            mirrored: false,
-            config: beats4,
-            bpm: 120,
-            grid: const BeatGrid(bpm: 120),
+    // 按返回（验收第一批第 5 条、修改的第 8 条）：正在打开录像、数拍中、画面已经动了三个时刻。
+    // 原视频马上停；等退场动画放完、释放做完再查文件。
+    for (final (name, at) in [
+      ('正在打开录像', 'opening'),
+      ('数拍中', 'counting'),
+      ('画面已经动了', 'moving'),
+    ]) {
+      testWidgets('$name时按返回：原视频停着，没有留下录像文件', (tester) async {
+        final f = installFakes(tester);
+        f.camera.firstFrameDelay = ms(500);
+        f.video.playLatency = ms(100);
+        seedRecordLatency(300);
+        final nav = GlobalKey<NavigatorState>();
+        await tester.pumpWidget(
+          MaterialApp(navigatorKey: nav, home: const Text('练习页')),
+        );
+        nav.currentState!.push(
+          MaterialPageRoute<void>(
+            builder: (_) => RecordPage(
+              videoPath: 'source.mp4',
+              a: sec(10),
+              b: sec(12),
+              speed: 1,
+              mirrored: false,
+              config: beats4,
+              bpm: 120,
+              grid: const BeatGrid(bpm: 120),
+            ),
           ),
-        ),
-      );
-      await tapStart(tester);
-      final src = f.video.source!;
-      await pumpUntil(
-        tester,
-        () => src.playing && src.position > sec(10) + ms(20),
-      );
-      nav.currentState!.maybePop();
-      await tester.pump(ms(50));
-      expect(src.playing, isFalse, reason: '按返回时原视频马上停');
-      await tester.pump(sec(2));
-      for (final path in f.camera.files) {
-        expect(File(path).existsSync(), isFalse);
-      }
-      await finishUp(tester);
-    });
+        );
+        await tapStart(tester);
+        final src = f.video.source!;
+        await pumpUntil(tester, switch (at) {
+          'opening' => () => f.camera.starts > 0 && !f.camera.recording,
+          'counting' => () => fakeTicks.length >= 2,
+          _ => () => src.playing && src.position > sec(10) + ms(20),
+        });
+        nav.currentState!.maybePop();
+        await tester.pump(ms(50));
+        expect(src.playing, isFalse, reason: '按返回时原视频马上停');
+        // 退场动画、停录、释放都做完。
+        await tester.pump(sec(3));
+        expect(find.text('练习页'), findsOneWidget);
+        expect(f.camera.starts, greaterThan(0));
+        await pumpUntil(tester, () => !f.camera.recording);
+        await tester.pump(sec(1));
+        expect(f.camera.files, isNotEmpty, reason: '摄像头开始录过，停下时有文件');
+        for (final path in f.camera.files) {
+          expect(File(path).existsSync(), isFalse);
+        }
+        await finishUp(tester);
+      });
+    }
   });
 
   group('UT-07 / AC-6 提前录像以后成品对得上，从 A 点开始', () {
@@ -743,38 +758,65 @@ void main() {
       await finishUp(tester);
     });
 
-    testWidgets('第 1 条：作废途中 inactive 再 resumed：有转圈，能再录', (tester) async {
-      final f = installFakes(tester);
-      f.camera.stopDelay = ms(500);
-      seedRecordLatency(120);
-      await tester.pumpWidget(page(b: sec(14)));
-      await tapStart(tester);
-      // 重新准备时摄像头打开要 0.3 秒，转圈看得到。
-      f.camera.initDelay = ms(300);
-      final src = f.video.source!;
-      final clock = tester.binding.clock;
-      await pumpUntil(
-        tester,
-        () =>
-            src.startedAt != null &&
-            clock.now().isAfter(src.startedAt!.add(ms(500))),
-      );
-      await tester.tap(find.text('提前结束'));
-      await tester.pump(ms(100));
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
-      await tester.pump(ms(100));
-      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
-      var spun = false;
-      for (var i = 0; i < 200 && !spun; i++) {
-        await tester.pump(ms(20));
-        spun = find.byType(CircularProgressIndicator).evaluate().isNotEmpty;
-      }
-      expect(spun, isTrue, reason: '作废做完以后重新准备，有转圈');
-      await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
-      await tapStart(tester);
-      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
-      await finishUp(tester);
-    });
+    // 作废途中切走（验收第一批第 1 条、修改的第 5 条）：从点下去到"开始"出来，每一帧都是转圈、
+    // "正在停止…"或"开始"其中一个（原来回来是黑屏，什么都没有）。
+    for (final (name, away) in [
+      ('inactive 一下就回来', ms(100)),
+      ('切到后台 1 秒再回来', sec(1)),
+    ]) {
+      testWidgets('第 1 条：作废途中$name：每一帧都有转圈或按钮，能再录', (tester) async {
+        final f = installFakes(tester);
+        f.camera.stopDelay = ms(500);
+        seedRecordLatency(120);
+        await tester.pumpWidget(page(b: sec(14)));
+        await tapStart(tester);
+        // 重新准备时摄像头打开要 0.3 秒。
+        f.camera.initDelay = ms(300);
+        final src = f.video.source!;
+        final clock = tester.binding.clock;
+        await pumpUntil(
+          tester,
+          () =>
+              src.startedAt != null &&
+              clock.now().isAfter(src.startedAt!.add(ms(500))),
+        );
+        await tester.tap(find.text('提前结束'));
+        await tester.pump(ms(50));
+        final binding = tester.binding;
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        if (away > ms(500)) {
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        }
+        bool something() =>
+            find.byType(CircularProgressIndicator).evaluate().isNotEmpty ||
+            find.text('正在停止…').evaluate().isNotEmpty ||
+            find.text('开始').evaluate().isNotEmpty;
+        var left = away;
+        while (left > Duration.zero) {
+          await tester.pump(ms(20));
+          left -= ms(20);
+          expect(something(), isTrue, reason: '切走期间');
+        }
+        if (away > ms(500)) {
+          binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        }
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        var spun = false;
+        for (var i = 0; i < 400; i++) {
+          await tester.pump(ms(20));
+          expect(something(), isTrue, reason: '每一帧都有转圈或按钮');
+          spun |= find.byType(CircularProgressIndicator).evaluate().isNotEmpty;
+          if (spun && find.text('开始').evaluate().isNotEmpty) break;
+        }
+        expect(spun, isTrue, reason: '作废做完以后重新准备，有转圈');
+        expect(find.text('开始'), findsOneWidget);
+        await tapStart(tester);
+        await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+        await finishUp(tester);
+      });
+    }
 
     // 第 2 条：声音提前量每次点"开始"现取（进来以后才连上蓝牙），重录也一样。
     testWidgets('第 2 条：打开页面后提前量从 0 变成 200：这一条和重录的一条都按 200 提前', (tester) async {
@@ -833,6 +875,67 @@ void main() {
       );
       expect(find.textContaining('0.9 秒'), findsOneWidget);
       expect(find.textContaining('1.0 秒'), findsNothing);
+      await finishUp(tester);
+    });
+    // 修改的第 2 条：双击"提前结束"，第二下不能点在变回来的"开始"上又录一条。
+    testWidgets('修改第 2 条：隔 0.15 秒点两下"提前结束"：0.5 秒以内不变回"开始"，不会又录一条', (
+      tester,
+    ) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      await tester.pumpWidget(page(b: sec(14)));
+      await tapStart(tester);
+      final src = f.video.source!;
+      final clock = tester.binding.clock;
+      await pumpUntil(
+        tester,
+        () =>
+            src.startedAt != null &&
+            clock.now().isAfter(src.startedAt!.add(ms(500))),
+      );
+      final where = tester.getCenter(find.text('提前结束'));
+      await tester.tapAt(where);
+      await tester.pump(ms(150));
+      expect(find.text('开始'), findsNothing, reason: '0.5 秒以内不变回"开始"');
+      await tester.tapAt(where); // 第二下点在同一个地方
+      await tester.pump(sec(1));
+      expect(find.text('开始'), findsOneWidget);
+      expect(f.camera.starts, 1, reason: '没有又录一条');
+      await finishUp(tester);
+    });
+
+    // 修改的第 7 条：负的提前量；说明里的起点；"保存我的录像"的提示。
+    testWidgets('修改第 7 条：A 在 10.05 秒、提前量 −200：4 声，最后一声是高音', (tester) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      await tester.pumpWidget(page(a: sec(10.05), b: sec(12.05), lead: -200));
+      await startAndRun(tester, f);
+      expect(fakeTicks, hasLength(4));
+      expect(fakeTicks.last.last, isTrue);
+      await finishUp(tester);
+    });
+
+    testWidgets('修改第 7 条：设了提前进入 2 秒，说明里写的起点是 0:08', (tester) async {
+      installFakes(tester);
+      seedRecordLatency(120);
+      await tester.pumpWidget(page(config: beats4.copyWith(leadInSeconds: 2)));
+      await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      expect(find.textContaining('倒计时后从 0:08'), findsOneWidget);
+      await finishUp(tester);
+    });
+
+    testWidgets('修改第 7 条："保存我的录像"存好以后提示开头几秒是准备和数拍', (tester) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      f.native.exportError = 'Codec failure';
+      await tester.pumpWidget(page());
+      await tapStart(tester);
+      await pumpUntil(tester, () => find.text('保存我的录像').evaluate().isNotEmpty);
+      await tester.tap(find.text('保存我的录像'));
+      await pumpUntil(
+        tester,
+        () => find.textContaining('开头几秒是准备和数拍').evaluate().isNotEmpty,
+      );
       await finishUp(tester);
     });
   });

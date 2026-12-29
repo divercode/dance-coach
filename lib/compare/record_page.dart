@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
 
 import '../beat/beat_grid.dart';
+import '../beat/metronome.dart';
 import '../beat/start_latency.dart';
 import '../models.dart';
 import '../practice_engine.dart';
@@ -33,6 +34,9 @@ class RecordPage extends StatefulWidget {
     this.bpm,
     this.grid,
     this.soundLead,
+    this.metronome,
+    this.click,
+    this.voice,
   });
 
   final String videoPath;
@@ -51,6 +55,16 @@ class RecordPage extends StatefulWidget {
   /// 练习页当前输出方式的声音提前量（毫秒）：滴答声按它提前发（2.1 第 3 条）。每次点"开始"
   /// 现取（进来以后才连上、断开蓝牙也对，验收第一批第 2 条）。不给时当作 0。
   final int Function()? soundLead;
+
+  /// 练习页的节拍器设置（OPT-10 2.2：拍号、报数还是嗒嗒声、音量、音乐音量、声音提前量都跟它）。
+  final MetronomeSettings? metronome;
+
+  /// 练习页已经载入的报数声音（全 App 只有一份，2.2）：录制页不另外载入，离开、重录时只停掉
+  /// 还没响的，不释放。
+  final ClickSound? click;
+
+  /// 录制页的"报数"开关：点"重录"时保持刚才的选择；不给时和练习页的节拍器一样（2.2）。
+  final bool? voice;
 
   @override
   State<RecordPage> createState() => _RecordPageState();
@@ -219,6 +233,36 @@ class _RecordPageState extends State<RecordPage>
   /// 大数字上现在显示的。
   String _shownCount = '';
 
+  /// 录制页的"报数"开关（2.2）：没有节拍网格时没有这个开关，也不报数。
+  late bool _voice =
+      _canVoice && (widget.voice ?? (widget.metronome?.enabled ?? false));
+
+  /// 能报数：有网格、练习页给了节拍器设置和声音。
+  bool get _canVoice =>
+      widget.grid != null && widget.metronome != null && widget.click != null;
+
+  /// 这一条真的报数：开关开着、声音已经载入好了。
+  bool get _voiceOn =>
+      _voice && _canVoice && widget.click!.status == ClickStatus.ready;
+
+  /// 按练习页的节拍器打拍子（报数开着时）。
+  late final MetronomeDriver? _metro = widget.click == null
+      ? null
+      : MetronomeDriver(widget.click!.play, soundLead: widget.click!.leadFor);
+
+  /// 打拍子用的设置：练习页的，开关由录制页的"报数"决定。
+  MetronomeSettings get _metroSettings =>
+      widget.metronome!.copyWith(enabled: true);
+
+  /// 这一条报数用的声音提前量（毫秒），点"开始"时按练习页现在用的发声方式现取。
+  int _voiceLeadMs = 0;
+
+  /// 停掉还没响的报数（不释放声音，2.2）。
+  void _stopVoice() {
+    _metro?.reset();
+    _metro?.cancelPrime();
+  }
+
   /// 这一条用的声音提前量（毫秒），点"开始"时现取。
   int _leadMs = 0;
 
@@ -332,6 +376,7 @@ class _RecordPageState extends State<RecordPage>
     WidgetsBinding.instance.removeObserver(this);
     _attempt++;
     _cancelTicks();
+    _stopVoice();
     _watch?.cancel();
     _ticker.dispose();
     _engine?.dispose();
@@ -511,12 +556,23 @@ class _RecordPageState extends State<RecordPage>
     };
     // 滴答声按声音提前量提前发：倒计时先整体等这么久，按秒数的也一样（2.1 第 3 条）。
     e.countdownLead = () {
+      // 报数：声音提前量 + 最长的字的起点（和练习页一样，FEAT-05 3.1）；滴答声：声音提前量。
+      if (_voiceOn && e.countdownByBeats) {
+        final d = Duration(milliseconds: _voiceLeadMs) + widget.click!.maxLead;
+        return d.isNegative ? Duration.zero : d;
+      }
       final ms = _leadMs.clamp(0, 1000);
       return Duration(milliseconds: ms);
     };
     e.countdownLeadForSeconds = true;
     e.onCountTick = (remaining) {
-      if (remaining == e.countdownTotal) _scheduleTicks(e);
+      if (remaining != e.countdownTotal) return;
+      // 按拍数、报数开着：用练习页选的那种声音念拍号；否则滴答声（2.1 第 3 条）。
+      if (_voiceOn && e.countdownByBeats) {
+        _scheduleVoiceCountdown(e);
+      } else {
+        _scheduleTicks(e);
+      }
     };
     e.onPlayCommand = _onSourcePlay;
     return e;
@@ -544,6 +600,30 @@ class _RecordPageState extends State<RecordPage>
     }
   }
 
+  /// 报数开着、按拍数：倒计时每一下按拍号念，按字的听感起点和声音提前量提前发（和练习页一样）。
+  void _scheduleVoiceCountdown(PracticeEngine e) {
+    _cancelTicks();
+    final attempt = _attempt;
+    final click = widget.click!;
+    final s = _metroSettings;
+    final lead = Duration(milliseconds: _voiceLeadMs);
+    final numbers = e.countdownNumberList;
+    final times = e.countdownTimes;
+    final now = _clock.elapsed;
+    for (var i = 0; i < times.length && i < numbers.length; i++) {
+      final n = numbers[i];
+      final level = clickLevelFor(n, s.accent, 8);
+      final d = times[i] - lead - click.leadFor(n, level) - now;
+      _tickTimers.add(
+        Timer(d.isNegative ? Duration.zero : d, () {
+          if (!mounted || attempt != _attempt) return;
+          if (_stage != _Stage.countdown && _stage != _Stage.recording) return;
+          click.play(level, s.volume, n);
+        }),
+      );
+    }
+  }
+
   void _cancelTicks() {
     for (final t in _tickTimers) {
       t.cancel();
@@ -554,7 +634,12 @@ class _RecordPageState extends State<RecordPage>
   void _onFrame() {
     final e = _engine;
     if (e == null) return;
-    e.tick(_clock.elapsed);
+    final wall = _clock.elapsed;
+    e.tick(wall);
+    if (_voiceOn &&
+        (_stage == _Stage.countdown || _stage == _Stage.recording)) {
+      _driveMetronome(e, wall);
+    }
     if (_stage == _Stage.countdown) {
       // 数完了、原视频按计划走起来：开始算录制（引擎在最后一下之后正好一拍进入播放）。
       if (e.phase == PracticePhase.playing) {
@@ -565,6 +650,43 @@ class _RecordPageState extends State<RecordPage>
         if (text != _shownCount) setState(() => _shownCount = text);
       }
     }
+  }
+
+  /// 边录边报数（2.2）：和练习页一样，起播的第一拍提前排好，之后按视频位置打拍子，不越过 B 点。
+  void _driveMetronome(PracticeEngine e, Duration wall) {
+    final metro = _metro;
+    if (metro == null) return;
+    final s = _metroSettings;
+    final planned = e.plannedStart;
+    if (planned != null) {
+      metro.prime(
+        grid: widget.grid,
+        settings: s,
+        from: planned.from,
+        at: planned.at,
+        speed: planned.speed,
+        serial: planned.serial,
+        now: wall,
+        soundLeadMs: _voiceLeadMs,
+        until: widget.b,
+      );
+    } else {
+      metro.dropUnstarted(e.startSerial);
+    }
+    metro.onFrame(
+      grid: widget.grid,
+      settings: s,
+      position: e.beatPosition,
+      notBefore: e.beatFloor,
+      startSerial: e.startSerial,
+      speed: e.currentSpeed,
+      playing: e.phase == PracticePhase.playing && e.positionSettled,
+      holding: e.phase == PracticePhase.playing && !e.positionSettled,
+      wall: wall,
+      soundLeadMs: _voiceLeadMs,
+      // 到 B 点录制页自己停：B 点那一拍及以后的不排。
+      cutAt: widget.b,
+    );
   }
 
   /// 原视频经过 A 点的时刻（[_session] 上的时间）：开播时刻 + (A − 起播点) ÷ 速度（2.6）。
@@ -591,6 +713,18 @@ class _RecordPageState extends State<RecordPage>
     if (camera == null || video == null || engine == null) return;
     final attempt = ++_attempt;
     _leadMs = widget.soundLead?.call() ?? 0;
+    // 报数（2.2）：按练习页现在用的发声方式取提前量；打开发声通道（练习页切回前台时会把它
+    // 关掉，2.6）；原视频按"音乐音量"压低，报数关着时原音量。
+    if (_voiceOn) {
+      _voiceLeadMs = StartLatencyTracker.instance.leadFor(
+        _metroSettings,
+        widget.click!.engine,
+      );
+      widget.click!.setActive(true);
+    }
+    video
+        .setVolume(_voiceOn ? _metroSettings.musicVolume : 1.0)
+        .catchError((Object _) {});
     bool current() =>
         mounted &&
         attempt == _attempt &&
@@ -680,6 +814,7 @@ class _RecordPageState extends State<RecordPage>
     if (_stage == _Stage.opening && camera != null) _stopAndDelete(camera);
     _attempt++;
     _cancelTicks();
+    _stopVoice();
     _ticker.stop();
     _watch?.cancel();
     _engine?.stop();
@@ -830,9 +965,11 @@ class _RecordPageState extends State<RecordPage>
     if (_voiding) return;
     _voiding = true;
     _leftWhileVoiding = false;
+    final began = _clock.elapsed;
     _watch?.cancel();
     _ticker.stop();
     _cancelTicks();
+    _stopVoice();
     _attempt++;
     final video = _video;
     if (mounted) setState(() => _stage = _Stage.finishing);
@@ -845,6 +982,10 @@ class _RecordPageState extends State<RecordPage>
       await engine?.stop();
       await engine?.seek(_startPoint);
     } catch (_) {}
+    // 从点下去算至少 0.5 秒再变回"开始"：双击"提前结束"的第二下不能点在"开始"上又录一条
+    // （验收第一批修改的第 2 条）。
+    final rest = const Duration(milliseconds: 500) - (_clock.elapsed - began);
+    if (rest > Duration.zero) await Future<void>.delayed(rest);
     _voiding = false;
     if (!mounted) return;
     setState(() {
@@ -916,8 +1057,7 @@ class _RecordPageState extends State<RecordPage>
                 _stage == _Stage.countdown ||
                 _stage == _Stage.recording));
     // 正在作废：记下来，做完以后放掉摄像头、回来重新准备（验收第一批第 1 条）。
-    if (_voiding &&
-        (leaving || state == AppLifecycleState.inactive)) {
+    if (_voiding && (leaving || state == AppLifecycleState.inactive)) {
       _leftWhileVoiding = true;
     }
     // 正在保存录像时不打断：停录已经在进行，再去停一次会把这条录像丢掉（BUG-04 1.5 d）。
@@ -936,6 +1076,7 @@ class _RecordPageState extends State<RecordPage>
     _suspended = true;
     _attempt++;
     _cancelTicks();
+    _stopVoice();
     _ticker.stop();
     _watch?.cancel();
     if (_stage == _Stage.recording) _interrupted = true;
@@ -963,6 +1104,7 @@ class _RecordPageState extends State<RecordPage>
     if (_stage != _Stage.recording) return;
     _watch?.cancel();
     _ticker.stop();
+    _stopVoice();
     final video = _video!;
     final camera = _camera!;
     if (early && _recordedFromA < minKept) {
@@ -1020,6 +1162,9 @@ class _RecordPageState extends State<RecordPage>
               bpm: widget.bpm,
               grid: widget.grid,
               soundLead: widget.soundLead,
+              metronome: widget.metronome,
+              click: widget.click,
+              voice: _voice, // 重录保持刚才的选择（2.2）
             ),
           ),
         ),
@@ -1053,7 +1198,10 @@ class _RecordPageState extends State<RecordPage>
         if (didPop) {
           _attempt++;
           _cancelTicks();
+          _stopVoice();
           _ticker.stop();
+          // 按住返回手势很久才松手（Android 16）：别当成中途停住去收尾（第 3 条）。
+          _watch?.cancel();
           // 播放命令可能已经提前发出去了：停下，不然回到练习页音乐还会响一会儿（第 5 条）。
           _engine?.stop();
           _video?.pause().catchError((Object _) {});
@@ -1202,7 +1350,8 @@ class _RecordPageState extends State<RecordPage>
         : _notice ??
               '把手机立在前面，退到能拍到全身的地方。'
                   '倒计时后从 ${formatTime(_startPoint)} 播到 ${formatTime(widget.b)}'
-                  '（${formatSpeed(widget.speed)}），同时录下你，到 B 点自动停。';
+                  '（${formatSpeed(widget.speed)}），同时录下你，到 B 点自动停。'
+                  '${_voice && _canVoice ? '报数不会录进去，成品用的是原视频的声音。' : ''}';
     return Positioned(
       left: 16,
       right: 16,
@@ -1210,6 +1359,27 @@ class _RecordPageState extends State<RecordPage>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          // 录制页的"报数"开关（2.2）：进来时和练习页一样，可以关、也可以开；没有网格时不显示。
+          if (_stage == _Stage.ready && _canVoice)
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.only(left: 14, right: 4),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('报数', style: TextStyle(color: Colors.white)),
+                  Switch(
+                    key: const ValueKey('record-voice'),
+                    value: _voice,
+                    onChanged: (v) => setState(() => _voice = v),
+                  ),
+                ],
+              ),
+            ),
           if (hint != null)
             Container(
               margin: const EdgeInsets.only(bottom: 12),

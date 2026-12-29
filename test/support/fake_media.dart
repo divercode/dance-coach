@@ -286,7 +286,19 @@ class FakeVideo extends VideoPlayerPlatform {
   @override
   Future<void> setLooping(int playerId, bool looping) async {}
   @override
-  Future<void> setVolume(int playerId, double volume) async {}
+  Future<void> setVolume(int playerId, double volume) async =>
+      volumes[playerId] = volume;
+
+  /// 每个播放器最后设的音量（OPT-10 2.2：报数开着时原视频按"音乐音量"）。
+  final Map<int, double> volumes = {};
+
+  /// [p] 最后设的音量，没设过是 null。
+  double? volumeOf(FakePlayer p) {
+    for (final e in _players.entries) {
+      if (identical(e.value, p)) return volumes[e.key];
+    }
+    return null;
+  }
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async =>
       _players[playerId]!.setSpeed(speed);
@@ -487,6 +499,12 @@ class FakeNative {
   final List<Map<Object?, Object?>> exports = [];
   final List<String> saved = [];
 
+  /// 报数（OPT-10 2.2）：载入、释放了几次；每一声的时刻和第几个声音（`ClickSound.indexFor`）。
+  int clickLoads = 0;
+  int clickReleases = 0;
+  final List<({DateTime at, int sound})> clickPlays = [];
+  Clock? clock;
+
   /// 合成要报错时设成错误信息。
   String? exportError;
 
@@ -508,6 +526,18 @@ class FakeNative {
       call,
     ) async {
       switch (call.method) {
+        case 'clickLoad':
+          clickLoads++;
+          return {'ok': true, 'engine': (call.arguments as Map)['mode']};
+        case 'clickPlay':
+          clickPlays.add((
+            at: clock?.now() ?? DateTime.now(),
+            sound: (call.arguments as Map)['level'] as int,
+          ));
+          return true;
+        case 'clickRelease':
+          clickReleases++;
+          return null;
         case 'canEncode':
           return true;
         case 'stackExport':
@@ -583,7 +613,9 @@ Clock? _tickClock;
   final clock = tester.binding.clock;
   final camera = FakeCamera(clock, frontCamera: frontCamera);
   final video = FakeVideo(clock);
-  final native = FakeNative()..install(tester);
+  final native = FakeNative()
+    ..clock = clock
+    ..install(tester);
   CameraPlatform.instance = camera;
   VideoPlayerPlatform.instance = video;
   SharedPreferences.setMockInitialValues({});
