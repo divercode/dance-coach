@@ -127,6 +127,50 @@ void _recordStartSample(Duration measured) {
   Store.saveRecordStartLatency(own).catchError((Object _) {});
 }
 
+/// 一条录制的日志（OPT-10 2.6 最后一条）：发布版也打，真手机上查问题靠它。时间都是从点"开始"
+/// 算起的毫秒，"-" 是这一条没走到那一步：让摄像头开始录、录上、最后一声该响、发放原视频的命令、
+/// 原视频走起来、经过 A 点、停；再加上录像开头裁掉多少（trim）、合成时两边各多长、为什么停的。
+class _TakeLog {
+  _TakeLog(this.tap, {required this.walkInSec});
+  _TakeLog.none() : tap = null, walkInSec = 0, _done = true;
+
+  final Duration? tap;
+  final int walkInSec;
+  bool _done = false;
+
+  /// 都是录制页时钟上的时刻。
+  Duration? cameraStart, cameraReady, lastTick, playCommand;
+
+  /// 这一条录像的计时（`_session`）从时钟上的这一刻开始。
+  Duration? sessionAt;
+
+  /// 只打一次。时间带 `session` 的是录像计时上的。
+  void write(
+    String reason, {
+    Duration? startedSession,
+    Duration? passASession,
+    Duration? stopSession,
+    Duration? trim,
+    Duration? sourceSpan,
+    Duration? recordingSpan,
+  }) {
+    if (_done || tap == null) return;
+    _done = true;
+    String at(Duration? d) => d == null ? '-' : '${(d - tap!).inMilliseconds}';
+    String session(Duration? d) =>
+        d == null || sessionAt == null ? '-' : at(sessionAt! + d);
+    String len(Duration? d) => d == null ? '-' : '${d.inMilliseconds}';
+    debugPrint(
+      'record take reason=$reason walk=${walkInSec}s '
+      'camStart=${at(cameraStart)} camReady=${at(cameraReady)} '
+      'lastTick=${at(lastTick)} play=${at(playCommand)} '
+      'started=${session(startedSession)} passA=${session(passASession)} '
+      'stop=${session(stopSession)} trim=${len(trim)} '
+      'source=${len(sourceSpan)} recording=${len(recordingSpan)}',
+    );
+  }
+}
+
 /// 录制页用的计时器（测试里换成假时钟的）。
 @visibleForTesting
 Stopwatch Function() recordStopwatch = Stopwatch.new;
@@ -234,6 +278,9 @@ class _RecordPageState extends State<RecordPage>
 
   /// 大数字上现在显示的。
   String _shownCount = '';
+
+  /// 这一条的日志（2.6 最后一条）：点"开始"时新建，停的时候打一行。
+  _TakeLog _log = _TakeLog.none();
 
   /// 走位时间（秒，2.3），会记住。读到存档以后才算准备好（才能点"开始"）。
   int _walkInSec = 10;
@@ -541,6 +588,7 @@ class _RecordPageState extends State<RecordPage>
   }
 
   void _fail(String message, {bool retry = false}) {
+    _logTake('fail');
     if (!mounted) return;
     setState(() {
       _stage = _Stage.failed;
@@ -613,6 +661,8 @@ class _RecordPageState extends State<RecordPage>
     e.countdownLeadForSeconds = true;
     e.onCountTick = (remaining) {
       if (remaining != e.countdownTotal) return;
+      final times = e.countdownTimes;
+      _log.lastTick = times.isEmpty ? null : times.last;
       // 按拍数、报数开着：用练习页选的那种声音念拍号；否则滴答声（2.1 第 3 条）。
       if (_voiceOn && e.countdownByBeats) {
         _scheduleVoiceCountdown(e);
@@ -740,6 +790,27 @@ class _RecordPageState extends State<RecordPage>
   Duration _passA(Duration started) =>
       started + _scale(widget.a - _startPoint, 1 / widget.speed);
 
+  /// 打这一条的日志（只打一次）。[reason]：b 到 B 点、early 提前结束、stall 原视频中途停住、
+  /// void 作废、cancel 取消、back 按返回、left 切走、camera-slow 摄像头太久没录上、fail 出错。
+  void _logTake(
+    String reason, {
+    Duration? stop,
+    Duration? trim,
+    Duration? sourceSpan,
+    Duration? recordingSpan,
+  }) {
+    final started = _log.sessionAt == null ? null : _sourceStartedAt;
+    _log.write(
+      reason,
+      startedSession: started,
+      passASession: started == null ? null : _passA(started),
+      stopSession: stop ?? (_log.sessionAt == null ? null : _session?.elapsed),
+      trim: trim,
+      sourceSpan: sourceSpan,
+      recordingSpan: recordingSpan,
+    );
+  }
+
   /// 从 A 点算起已经录了多久（"录制中 0:00"，不含数拍和提前进入的那一段，2.1 第 5 条）。
   Duration get _recordedFromA {
     final session = _session;
@@ -760,6 +831,7 @@ class _RecordPageState extends State<RecordPage>
     final engine = _engine;
     if (camera == null || video == null || engine == null) return;
     final attempt = ++_attempt;
+    _log = _TakeLog(_clock.elapsed, walkInSec: _walkInSec);
     _leadMs = widget.soundLead?.call() ?? 0;
     _voiceOn = _voice && _canVoice && widget.click!.status == ClickStatus.ready;
     // 报数（2.2）：按练习页现在用的发声方式取提前量；打开发声通道（练习页切回前台时会把它
@@ -879,6 +951,8 @@ class _RecordPageState extends State<RecordPage>
       } while (!identical(busy, _cameraBusy));
       final session = recordStopwatch()..start();
       _session = session;
+      _log.sessionAt = _clock.elapsed;
+      _log.cameraStart = _clock.elapsed;
       _sourceStartedAt = null;
       final starting = camera.startVideoRecording();
       _cameraBusy = starting.catchError((Object _) {});
@@ -892,6 +966,7 @@ class _RecordPageState extends State<RecordPage>
       }
       _recordingStarted = true;
       _cameraReady = true;
+      _log.cameraReady = _clock.elapsed;
       _offCount = 0;
       _lastGood = _startPoint;
       _track = Duration.zero;
@@ -913,6 +988,7 @@ class _RecordPageState extends State<RecordPage>
 
   /// 摄像头太久还没录上（AC-5）：停下来提示，放掉这台摄像头、重新准备，好了回到可以开始。
   void _cameraTooSlow() {
+    _logTake('camera-slow');
     _pendingNotice = '摄像头还没准备好，已经重新打开了，请再点一次"开始"';
     _suspend();
     _suspended = false;
@@ -932,6 +1008,7 @@ class _RecordPageState extends State<RecordPage>
   /// 引擎刚发出播放命令（倒计时结束前提前发的）：量原视频真正走起来的时刻，开始核对它有没有
   /// 中途停住（BUG-04）。到 B 点、中途停住都要等数完拍、进入录制以后才处理。
   void _onSourcePlay() {
+    _log.playCommand = _clock.elapsed;
     final video = _video;
     final session = _session;
     if (video == null || session == null || !_recordingStarted) return;
@@ -968,6 +1045,7 @@ class _RecordPageState extends State<RecordPage>
         camera != null) {
       _stopAndDelete(camera);
     }
+    _logTake('cancel');
     _attempt++;
     _cancelTicks();
     _stopVoice();
@@ -1100,6 +1178,7 @@ class _RecordPageState extends State<RecordPage>
       await _finish(
         cutAt: stalledAt,
         notice: '原视频中途停过（可能是来电或闹钟），只保留了前 $secs 秒',
+        reason: 'stall',
       );
       return;
     }
@@ -1117,8 +1196,9 @@ class _RecordPageState extends State<RecordPage>
   /// 一进来就当场停音乐、按钮不能再点（阶段改成 finishing），同一条录像只停一次摄像头
   /// （产品经理验收第一批第 1 条：满 1 秒前后各点一下"提前结束"会停两次，camerax 里没等到结束
   /// 事件的那次一直挂着，后面几条都报"保存录像超时"）。
-  Future<void> _voidRecording(String notice) async {
+  Future<void> _voidRecording(String notice, {String reason = 'void'}) async {
     if (_voiding) return;
+    _logTake(reason);
     _voiding = true;
     _leftWhileVoiding = false;
     final began = _clock.elapsed;
@@ -1230,6 +1310,7 @@ class _RecordPageState extends State<RecordPage>
   }
 
   void _suspend() {
+    _logTake('left');
     _suspended = true;
     _attempt++;
     _cancelTicks();
@@ -1257,6 +1338,7 @@ class _RecordPageState extends State<RecordPage>
     Duration? cutAt,
     String? notice,
     bool early = false,
+    String reason = 'b',
   }) async {
     if (_stage != _Stage.recording) return;
     _watch?.cancel();
@@ -1265,7 +1347,10 @@ class _RecordPageState extends State<RecordPage>
     final video = _video!;
     final camera = _camera!;
     if (early && _recordedFromA < minKept) {
-      await _voidRecording('A 点以后还不到 1 秒就结束了，这条作废了，请重新开始');
+      await _voidRecording(
+        'A 点以后还不到 1 秒就结束了，这条作废了，请重新开始',
+        reason: 'early-void',
+      );
       return;
     }
     setState(() => _stage = _Stage.finishing);
@@ -1288,6 +1373,15 @@ class _RecordPageState extends State<RecordPage>
       // 停录最多等 [recordStopTimeout]，超时进失败页（验收第 3 条）。
       final file = await camera.stopVideoRecording().timeout(recordStopTimeout);
       _recordingStarted = false;
+      _logTake(
+        early ? 'early' : reason,
+        stop: stopAt,
+        trim: _recordLead,
+        sourceSpan: _scale(end - widget.a, 1 / widget.speed),
+        recordingSpan: stopAt != null && started != null
+            ? stopAt - started
+            : null,
+      );
       if (!mounted) {
         deleteRecording(file.path);
         return;
@@ -1328,6 +1422,7 @@ class _RecordPageState extends State<RecordPage>
       );
     } on TimeoutException {
       _recordingStarted = false;
+      _logTake('save-timeout');
       _fail('保存录像超时了，这条没能保存。请返回后重新录。');
     } catch (e) {
       await _abortRecording();
@@ -1353,6 +1448,7 @@ class _RecordPageState extends State<RecordPage>
       onPopInvokedWithResult: (didPop, _) {
         // 按返回的那一刻就停掉倒计时：退场动画期间不能再开录（验收第 3 条）。
         if (didPop) {
+          _logTake('back');
           _attempt++;
           _cancelTicks();
           _stopVoice();

@@ -479,6 +479,75 @@ void main() {
     });
   });
 
+  group('每录一条打一行日志（2.6 最后一条）', () {
+    /// 把 `debugPrint` 换成记下来，返回记下的 `record take` 那几行。
+    List<String> captureTakes() {
+      final lines = <String>[];
+      final old = debugPrint;
+      debugPrint = (String? m, {int? wrapWidth}) {
+        if (m != null && m.startsWith('record take')) lines.add(m);
+      };
+      addTearDown(() => debugPrint = old);
+      return lines;
+    }
+
+    int field(String line, String name) =>
+        int.parse(RegExp('$name=(-?\\d+)').firstMatch(line)!.group(1)!);
+
+    testWidgets('走位 10 秒录完一条：各步的毫秒数、裁掉多少、两边多长、为什么停', (tester) async {
+      final lines = captureTakes();
+      final f = installFakes(tester, walkInSec: 10);
+      f.camera.firstFrameDelay = ms(500);
+      f.video.playLatency = ms(150);
+      seedRecordLatency(150);
+      await tester.pumpWidget(page());
+      await tapStart(tester);
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      expect(lines, hasLength(1));
+      final l = lines.single;
+      expect(l, contains('reason=b'));
+      expect(l, contains('walk=10s'));
+      expect((field(l, 'camStart') - 7000).abs(), lessThanOrEqualTo(20));
+      expect((field(l, 'camReady') - 7500).abs(), lessThanOrEqualTo(20));
+      // 最后一声在走位结束以后；播放命令比走起来早约 150ms；A 点就是起播点。
+      final lastTick = field(l, 'lastTick');
+      expect(lastTick, greaterThan(10000));
+      final started = field(l, 'started');
+      expect((started - field(l, 'play') - 150).abs(), lessThanOrEqualTo(20));
+      expect((started - lastTick - 500).abs(), lessThanOrEqualTo(30));
+      expect(field(l, 'passA'), started);
+      // A→B 2 秒、1×；录像开头裁掉的 = 走起来 − 录上，两边都是 2 秒左右。
+      expect((field(l, 'source') - 2000).abs(), lessThanOrEqualTo(40));
+      // 录像一直录到停（到 B 点以后还要一两帧才停下），比原视频那边长一点。
+      expect(field(l, 'recording') - 2000, inInclusiveRange(0, 100));
+      expect(
+        (field(l, 'trim') - (started - field(l, 'camReady'))).abs(),
+        lessThanOrEqualTo(20),
+      );
+      expect(
+        (field(l, 'stop') - started - field(l, 'recording')).abs(),
+        lessThanOrEqualTo(1),
+      );
+      await finishUp(tester);
+    });
+
+    testWidgets('走位时取消：打一行 reason=cancel，没走到的写 "-"', (tester) async {
+      final lines = captureTakes();
+      installFakes(tester, walkInSec: 10);
+      await tester.pumpWidget(page());
+      final t0 = await tapStart(tester);
+      await pumpTo(tester, t0, sec(2));
+      await tester.tap(find.text('取消'));
+      await tester.pump(sec(1));
+      expect(lines, hasLength(1));
+      expect(lines.single, contains('reason=cancel'));
+      expect(lines.single, contains('camStart=-'));
+      expect(lines.single, contains('play=-'));
+      await finishUp(tester);
+      expect(lines, hasLength(1), reason: '离开时不再打一行');
+    });
+  });
+
   group('UT-10 / AC-3 走位、打开录像、数拍时不压预览、不压暗', () {
     for (final size in const [Size(360, 640), Size(411, 914)]) {
       for (final skin in Skin.all) {
