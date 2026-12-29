@@ -14,7 +14,7 @@ Flutter 写的舞蹈练习播放器。目前只有播放器部分，没有 AI �
 
 - 只支持 64 位安卓手机（arm64），近几年的安卓手机基本都是；
 - 在手机上打开下载的安装包，按提示允许"安装未知来源应用"；
-- 可以直接覆盖安装 v0.3.0，视频、段落、节拍和设置都保留。提示签名不一致、装不上时先别卸载，卸载会清掉 App 里的视频和段落。内测包用的是调试签名，以后换成正式签名时，要先卸载旧版再装新版。
+- 可以直接覆盖安装 v0.3.0，视频、段落、节拍和设置都保留。提示签名不一致、装不上时先别卸载，卸载会清掉 App 里的视频和段落。
 
 v0.4.0 的已知问题：
 
@@ -211,22 +211,32 @@ tool/perf_tc09.sh <视频> [轮数，默认 5] [设备号]
 
 ### 正式签名
 
-没有签名配置时，正式包用的是调试签名，只适合自己装着用。要发给别人，先生成自己的签名文件（只做一次，文件和密码要自己保管好，丢了就没法覆盖升级）：
+没有签名配置时，正式包用的是这台电脑的调试签名（用户目录下的 `.android\debug.keystore`）。已经发出去的 v0.3.0、v0.4.0 都是打包电脑那一把签的（证书 SHA-256 以 `017e3aad` 开头），手机只认它：**这个文件丢了，以后谁都不能在旧版上直接更新**，先备份好。
 
-```powershell
-keytool -genkey -v -keystore D:\Dance\keys\dance-coach.jks -keyalg RSA -keysize 2048 -validity 10000 -alias dance
-```
+要不要换，由用户定，两种都**不用卸载旧版**：
 
-然后新建 `android/key.properties`（已在 `.gitignore` 里，不会进仓库）：
+1. **就用现在这一把**（建议，最省事）。备份一份，再私下拷一份到另一台电脑（别进仓库、别发到网上），两台电脑各写一个 `android/key.properties`（已在 `.gitignore` 里），以后哪台都能打包：
 
-```
-storeFile=D:\\Dance\\keys\\dance-coach.jks
-storePassword=你的密码
-keyAlias=dance
-keyPassword=你的密码
-```
+   ```
+   storeFile=D:\\Dance\\keys\\dance-coach.jks
+   storePassword=签名文件的密码
+   keyAlias=签名文件里的名字
+   keyPassword=签名文件的密码
+   ```
 
-注意：换签名后，手机上用调试签名装的旧版本要先卸载才能装新版本，卸载会清掉 App 里的视频和段落。
+2. **换一把新的**。用 `keytool -genkey` 生成新签名，再让旧签名给新签名作证明，打包时两把一起签：
+
+   ```powershell
+   apksigner rotate --out lineage --old-signer --ks 旧.jks --new-signer --ks 新.jks
+   ```
+
+   ```powershell
+   apksigner sign --ks 旧.jks --next-signer --ks 新.jks --lineage lineage 安装包.apk
+   ```
+
+   安卓 13 以上认新的，安卓 12 及以下还是认旧的，所以每次打包两把都要有，旧的照样不能丢。
+
+2026-12-29 用两把临时签名在安卓 10、安卓 16 的模拟器上试过第 2 种：都能直接装在旧签名的 App 上面，视频和设置都在（安卓 16 认的是新签名，安卓 10 认的还是旧的）；想退回去，再装旧签名的包也行。没有证明、只用新签名的装不上，提示签名不一致。
 
 ## 已知限制
 
