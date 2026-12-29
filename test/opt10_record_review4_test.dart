@@ -9,6 +9,8 @@ import 'package:dance_coach/beat/metronome.dart';
 import 'package:dance_coach/beat/start_latency.dart';
 import 'package:dance_coach/compare/record_page.dart';
 import 'package:dance_coach/models.dart';
+import 'package:dance_coach/test_log.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
@@ -185,8 +187,13 @@ void main() {
       await tapStart(tester);
       await pumpUntil(tester, () => fakeTicks.length >= 2);
       f.camera.stopFails = true;
+      TestLog.reset();
       await tester.tap(find.text('取消'));
       await pumpUntil(tester, () => shows('没能停下来'));
+      expect(
+        TestLog.instance.recent(TestLog.error, 5).join(),
+        contains('停录没成功'),
+      );
       f.camera.stopFails = false;
       await tapStart(tester);
       await pumpUntil(tester, () => f.native.exports.isNotEmpty);
@@ -341,9 +348,14 @@ void main() {
       await waitReady(tester);
       f.video.failSource();
       await tester.pump();
+      TestLog.reset();
       await tester.tap(find.text('开始'));
       await tester.pump(ms(50));
       expect(fakeTicks, isEmpty, reason: '不白数一遍');
+      expect(
+        TestLog.instance.recent(TestLog.error, 5).join(),
+        contains('点"开始"时原视频已经报错'),
+      );
       await pumpUntil(tester, () => shows('原视频刚才停掉了'));
       await waitReady(tester);
       await tapStart(tester);
@@ -424,6 +436,45 @@ void main() {
   });
 
   // 产品经理验收 259ea48 必须改的第 3 条：411 宽时标题被截成"录制…"，"录制中"也没靠右。
+  testWidgets('离开录制页后 0.2 秒又点进来：竖屏锁还在（旧的一页走了不放开）', (tester) async {
+    installFakes(tester);
+    final orientations = <List<Object?>>[];
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'SystemChrome.setPreferredOrientations') {
+          orientations.add(List<Object?>.from(call.arguments as List));
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final nav = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(navigatorKey: nav, home: const Text('练习页')),
+    );
+    nav.currentState!.push(
+      MaterialPageRoute<void>(builder: (_) => recordPage()),
+    );
+    await waitReady(tester);
+    nav.currentState!.maybePop();
+    await tester.pump(ms(200));
+    nav.currentState!.push(
+      MaterialPageRoute<void>(builder: (_) => recordPage()),
+    );
+    await tester.pump(sec(2)); // 旧的一页退场动画放完、dispose
+    expect(orientations.last, isNotEmpty, reason: '最后一次设的还是竖屏');
+    nav.currentState!.maybePop();
+    await tester.pump(sec(2));
+    expect(orientations.last, isEmpty, reason: '最后一个录制页走了才放开');
+    await finishUp(tester);
+  });
+
   testWidgets('录制时标题不被截，"录制中"靠右', (tester) async {
     tester.view
       ..devicePixelRatio = 1

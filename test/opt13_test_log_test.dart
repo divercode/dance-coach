@@ -295,6 +295,29 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
+    testWidgets('空间满了临时文件写不进去：原文件一个字不少；能写了以后补上', (tester) async {
+      final f = File('${tempDir().path}/test_log.txt');
+      final log = TestLog.reset(file: () async => f);
+      await log.init();
+      log.add(TestLog.take, '以前的一条');
+      await log.flush();
+      final before = f.readAsStringSync();
+      final old = TestLog.writeFile;
+      addTearDown(() => TestLog.writeFile = old);
+      TestLog.writeFile = (file, text) {
+        file.writeAsStringSync(text.substring(0, 3)); // 写了一半
+        throw const FileSystemException('No space left on device');
+      };
+      log.add(TestLog.take, '满了以后的一条');
+      await log.flush();
+      expect(f.readAsStringSync(), before, reason: '原文件一个字不少');
+      expect(File('${f.path}.tmp').existsSync(), isFalse, reason: '半截的临时文件删了');
+      TestLog.writeFile = old;
+      await log.flush(); // 没有新的行也再试一次
+      expect(f.readAsStringSync(), contains('满了以后的一条'));
+      expect(f.readAsStringSync(), contains('以前的一条'));
+    });
+
     testWidgets('同一个 2 秒里加 50 行只写一次；切到后台马上写', (tester) async {
       final f = File('${tempDir().path}/test_log.txt');
       final log = TestLog.reset(file: () async => f);

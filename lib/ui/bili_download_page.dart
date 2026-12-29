@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../bili/bili_client.dart';
 import '../bili/bili_downloads.dart';
+import '../compare/record_files.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
 import '../test_log.dart';
@@ -100,6 +101,15 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
     await _parse();
   }
 
+  /// 出错时页面上写的：空间满了写中文（BUG-11），英文原因进测试记录。
+  Future<String> _describe(Object e) async {
+    if (await RecordFiles.isNoSpace(e)) {
+      TestLog.instance.add(TestLog.error, 'B 站：空间满了：$e');
+      return '手机空间不够，没下完。清出一些空间再点一次';
+    }
+    return '$e';
+  }
+
   void _setError(String? e) {
     // 已经离开了（解析时按了返回）：不记，那是连接被掐断的假错（产品经理验收 259ea48）。
     if (!mounted) return;
@@ -135,7 +145,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
         _qualityId = _defaultQuality(play);
       });
     } catch (e) {
-      _setError('$e');
+      _setError(await _describe(e));
     } finally {
       if (mounted) setState(() => _busy = _Busy.none);
     }
@@ -165,7 +175,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
         _qualityId = _defaultQuality(play);
       });
     } catch (e) {
-      _setError('$e');
+      _setError(await _describe(e));
     } finally {
       if (mounted) setState(() => _busy = _Busy.none);
     }
@@ -197,7 +207,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
       _leaveWith(path);
     } catch (e) {
       if (!mounted) return;
-      _setError(cancel.isCancelled ? null : '$e');
+      _setError(cancel.isCancelled ? null : await _describe(e));
     } finally {
       if (mounted) {
         setState(() {

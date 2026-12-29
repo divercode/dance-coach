@@ -118,4 +118,16 @@ class RecordingCameraX extends AndroidCameraCameraX {
       ),
     );
   }
+
+  /// 放掉摄像头之前先结束还开着的那条录像（产品经理验收：开录一直没回来、5 秒放弃以后，插件的
+  /// `dispose` 不会结束它——它是持久录像，要等垃圾回收才结束——结束事件可能落到后面某一条好录像
+  /// 的队列里，那条就报"没能保存"）。
+  @override
+  Future<void> dispose(int cameraId) async {
+    try {
+      // ignore: invalid_use_of_visible_for_testing_member
+      await recording?.close().timeout(const Duration(seconds: 2));
+    } catch (_) {}
+    return super.dispose(cameraId);
+  }
 }

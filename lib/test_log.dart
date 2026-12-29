@@ -192,11 +192,27 @@ class TestLog with WidgetsBindingObserver {
     final f = _file;
     if (!_dirty || f == null) return;
     _dirty = false;
+    // 先写到同一个目录里的临时文件，写成了再盖过去（产品经理验收：直接写原文件是先清空再写，
+    // 手机空间满了写不进去就剩 0 字节，以前的记录全没了，偏偏这时候最需要看）。没写成就留着
+    // 旧文件，下次再试。
+    final tmp = File('${f.path}.tmp');
     try {
       writes++;
-      f.writeAsStringSync('${_lines.join('\n')}\n');
-    } catch (_) {}
+      writeFile(tmp, '${_lines.join('\n')}\n');
+      tmp.renameSync(f.path);
+    } catch (_) {
+      _dirty = true;
+      try {
+        if (tmp.existsSync()) tmp.deleteSync();
+      } catch (_) {}
+    }
   }
+
+  /// 测试用：换掉写文件的办法（模拟空间满了写不进去）。
+  @visibleForTesting
+  static void Function(File file, String text) writeFile = _write;
+
+  static void _write(File file, String text) => file.writeAsStringSync(text);
 
   /// 某一种最近的 [n] 行（旧的在前）。
   List<String> recent(String kind, int n) {

@@ -180,6 +180,9 @@ class _TakeLog {
   }
 }
 
+/// 还活着的录制页有几个（竖屏锁等最后一个走了才放开）。
+int _alivePages = 0;
+
 /// 录制页用的计时器（测试里换成假时钟的）。
 @visibleForTesting
 Stopwatch Function() recordStopwatch = Stopwatch.new;
@@ -592,6 +595,7 @@ class _RecordPageState extends State<RecordPage>
     super.initState();
     // 上下排列只适合竖屏。
     SystemChrome.setPreferredOrientations(const [DeviceOrientation.portraitUp]);
+    _alivePages++;
     _sound.init();
     WidgetsBinding.instance.addObserver(this);
     _loadRecordLatency();
@@ -641,7 +645,9 @@ class _RecordPageState extends State<RecordPage>
     _camera = null;
     _video = null;
     _sound.dispose();
-    SystemChrome.setPreferredOrientations(const []);
+    // 最后一个录制页走了才放开竖屏锁（产品经理验收：离开后马上又点进来，旧的一页退场动画放完才
+    // dispose，会把新的一页刚设好的竖屏锁清掉，手机一歪画面就横过来）。
+    if (--_alivePages == 0) SystemChrome.setPreferredOrientations(const []);
     super.dispose();
   }
 
@@ -1095,6 +1101,10 @@ class _RecordPageState extends State<RecordPage>
     final engine = _engine;
     if (camera == null || video == null || engine == null) return;
     if (video.value.hasError) {
+      TestLog.instance.add(
+        TestLog.error,
+        '点"开始"时原视频已经报错：${video.value.errorDescription}',
+      );
       _reopenAfterSourceError();
       return;
     }
@@ -1414,7 +1424,8 @@ class _RecordPageState extends State<RecordPage>
         final f = await _stopWithin(camera);
         deleteRecording(f.path);
         ok.complete(true);
-      } catch (_) {
+      } catch (e) {
+        TestLog.instance.add(TestLog.error, '停录没成功（取消、作废时）：$e');
         if (!ok.isCompleted) ok.complete(false);
       }
     }();
