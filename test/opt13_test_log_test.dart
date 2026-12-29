@@ -560,6 +560,25 @@ void main() {
     expect(log.latencySummary().join(), contains('125'));
   });
 
+  test('汇总行只在速度变了的地方标一下', () {
+    final log = TestLog.reset();
+    void seek(double speed, int ms, {bool skip = false}) => log.add(
+      TestLog.latency,
+      '练习 kind=seek speed=${speed.toStringAsFixed(2)} measured=${ms}ms '
+      'estimate=88ms next=88ms output=speaker${skip ? ' (不计入)' : ''}',
+    );
+    seek(1, 88);
+    seek(1, 90);
+    seek(1, 87, skip: true);
+    seek(1, 91);
+    seek(0.5, 52);
+    seek(0.5, 54);
+    expect(
+      log.latencySummary().single,
+      '跳回（外放）：1× 88 90 87* 91，0.5× 52 54 ms，现在估计 88',
+    );
+  });
+
   test('跨年不排反：照记下来的顺序取"声音和识别"', () {
     var now = DateTime(2026, 12, 31, 23, 59, 58);
     final log = TestLog.reset(now: () => now);

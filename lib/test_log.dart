@@ -311,6 +311,15 @@ class TestLog with WidgetsBindingObserver {
     ' 录制页 ': '录制页',
   };
 
+  /// "1.00" → "1×"，"0.50" → "0.5×"，"0.55" → "0.55×"。
+  static String _speedText(String s) {
+    final v = double.tryParse(s);
+    if (v == null) return '$s×';
+    var t = v.toStringAsFixed(2);
+    t = t.replaceFirst(RegExp(r'0+$'), '').replaceFirst(RegExp(r'\.$'), '');
+    return '$t×';
+  }
+
   static const _outputs = <String, String>{
     'speaker': '外放',
     'wired': '有线',
@@ -346,14 +355,27 @@ class TestLog with WidgetsBindingObserver {
       }
       byOutput.forEach((o, lines) {
         final last = _last(lines, 10);
-        final values = [
-          for (final l in last)
-            '${RegExp(r'(?:measured|seek-ready)=(-?\d+)ms').firstMatch(l)?.group(1) ?? '?'}'
-                '${l.contains('不计入') ? '*' : ''}',
-        ];
+        // 只在速度变了的地方标一下："1× 88 90 87* 91，0.5× 52 54"（BUG-12 顺带：跳回的延迟
+        // 1× 和 0.55× 差得多，先看真机的数字）。没写速度的旧行不标。
+        final values = StringBuffer();
+        String? lastSpeed;
+        for (final l in last) {
+          final s = RegExp(r'speed=(\d+(?:\.\d+)?)').firstMatch(l)?.group(1);
+          final v =
+              '${RegExp(r'(?:measured|seek-ready)=(-?\d+)ms').firstMatch(l)?.group(1) ?? '?'}'
+              '${l.contains('不计入') ? '*' : ''}';
+          if (s != null && s != lastSpeed) {
+            if (values.isNotEmpty) values.write('，');
+            values.write('${_speedText(s)} ');
+            lastSpeed = s;
+          } else if (values.isNotEmpty) {
+            values.write(' ');
+          }
+          values.write(v);
+        }
         final next = RegExp(r'next=(-?\d+)ms').firstMatch(last.last)?.group(1);
         out.add(
-          '$name（${_outputs[o] ?? o}）：${values.join(' ')} ms'
+          '$name（${_outputs[o] ?? o}）：$values ms'
           '${next == null ? '' : '，现在估计 $next'}',
         );
       });
