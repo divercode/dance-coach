@@ -29,6 +29,7 @@ import '../remote/remote_keys.dart';
 import '../skin/skin.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
+import '../test_log.dart';
 import '../tick_sound.dart';
 import '../video_library.dart';
 import '../video_port.dart';
@@ -1334,6 +1335,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       await oldController?.dispose();
     } catch (e) {
       await controller?.dispose();
+      TestLog.instance.add(TestLog.error, '视频打不开：$e');
       if (!silent) _toast('这个视频打不开：$e');
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -1476,13 +1478,13 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (g != _loggedGrid) {
       // OPT-06 G8：测试集的标准答案从这里抄（BPM 和起拍点的精确值，界面上只显示一位小数）。
       _loggedGrid = g;
-      debugPrint(
-        g == null
-            ? 'DanceCoach grid: none'
-            : 'DanceCoach grid: bpm=${g.bpm} downbeatMs='
-                  '${(g.downbeat.inMicroseconds / 1000).toStringAsFixed(1)} '
-                  'perBar=${g.beatsPerBar} auto=${_beat.autoConfidence ?? 'manual'}',
-      );
+      final line = g == null
+          ? 'DanceCoach grid: none'
+          : 'DanceCoach grid: bpm=${g.bpm} downbeatMs='
+                '${(g.downbeat.inMicroseconds / 1000).toStringAsFixed(1)} '
+                'perBar=${g.beatsPerBar} auto=${_beat.autoConfidence ?? 'manual'}';
+      debugPrint(line);
+      TestLog.instance.add(TestLog.detect, line);
     }
     if (engine != null) {
       // 分解练习、按拍倒计时都按网格走；网格变了引擎自己会从头开始（FEAT-03）。
@@ -1602,6 +1604,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       outcome = 'cancelled';
     } catch (e) {
       debugPrint('DanceCoach beat detect failed: $e');
+      TestLog.instance.add(TestLog.error, '识别节拍失败：$e');
       outcome = 'error';
     }
     _detectSlowTimer?.cancel();
@@ -2108,6 +2111,40 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
+  /// 复制测试记录时的现场情况（OPT-13 2.2）：声音从哪里出、提前量，现在的视频。不写视频名字、
+  /// 路径、段落名字、蓝牙设备的名字。
+  Map<String, String> _testInfo() {
+    final s = _beat.settings;
+    final output = _latency.output;
+    final kind = AudioOutput.kindOf(output);
+    final engineName = _click.engine;
+    final how = switch (engineName) {
+      'track' => '兼容',
+      null => '没载入',
+      _ => '标准',
+    };
+    final sound = StringBuffer(
+      '输出 $kind，提前量 ${_latency.leadFor(s, engineName)}ms'
+      '（${s.hasLeadFor(engineName, output) ? (kind == AudioOutput.speaker ? '外放的值' : '校准过') : '默认'}），'
+      '发声方式 $how，节拍器${s.enabled ? '开' : '关'}',
+    );
+    if (_latency.bluetoothDefaultMs case final b?) {
+      sound.write('，系统报的蓝牙延迟 ${b}ms');
+    }
+    final engine = _engine;
+    final v = _controller?.value;
+    final g = _beat.grid;
+    final video = v == null || engine == null
+        ? '没有打开视频'
+        : '${v.size.width.round()}×${v.size.height.round()}，'
+              '时长 ${formatTime(v.duration)}，'
+              '${g == null ? '没有节拍' : 'BPM ${g.bpm.toStringAsFixed(2)}（${_beat.autoConfidence ?? '手动'}）'}，'
+              'A ${engine.a == null ? '-' : formatTime(engine.a!)}、'
+              'B ${engine.b == null ? '-' : formatTime(engine.b!)}，'
+              '速度 ${engine.currentSpeed}×';
+    return {'声音': sound.toString(), '现在的视频': video};
+  }
+
   /// 打开练习设置。[toTrainer]：直接停在“渐进加速”那一组（BUG-06 2.7）。
   Future<void> _showSettings({bool toTrainer = false}) async {
     final engine = _engine;
@@ -2136,6 +2173,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             },
             onAutoDetect: () => _autoDetect(manual: true),
             onCancelDetect: _cancelDetect,
+            testInfo: _testInfo,
           ),
         ),
       ),

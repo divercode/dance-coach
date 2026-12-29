@@ -1,0 +1,294 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/widgets.dart';
+import 'package:path_provider/path_provider.dart';
+
+/// 测试记录（OPT-13）：真手机上试的时候，起播量到多少、每一条录制的时间表、校准结果、出的错，
+/// 都记在 App 自己的目录里，"练习设置"最下面一点就能复制出来发给开发者。
+///
+/// - **只收点了名的**：各处一行一行调 [add]，不收所有 `debugPrint`，免得以后谁随手打一行日志就
+///   把视频名字带出去。原来的系统日志照样打；
+/// - 进来的每一行都先洗一遍（[sanitize]）：链接、BV 号、文件路径换掉。蓝牙设备的名字由调用的
+///   地方先换成种类（`AudioOutput.kindOf`）；
+/// - 文件最多 [maxBytes]，满了丢旧的；攒着写（[flushDelay] 一次，切到后台马上写），写不进去就算了；
+/// - 复制出来的最多 [maxCopy] 个字，放不下的先丢旧的。
+class TestLog with WidgetsBindingObserver {
+  TestLog._({Future<File?> Function()? file, DateTime Function()? now})
+    : _fileOf = file ?? _defaultFile,
+      _now = now ?? DateTime.now;
+
+  static TestLog instance = TestLog._();
+
+  /// 测试用：换一个新的（当作重开 App）。[file] 返回 null 表示没有地方存。
+  @visibleForTesting
+  static TestLog reset({
+    Future<File?> Function()? file,
+    DateTime Function()? now,
+  }) {
+    instance._dispose();
+    return instance = TestLog._(file: file, now: now);
+  }
+
+  static const int maxBytes = 64 * 1024;
+  static const int maxCopy = 4000;
+  static const Duration flushDelay = Duration(seconds: 2);
+
+  /// 记录的种类（每一行的第二列）。
+  static const String latency = '起播';
+  static const String take = '录制';
+  static const String calibrate = '校准';
+  static const String error = '出错';
+  static const String sound = '声音';
+  static const String detect = '识别';
+
+  /// 每次打开 App 记一行"启动 0.4.1-test.2（2006）"：记录会跨着安装包留下来，没有这一行就分不清
+  /// 哪几条是上一个包的。
+  static const String launch = '启动';
+
+  final Future<File?> Function() _fileOf;
+  final DateTime Function() _now;
+  final List<String> _lines = [];
+  int _bytes = 0;
+  File? _file;
+  bool _ready = false;
+  bool _dirty = false;
+  Timer? _timer;
+
+  /// 写文件一共写了几次（测试看"攒着写"用）。
+  @visibleForTesting
+  int writes = 0;
+
+  static Future<File?> _defaultFile() async {
+    final dir = await getApplicationSupportDirectory();
+    return File('${dir.path}/test_log.txt');
+  }
+
+  /// 读回上次存的，开始攒着写。App 启动时调一次；没调的（例如测试里）只记在内存里。
+  Future<void> init() async {
+    try {
+      final f = await _fileOf();
+      _file = f;
+      if (f != null && f.existsSync()) {
+        final old = f
+            .readAsStringSync()
+            .split('\n')
+            .where((l) => l.isNotEmpty)
+            .toList();
+        // 先放旧的，再接着放启动以后已经记下的。
+        final since = List<String>.of(_lines);
+        _lines.clear();
+        _bytes = 0;
+        for (final l in [...old, ...since]) {
+          _push(l);
+        }
+      }
+    } catch (_) {
+      // 存不了就只记在内存里，不影响练习和录制。
+    }
+    _ready = true;
+    WidgetsBinding.instance.addObserver(this);
+    if (_lines.isNotEmpty) _schedule();
+  }
+
+  void _dispose() {
+    _timer?.cancel();
+    if (_ready) WidgetsBinding.instance.removeObserver(this);
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.detached) {
+      flush();
+    }
+  }
+
+  /// 记一行。[kind] 用上面的几种。
+  void add(String kind, String line) {
+    final t = _now();
+    String two(int v) => v.toString().padLeft(2, '0');
+    final stamp =
+        '${two(t.month)}-${two(t.day)} ${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+    _push('$stamp $kind ${sanitize(line).replaceAll('\n', ' ')}');
+    if (_ready) _schedule();
+  }
+
+  /// 没接住的错误：留第一行和前 5 层属于本 App 的调用（OPT-13 2.3）。
+  void addError(Object error, StackTrace? stack, {String where = '没接住'}) {
+    final first = error.toString().split('\n').first;
+    final frames = (stack?.toString() ?? '')
+        .split('\n')
+        .where((l) => l.contains('package:dance_coach/'))
+        .take(5)
+        .map((l) => l.replaceAll(RegExp(r'\s+'), ' ').trim())
+        .join(' | ');
+    add(TestLog.error, '$where：$first${frames.isEmpty ? '' : ' @ $frames'}');
+  }
+
+  void _push(String line) {
+    _lines.add(line);
+    _bytes += _size(line);
+    while (_bytes > maxBytes && _lines.length > 1) {
+      _bytes -= _size(_lines.removeAt(0));
+    }
+    _dirty = true;
+  }
+
+  static int _size(String l) => l.length * 3 + 1; // UTF-8 里中文 3 个字节，按最多算
+
+  void _schedule() {
+    _timer ??= Timer(flushDelay, () {
+      _timer = null;
+      flush();
+    });
+  }
+
+  /// 马上写文件（切到后台时）。写不进去就算了。
+  Future<void> flush() async {
+    _timer?.cancel();
+    _timer = null;
+    final f = _file;
+    if (!_dirty || f == null) return;
+    _dirty = false;
+    try {
+      writes++;
+      f.writeAsStringSync('${_lines.join('\n')}\n');
+    } catch (_) {}
+  }
+
+  /// 某一种最近的 [n] 行（旧的在前）。
+  List<String> recent(String kind, int n) {
+    final mark = ' $kind ';
+    final all = _lines.where((l) => l.contains(mark)).toList();
+    return all.length <= n ? all : all.sublist(all.length - n);
+  }
+
+  static List<String> _last(Iterable<String> all, int n) {
+    final l = all.toList();
+    return l.length <= n ? l : l.sublist(l.length - n);
+  }
+
+  @visibleForTesting
+  List<String> get lines => List.unmodifiable(_lines);
+
+  /// 复制出来的一段文字：[header] 是第一行（版本、安卓版本、型号、时间），[sections] 是"声音"
+  /// "现在的视频"这些现场的情况，后面接最近 3 次启动、起播（每种一行）、录制、校准、出错、声音和
+  /// 识别。最多 [maxCopy] 个字：放不下时每组至少留最近 3 条，从字数最多的那组丢最旧的。
+  String report({
+    required String header,
+    Map<String, String> sections = const {},
+  }) {
+    final latencyLines = latencySummary();
+    final logs = <String, List<String>>{
+      '启动（最近 3 次）': recent(launch, 3),
+      '录制（最近 20 条）': recent(take, 20),
+      '校准（最近 5 次）': recent(calibrate, 5),
+      '出错（最近 20 条）': recent(error, 20),
+      // 照记下来的顺序取，不排序（时间没写年份，跨年会排反）。
+      '声音和识别': _last(
+        _lines.where((l) => l.contains(' $sound ') || l.contains(' $detect ')),
+        20,
+      ),
+    };
+    String build() {
+      final b = StringBuffer(header);
+      sections.forEach((k, v) => b.write('\n【$k】$v'));
+      if (latencyLines.isNotEmpty) {
+        b.write('\n【起播（最近 10 次，* 是没计入的）】');
+        for (final l in latencyLines) {
+          b.write('\n$l');
+        }
+      }
+      logs.forEach((k, v) {
+        if (v.isEmpty) return;
+        b.write('\n【$k】');
+        for (final l in v) {
+          b.write('\n$l');
+        }
+      });
+      return b.toString();
+    }
+
+    var text = build();
+    while (text.length > maxCopy) {
+      MapEntry<String, List<String>>? most;
+      var mostChars = 0;
+      for (final e in logs.entries) {
+        if (e.value.length <= 3) continue;
+        final chars = e.value.fold<int>(0, (n, l) => n + l.length);
+        if (chars > mostChars) {
+          most = e;
+          mostChars = chars;
+        }
+      }
+      if (most == null) return text.substring(0, maxCopy);
+      most.value.removeAt(0);
+      text = build();
+    }
+    return text;
+  }
+
+  static const _kinds = <String, String>{
+    'kind=resume': '停着开始',
+    'kind=seek': '跳回',
+    'kind=cont': '接着放',
+    ' probe ': '跳好',
+    ' 录制页 ': '录制页',
+  };
+
+  static const _outputs = <String, String>{
+    'speaker': '外放',
+    'wired': '有线',
+    'usb': 'USB',
+    'bluetooth': '蓝牙',
+  };
+
+  /// 起播每种、每种输出一行：`跳回（外放）：88 90 87* 91 ms，现在估计 89`（最近 10 次）。
+  List<String> latencySummary() {
+    final all = recent(latency, 100000);
+    final out = <String>[];
+    for (final MapEntry(key: mark, value: name) in _kinds.entries) {
+      final byOutput = <String, List<String>>{};
+      for (final l in all.where((l) => l.contains(mark))) {
+        final o = RegExp(r'output=(\S+)').firstMatch(l)?.group(1) ?? '?';
+        (byOutput[o] ??= []).add(l);
+      }
+      byOutput.forEach((o, lines) {
+        final last = _last(lines, 10);
+        final values = [
+          for (final l in last)
+            '${RegExp(r'(?:measured|seek-ready)=(-?\d+)ms').firstMatch(l)?.group(1) ?? '?'}'
+                '${l.contains('不计入') ? '*' : ''}',
+        ];
+        final next = RegExp(r'next=(-?\d+)ms').firstMatch(last.last)?.group(1);
+        out.add(
+          '$name（${_outputs[o] ?? o}）：${values.join(' ')} ms'
+          '${next == null ? '' : '，现在估计 $next'}',
+        );
+      });
+    }
+    return out;
+  }
+
+  /// 文件路径的开头：手机上 App 能碰到的文件都在这几处下面。
+  static const _roots =
+      r'(?:(?:content|file)://\S*?|/data/|/storage/|/sdcard/|/mnt/)';
+
+  /// 文件的扩展名：路径换到这里为止（下载的文件名一定带空格、括号，`标题 [1080P 高清] BV….mp4`）。
+  static const _exts =
+      r'(?:mp4|m4s|m4a|part|mov|mkv|webm|3gp|aac|wav|mp3|jpg|jpeg|png|json|txt|tmp)';
+
+  /// 洗掉不能出现的：文件路径（从 [_roots] 一直换到扩展名，找不到扩展名就换到行尾，中间的空格
+  /// 和标点都算进去）、链接、BV 号、av 号。`package:dance_coach/...:行号` 这种调用栈不动。
+  static String sanitize(String s) => s
+      .replaceAll(
+        RegExp('$_roots[^\\n]*?\\.$_exts(?![0-9A-Za-z])', caseSensitive: false),
+        '<文件>',
+      )
+      .replaceAll(RegExp('$_roots[^\\n]*'), '<文件>')
+      .replaceAll(RegExp(r'https?://\S+'), '<链接>')
+      .replaceAll(RegExp(r'BV[0-9A-Za-z]{10}'), '<BV号>')
+      .replaceAll(RegExp(r'\bav\d{4,}\b', caseSensitive: false), '<av号>');
+}

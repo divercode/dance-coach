@@ -7,6 +7,7 @@ import '../bili/bili_client.dart';
 import '../bili/bili_downloads.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
+import '../test_log.dart';
 import '../video_library.dart';
 
 /// 从 B 站下载视频。下载完成或在“我的视频”里点一个视频，会把文件路径返回给播放页。
@@ -100,6 +101,8 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   }
 
   void _setError(String? e) {
+    // 测试记录里链接、路径会洗掉（OPT-13）；只记出错的那句，不记输入的分享文字。
+    if (e != null) TestLog.instance.add(TestLog.error, 'B 站：$e');
     if (mounted) setState(() => _error = e);
   }
 

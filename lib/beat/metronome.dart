@@ -5,6 +5,7 @@ import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../test_log.dart';
 import 'beat_grid.dart';
 
 /// 报数素材：10 段声音和每段的听感起点（毫秒），顺序同 [ClickSound.voiceAssets]。
@@ -240,6 +241,10 @@ class ClickSound extends ChangeNotifier {
             _failStreak = 0;
             if (problems.isNotEmpty) {
               debugPrint('ClickSound: loaded with $_engine after: $_error');
+              TestLog.instance.add(
+                TestLog.sound,
+                '报数声音换成 $_engine 才载入好：$_error',
+              );
             }
             _sendActive(); // 新载入的兼容方式先停着，要响时再恢复
             _set(ClickStatus.ready);
@@ -257,6 +262,7 @@ class ClickSound extends ChangeNotifier {
     _engine = null;
     _error = problems.join('；');
     debugPrint('ClickSound: load failed: $_error');
+    TestLog.instance.add(TestLog.error, '报数声音载入失败：$_error');
     _set(ClickStatus.failed);
   }
 
@@ -322,6 +328,7 @@ class ClickSound extends ChangeNotifier {
     if (_disposed) return;
     _failStreak++;
     debugPrint('ClickSound: play failed ($_failStreak): $why');
+    TestLog.instance.add(TestLog.error, '报数声音放不出来（$_failStreak）：$why');
     if (_failStreak < _failLimit || _status == ClickStatus.loading) return;
     _failStreak = 0;
     // 重新载入一次：原来用 SoundPool 的先再试 SoundPool，再换 AudioTrack。

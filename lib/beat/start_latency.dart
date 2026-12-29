@@ -7,6 +7,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../test_log.dart';
 import 'beat_grid.dart';
 
 /// 起播的种类：从停着开始播（resume），还是播放中直接跳回（seek）。分开记、分开用（E2）。
@@ -413,6 +414,11 @@ class StartLatencyTracker extends ChangeNotifier {
     if (o == null) return;
     if (o != _output) {
       debugPrint('audio output $_output -> $o ($raw)');
+      // 测试记录只写种类：输出键里带着蓝牙设备（OPT-13 2.3）。
+      TestLog.instance.add(
+        TestLog.sound,
+        '输出 ${AudioOutput.kindOf(_output)} → ${AudioOutput.kindOf(o)}',
+      );
       _output = o;
       notifyListeners();
     }
@@ -422,6 +428,10 @@ class StartLatencyTracker extends ChangeNotifier {
         final r = await _ch.invokeMethod<Object?>('outputLatency');
         v = pickSystemLatency(r);
         debugPrint('system output latency $r -> ${v ?? '默认'}');
+        TestLog.instance.add(
+          TestLog.sound,
+          '系统报的蓝牙延迟 ${v == null ? '没有' : '${v}ms'}',
+        );
       } catch (_) {}
       if (v != _bluetoothDefaultMs) {
         _bluetoothDefaultMs = v;
@@ -496,6 +506,11 @@ class StartLatencyTracker extends ChangeNotifier {
       'start latency probe seek-ready=${ms}ms segment=$seg'
       '${ok ? '' : ' (不计入)'}',
     );
+    TestLog.instance.add(
+      TestLog.latency,
+      '练习 probe seek-ready=${ms}ms output=${AudioOutput.kindOf(_output)}'
+      '${ok ? '' : ' (不计入)'}',
+    );
     save?.call(_model);
     if (ok) notifyListeners();
   }
@@ -519,6 +534,12 @@ class StartLatencyTracker extends ChangeNotifier {
           : ms > StartLatencyModel.maxMs
           ? ' (超过 ${StartLatencyModel.maxMs}ms，不计入)'
           : ' (和这一段差得太多，先不计入)'}',
+    );
+    TestLog.instance.add(
+      TestLog.latency,
+      '练习 kind=${kind.name} measured=${ms}ms estimate=${used}ms '
+      'next=${est()}ms output=${AudioOutput.kindOf(_output)}'
+      '${ok ? '' : ' (不计入)'}',
     );
     save?.call(_model);
     if (ok) notifyListeners();

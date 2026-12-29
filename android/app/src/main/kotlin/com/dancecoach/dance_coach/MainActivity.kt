@@ -28,6 +28,33 @@ private const val TAG = "DanceCoach"
 private const val REQ_MIC = 7305
 
 class MainActivity : FlutterActivity() {
+    private fun appInfo(): Map<String, Any?> {
+        val info = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+        } catch (e: Exception) {
+            null
+        }
+        val code = info?.let {
+            if (Build.VERSION.SDK_INT >= 28) it.longVersionCode
+            else @Suppress("DEPRECATION") it.versionCode.toLong()
+        }
+        return mapOf(
+            "versionName" to info?.versionName,
+            "versionCode" to code,
+            "model" to "${Build.MANUFACTURER} ${Build.MODEL}",
+            "android" to Build.VERSION.RELEASE,
+            "sdk" to Build.VERSION.SDK_INT,
+        )
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: MethodChannel? = null
     private val exporter by lazy { StackExporter(applicationContext, mainHandler) }
@@ -187,6 +214,9 @@ class MainActivity : FlutterActivity() {
                 "micStop" -> result.success(mic.stop())
                 "audioOutput" -> result.success(audioOutput())
                 "outputLatency" -> result.success(outputLatencies())
+                // OPT-13：版本号（安装包的 versionName / versionCode，分架构的包已经加了 2000，
+                // 照系统报的给）、手机型号、安卓版本。
+                "appInfo" -> result.success(appInfo())
                 "canEncode" -> {
                     val w = call.argument<Number>("width")?.toInt() ?: 1080
                     val h = call.argument<Number>("height")?.toInt() ?: 1920

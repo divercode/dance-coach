@@ -15,6 +15,7 @@ import '../practice_engine.dart';
 import '../skin/skin.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
+import '../test_log.dart';
 import '../tick_sound.dart';
 import '../video_port.dart';
 import 'compare_page.dart';
@@ -124,6 +125,11 @@ void _recordStartSample(Duration measured) {
     'next=${own.estimateMs(out, StartKind.resume)}ms output=$out'
     '${ok ? '' : ' (不计入)'}',
   );
+  TestLog.instance.add(
+    TestLog.latency,
+    '录制页 measured=${ms}ms next=${own.estimateMs(out, StartKind.resume)}ms '
+    'output=${AudioOutput.kindOf(out)}${ok ? '' : ' (不计入)'}',
+  );
   Store.saveRecordStartLatency(own).catchError((Object _) {});
 }
 
@@ -160,14 +166,15 @@ class _TakeLog {
     String session(Duration? d) =>
         d == null || sessionAt == null ? '-' : at(sessionAt! + d);
     String len(Duration? d) => d == null ? '-' : '${d.inMilliseconds}';
-    debugPrint(
-      'record take reason=$reason walk=${walkInSec}s '
-      'camStart=${at(cameraStart)} camReady=${at(cameraReady)} '
-      'lastTick=${at(lastTick)} play=${at(playCommand)} '
-      'started=${session(startedSession)} passA=${session(passASession)} '
-      'stop=${session(stopSession)} trim=${len(trim)} '
-      'source=${len(sourceSpan)} recording=${len(recordingSpan)}',
-    );
+    final line =
+        'record take reason=$reason walk=${walkInSec}s '
+        'camStart=${at(cameraStart)} camReady=${at(cameraReady)} '
+        'lastTick=${at(lastTick)} play=${at(playCommand)} '
+        'started=${session(startedSession)} passA=${session(passASession)} '
+        'stop=${session(stopSession)} trim=${len(trim)} '
+        'source=${len(sourceSpan)} recording=${len(recordingSpan)}';
+    debugPrint(line);
+    TestLog.instance.add(TestLog.take, line);
   }
 }
 
@@ -621,6 +628,7 @@ class _RecordPageState extends State<RecordPage>
         hint.cancel();
         _waitingOldText = null;
         if (!stale()) {
+          TestLog.instance.add(TestLog.error, '录制页：上一次的摄像头 10 秒还没关掉');
           _fail('摄像头还没关掉，请把舞蹈跟练完全关掉再打开', retry: true);
         }
         return;
@@ -709,11 +717,16 @@ class _RecordPageState extends State<RecordPage>
           retry: true,
         );
         debugPrint('DanceCoach camera open failed: ${e.code} ${e.description}');
+        TestLog.instance.add(
+          TestLog.error,
+          '摄像头打不开：${e.code} ${e.description}',
+        );
       }
     } catch (e) {
       if (!stale()) {
         _fail('准备失败。请点"重试"；还不行就退出这一页再进来。', retry: true);
         debugPrint('DanceCoach record prepare failed: $e');
+        TestLog.instance.add(TestLog.error, '录制页准备失败：$e');
       }
     } finally {
       if (serial == _watchSerial) _stopPrepareWatch();
@@ -772,6 +785,11 @@ class _RecordPageState extends State<RecordPage>
   void _prepareTooSlow(int serial) {
     _stopPrepareWatch();
     if (serial != _prepareSerial || !mounted) return;
+    TestLog.instance.add(
+      TestLog.error,
+      '录制页准备 10 秒没好（摄像头${_halfCamera == null ? '没建' : '建了'}、'
+      '原视频${_halfVideo == null ? '没建' : '建了'}）',
+    );
     _abandonedSerial = serial;
     _prepareSerial++; // 卡住的那一次过期
     _release(_halfCamera, _halfVideo, null);
@@ -1186,6 +1204,7 @@ class _RecordPageState extends State<RecordPage>
       if (attempt != _attempt) return;
       await _abortRecording();
       debugPrint('DanceCoach record start failed: $e');
+      TestLog.instance.add(TestLog.error, '开始录制失败：$e');
       _logTake('start-failed');
       _failAndRelease('摄像头没能开始录。请点"重试"重新准备。');
     } finally {
@@ -1784,6 +1803,7 @@ class _RecordPageState extends State<RecordPage>
       // 停录报错：和超时一样放掉摄像头、写中文、给"重试"，英文只进日志（第四批验收）。
       _recordingStarted = false;
       debugPrint('DanceCoach record stop failed: $e');
+      TestLog.instance.add(TestLog.error, '停录失败：$e');
       _logTake('save-failed');
       _failAndRelease('这条录像没能保存。请点"重试"重新准备。');
     }
@@ -1898,7 +1918,13 @@ class _RecordPageState extends State<RecordPage>
                       gradient: LinearGradient(
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
-                        colors: [Color(0x99000000), Color(0x00000000)],
+                        // 先保持 60% 到标题字的下沿再变淡：纯白视频上白字也有 5.7 : 1（OPT-14）。
+                        colors: [
+                          Color(0x99000000),
+                          Color(0x99000000),
+                          Color(0x00000000),
+                        ],
+                        stops: [0, 0.6, 1],
                       ),
                     ),
                   ),

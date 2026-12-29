@@ -10,6 +10,7 @@ import '../models.dart';
 import '../native_bridge.dart';
 import '../skin/skin.dart';
 import '../store.dart';
+import '../test_log.dart';
 import 'compare_math.dart';
 
 /// 录完后的对比页：先把原视频（A→B 段，上）和自己的录像（下）合成一个视频，
@@ -222,6 +223,7 @@ class _ComparePageState extends State<ComparePage> {
       });
       await _compose();
     } catch (e) {
+      TestLog.instance.add(TestLog.error, '打不开录像：${_reason(e)}');
       if (mounted) setState(() => _error = '打不开录像：${_reason(e)}');
     }
   }
@@ -276,6 +278,7 @@ class _ComparePageState extends State<ComparePage> {
       return;
     } catch (e) {
       _deleteQuietly(out);
+      TestLog.instance.add(TestLog.error, '合成失败：${_reason(e)}');
       if (!mounted || gen != _generation) return;
       setState(() {
         _composing = false;
@@ -301,6 +304,7 @@ class _ComparePageState extends State<ComparePage> {
     } catch (e) {
       await next.dispose();
       _deleteQuietly(out);
+      TestLog.instance.add(TestLog.error, '合成的视频打不开：${_reason(e)}');
       if (mounted && gen == _generation) {
         // 按合成失败处理（验收第 14 条）：第一次就去失败页；改设置后的这一次就标记
         // "画面没更新"，不能把旧的当成新的存下来。
