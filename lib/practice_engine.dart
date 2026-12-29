@@ -1528,7 +1528,18 @@ class PracticeEngine extends ChangeNotifier {
 
   Future<void> seek(Duration target) => _serial(() async {
     _cancelJump();
-    final t = _clamp(target);
+    var t = _clamp(target);
+    // 循环练习播放中拖到这一遍的终点或以后（包括视频最末尾）：直接回到这一遍的起点接着放，
+    // 不休息、不倒计时，遍数、步数都不变（OPT-11 2.5）。在发给播放器之前就换目标：先跳过去、
+    // 走到终点再跳回的话，节拍器一过终点就念"一"；拖到最末尾时插件的"放完了"有时比跳回的
+    // 命令晚到，会把跳回盖掉，画面停住不走。头半遍里的（还没开始算遍数）从这时起算第 1 遍。
+    if (_phase == PracticePhase.playing && looping && t >= loopB) {
+      if (_loopIndex == 0) {
+        _loopIndex = 1;
+        await _applyLoopSpeed();
+      }
+      t = startPoint;
+    }
     if (_phase == PracticePhase.countdown || _phase == PracticePhase.resting) {
       await _cancelToIdle();
     }
