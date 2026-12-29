@@ -120,13 +120,13 @@ void main() {
         if (walk > 0) {
           expect(find.text('走到镜头前'), findsOneWidget);
           expect(find.text('$walk'), findsOneWidget, reason: '大字显示剩余秒数');
-          expect(find.text('马上开始'), findsOneWidget);
+          expect(find.text('马上开始').hitTestable(), findsOneWidget);
           expect(find.text('取消'), findsOneWidget);
           await pumpTo(tester, t0, ms(1500));
           expect(find.text('${walk - 1}'), findsOneWidget);
         } else {
           expect(find.text('正在打开录像…'), findsOneWidget);
-          expect(find.text('马上开始'), findsNothing);
+          expect(find.text('马上开始').hitTestable(), findsNothing);
         }
         await pumpUntil(tester, () => fakeTicks.isNotEmpty);
         final cameraAt = msBetween(t0, f.camera.startCalledAt!);
@@ -299,6 +299,50 @@ void main() {
       expect(fakeTicks.first.at.isBefore(t0.add(sec(10))), isTrue);
       await tester.pump(sec(2));
       expect(fakeCues, hasLength(2), reason: '跳过以后剩下的提示音不响');
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await finishUp(tester);
+    });
+
+    // 产品经理验收 2c9081a：点完"马上开始"它不见了，"取消"挪到正中间，点在右边那一截连点两下，
+    // 第二下落在"取消"上。现在"马上开始"的位置留着，"取消"一直不动。
+    for (final gap in [50, 150, 300]) {
+      testWidgets('点在"马上开始"右边那一截连点两下（隔 ${gap}ms）：不会取消', (tester) async {
+        final f = installFakes(tester, walkInSec: 10);
+        f.camera.firstFrameDelay = ms(1500);
+        await tester.pumpWidget(page());
+        final t0 = await tapStart(tester);
+        await pumpTo(tester, t0, sec(1));
+        final skip = tester.getRect(find.text('马上开始'));
+        final cancel = tester.getRect(find.text('取消'));
+        final at = tester
+            .getRect(find.byKey(const ValueKey('record-skip-walk')))
+            .centerRight
+            .translate(-6, 0);
+        await tester.tapAt(at);
+        await tester.pump(ms(gap));
+        await tester.tapAt(at);
+        await tester.pump(ms(20));
+        expect(find.text('开始'), findsNothing, reason: '第二下没有落在"取消"上');
+        expect(find.text('正在打开录像…'), findsOneWidget);
+        expect(tester.getRect(find.text('取消')), cancel, reason: '"取消"没挪');
+        expect(tester.getRect(find.text('马上开始')), skip, reason: '位置留着');
+        await pumpUntil(tester, () => fakeTicks.isNotEmpty);
+        expect(tester.getRect(find.text('取消')), cancel, reason: '数拍时也没挪');
+        await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+        await finishUp(tester);
+      });
+    }
+
+    testWidgets('走位 0 秒：打开录像、数拍时"取消"也在同一个位置', (tester) async {
+      final f = installFakes(tester, walkInSec: 0);
+      f.camera.firstFrameDelay = ms(800);
+      await tester.pumpWidget(page());
+      await tapStart(tester);
+      await tester.pump(ms(20));
+      expect(find.text('正在打开录像…'), findsOneWidget);
+      final cancel = tester.getRect(find.text('取消'));
+      await pumpUntil(tester, () => fakeTicks.isNotEmpty);
+      expect(tester.getRect(find.text('取消')), cancel);
       await pumpUntil(tester, () => f.native.exports.isNotEmpty);
       await finishUp(tester);
     });

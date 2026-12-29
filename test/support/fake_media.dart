@@ -511,6 +511,12 @@ class FakeNative {
   int clickLoads = 0;
   int clickReleases = 0;
   final List<({DateTime at, int sound})> clickPlays = [];
+
+  /// 报数声音载入都失败（OPT-10 第二批验收第 2 条）。
+  bool clickLoadFails = false;
+
+  /// 发声通道开、关的每一次（`clickActive`，第二批验收第 1 条）。
+  final List<bool> clickActives = [];
   Clock? clock;
 
   /// 合成要报错时设成错误信息。
@@ -536,7 +542,17 @@ class FakeNative {
       switch (call.method) {
         case 'clickLoad':
           clickLoads++;
+          if (clickLoadFails) {
+            return {
+              'ok': false,
+              'engine': (call.arguments as Map)['mode'],
+              'detail': '假的载入失败',
+            };
+          }
           return {'ok': true, 'engine': (call.arguments as Map)['mode']};
+        case 'clickActive':
+          clickActives.add((call.arguments as Map)['active'] as bool);
+          return null;
         case 'clickPlay':
           clickPlays.add((
             at: clock?.now() ?? DateTime.now(),
@@ -634,9 +650,7 @@ Clock? _tickClock;
   VideoPlayerPlatform.instance = video;
   // 录制页的走位时间（OPT-10 2.3）：之前的用例都是按点"开始"马上让摄像头录写的，默认 0 秒；
   // 测走位的传 10 之类，传 null 是没存过（用默认的 10 秒）。
-  SharedPreferences.setMockInitialValues({
-    'recordWalkInSec': ?walkInSec,
-  });
+  SharedPreferences.setMockInitialValues({'recordWalkInSec': ?walkInSec});
   recordStopwatch = () => clock.stopwatch();
   recordTickSound = SilentTick.new;
   fakeTicks.clear();

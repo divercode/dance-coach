@@ -994,9 +994,15 @@ class PracticeEngine extends ChangeNotifier {
         loopIndex == 1;
   }
 
+  /// 要提前发声时，整体等的时间再多留这么多：正好等于提前量的话，主线程稍微一忙第一声就来不及
+  /// 提前（OPT-10 第二批验收第 6 条：36 次里 9 次晚 40～70ms）。只是开始数之前多等一下，
+  /// 每一声和最后一声到第一拍的间隔不变。
+  static const Duration countdownMargin = Duration(milliseconds: 50);
+
   Duration _countdownWait() {
-    final d = countdownLead?.call() ?? Duration.zero;
-    if (d <= Duration.zero) return Duration.zero;
+    final lead = countdownLead?.call() ?? Duration.zero;
+    if (lead <= Duration.zero) return Duration.zero;
+    final d = lead + countdownMargin;
     return d > _maxCountdownWait ? _maxCountdownWait : d;
   }
 

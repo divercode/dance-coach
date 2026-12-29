@@ -265,9 +265,13 @@ class _RecordPageState extends State<RecordPage>
   bool get _canVoice =>
       widget.grid != null && widget.metronome != null && widget.click != null;
 
-  /// 这一条真的报数：开关开着、声音已经载入好了。
-  bool get _voiceOn =>
-      _voice && _canVoice && widget.click!.status == ClickStatus.ready;
+  /// 这一条真的报数：点"开始"时开关开着、声音已经载入好了，定下来一直用到停（声音正好在录的
+  /// 时候才载入好，也不会半路开始报数，第二批验收第 4 条）。
+  bool _voiceOn = false;
+
+  /// 报数的声音载入失败了（第二批验收第 2 条：开关变灰，写练习页那句提示）。
+  bool get _voiceFailed =>
+      _canVoice && widget.click!.status == ClickStatus.failed;
 
   /// 按练习页的节拍器打拍子（报数开着时）。
   late final MetronomeDriver? _metro = widget.click == null
@@ -281,10 +285,14 @@ class _RecordPageState extends State<RecordPage>
   /// 这一条报数用的声音提前量（毫秒），点"开始"时按练习页现在用的发声方式现取。
   int _voiceLeadMs = 0;
 
-  /// 停掉还没响的报数（不释放声音，2.2）。
-  void _stopVoice() {
+  /// 停掉还没响的报数（不释放声音，2.2），关掉这一条打开的发声通道（第二批验收第 1 条：
+  /// 兼容发声时一直开着会空写静音）。[deactivate] 为 false：`dispose` 里不关，点"重录"时
+  /// 新的一页已经打开了它。
+  void _stopVoice({bool deactivate = true}) {
     _metro?.reset();
     _metro?.cancelPrime();
+    if (_voiceOn && deactivate) widget.click!.setActive(false);
+    _voiceOn = false;
   }
 
   /// 这一条用的声音提前量（毫秒），点"开始"时现取。
@@ -408,7 +416,7 @@ class _RecordPageState extends State<RecordPage>
     WidgetsBinding.instance.removeObserver(this);
     _attempt++;
     _cancelTicks();
-    _stopVoice();
+    _stopVoice(deactivate: false);
     _watch?.cancel();
     _ticker.dispose();
     _engine?.dispose();
@@ -753,6 +761,7 @@ class _RecordPageState extends State<RecordPage>
     if (camera == null || video == null || engine == null) return;
     final attempt = ++_attempt;
     _leadMs = widget.soundLead?.call() ?? 0;
+    _voiceOn = _voice && _canVoice && widget.click!.status == ClickStatus.ready;
     // 报数（2.2）：按练习页现在用的发声方式取提前量；打开发声通道（练习页切回前台时会把它
     // 关掉，2.6）；原视频按"音乐音量"压低，报数关着时原音量。
     if (_voiceOn) {
@@ -1420,13 +1429,20 @@ class _RecordPageState extends State<RecordPage>
             spacing: 12,
             alignment: WrapAlignment.center,
             children: [
-              if (_stage == _Stage.walkIn)
-                FilledButton.icon(
+              // 不走位时"马上开始"不见了，但位置留着：几个阶段里"取消"一直在同一个地方，
+              // 连点"马上开始"时第二下不会落在挪过来的"取消"上（产品经理验收 2c9081a）。
+              Visibility(
+                visible: _stage == _Stage.walkIn,
+                maintainSize: true,
+                maintainAnimation: true,
+                maintainState: true,
+                child: FilledButton.icon(
                   key: const ValueKey('record-skip-walk'),
-                  onPressed: _skipWalk,
+                  onPressed: _stage == _Stage.walkIn ? _skipWalk : null,
                   icon: const Icon(Icons.play_arrow),
                   label: const Text('马上开始'),
                 ),
+              ),
               FilledButton.tonalIcon(
                 key: const ValueKey('record-cancel'),
                 onPressed: _cancelCountdown,
@@ -1586,25 +1602,58 @@ class _RecordPageState extends State<RecordPage>
               ),
             ),
           // 录制页的"报数"开关（2.2）：进来时和练习页一样，可以关、也可以开；没有网格时不显示。
+          // 点"报数"两个字也能切换，读屏念"报数，开关"（第二批验收第 3 条）；声音没载入成功时
+          // 开关变灰、写练习页那句提示（第 2 条）。
           if (_stage == _Stage.ready && _canVoice)
-            Container(
-              margin: const EdgeInsets.only(bottom: 8),
-              padding: const EdgeInsets.only(left: 14, right: 4),
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.6),
-                borderRadius: BorderRadius.circular(12),
-              ),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Text('报数', style: TextStyle(color: Colors.white)),
-                  Switch(
-                    key: const ValueKey('record-voice'),
-                    value: _voice,
-                    onChanged: (v) => setState(() => _voice = v),
+            ListenableBuilder(
+              listenable: widget.click!,
+              builder: (context, _) {
+                final failed = _voiceFailed;
+                void toggle(bool v) => setState(() => _voice = v);
+                return Container(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  padding: const EdgeInsets.only(left: 14, right: 4),
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(12),
                   ),
-                ],
-              ),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      MergeSemantics(
+                        child: GestureDetector(
+                          behavior: HitTestBehavior.opaque,
+                          onTap: failed ? null : () => toggle(!_voice),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                '报数',
+                                style: TextStyle(
+                                  color: failed ? Colors.white54 : Colors.white,
+                                ),
+                              ),
+                              Switch(
+                                key: const ValueKey('record-voice'),
+                                value: _voice && !failed,
+                                onChanged: failed ? null : toggle,
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                      if (failed)
+                        const Padding(
+                          padding: EdgeInsets.only(right: 10, bottom: 8),
+                          child: Text(
+                            ClickSound.failedMessage,
+                            style: TextStyle(color: Colors.white70),
+                          ),
+                        ),
+                    ],
+                  ),
+                );
+              },
             ),
           if (hint != null)
             Container(

@@ -305,4 +305,111 @@ void main() {
     expect(f.native.clickReleases, 0, reason: '不释放');
     expect(click.status, ClickStatus.ready, reason: '回到练习页马上能响');
   });
+
+  group('第二批验收的小问题（产品经理验收 7d52b8b）', () {
+    testWidgets('第 1 条：录完、取消都关掉发声通道；重录时新的一页打开的不被旧的一页关掉', (tester) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      final click = await loadedClick(tester);
+      await tester.pumpWidget(page(click: click, metronome: metro()));
+      await tapStart(tester);
+      expect(f.native.clickActives.last, isTrue, reason: '点"开始"时打开');
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      expect(f.native.clickActives.last, isFalse, reason: '录完停在对比页时关掉');
+      await pumpUntil(tester, () => find.text('重录').evaluate().isNotEmpty);
+      await retake(tester);
+      await tapStart(tester);
+      final src = f.video.source!;
+      await pumpUntil(tester, () => src.startedAt != null);
+      await tester.pump(ms(300));
+      expect(f.native.clickActives.last, isTrue, reason: '重录的这一条录的时候开着');
+      await pumpUntil(tester, () => f.native.exports.length >= 2);
+      expect(f.native.clickActives.last, isFalse);
+      // 再录一条，数拍时取消：关掉。
+      await pumpUntil(tester, () => find.text('重录').evaluate().isNotEmpty);
+      await retake(tester);
+      await tapStart(tester);
+      await pumpUntil(tester, () => f.native.clickPlays.length >= 2);
+      expect(f.native.clickActives.last, isTrue);
+      await tester.tap(find.text('取消'));
+      await tester.pump(sec(1));
+      expect(f.native.clickActives.last, isFalse, reason: '取消后关掉');
+      await finishUp(tester);
+    });
+
+    testWidgets('第 2 条：报数的声音没载入成功：开关变灰，写练习页那句提示，录的时候用滴答声', (tester) async {
+      final f = installFakes(tester);
+      f.native.clickLoadFails = true;
+      seedRecordLatency(120);
+      final click = ClickSound(voiceLoader: fakeVoice);
+      click.init();
+      for (var i = 0; i < 300 && click.status != ClickStatus.failed; i++) {
+        await tester.pump(ms(10));
+      }
+      expect(click.status, ClickStatus.failed);
+      await tester.pumpWidget(page(click: click, metronome: metro()));
+      await tapStart(tester);
+      // 回到可以开始那一页之前先看一眼：在"开始"那一页查。
+      await tester.tap(find.text('取消'));
+      await tester.pump(sec(1));
+      final sw = tester.widget<Switch>(
+        find.byKey(const ValueKey('record-voice')),
+      );
+      expect(sw.onChanged, isNull, reason: '开关变灰');
+      expect(sw.value, isFalse);
+      expect(find.text(ClickSound.failedMessage), findsOneWidget);
+      await tapStart(tester);
+      await pumpUntil(tester, () => fakeTicks.length >= 4);
+      expect(f.native.clickPlays, isEmpty);
+      await finishUp(tester);
+    });
+
+    testWidgets('第 3 条：点"报数"两个字也能切换，读屏念"报数"', (tester) async {
+      installFakes(tester);
+      final click = await loadedClick(tester);
+      final semantics = tester.ensureSemantics();
+      await tester.pumpWidget(page(click: click, metronome: metro()));
+      await tester.pump();
+      for (var i = 0; i < 500; i++) {
+        if (find.text('开始').evaluate().isNotEmpty) break;
+        await tester.pump(ms(20));
+      }
+      Switch sw() =>
+          tester.widget<Switch>(find.byKey(const ValueKey('record-voice')));
+      expect(sw().value, isTrue);
+      expect(
+        tester.getSemantics(find.byKey(const ValueKey('record-voice'))),
+        isSemantics(label: '报数', hasToggledState: true),
+      );
+      await tester.tap(find.text('报数'));
+      await tester.pump();
+      expect(sw().value, isFalse);
+      await tester.tap(find.text('报数'));
+      await tester.pump();
+      expect(sw().value, isTrue);
+      semantics.dispose();
+      await finishUp(tester);
+    });
+
+    testWidgets('第 4 条：声音正好在录的时候才载入好：这一条不报数，下一条才报', (tester) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      final click = ClickSound(voiceLoader: fakeVoice);
+      await tester.pumpWidget(page(click: click, metronome: metro()));
+      await tapStart(tester);
+      click.init(); // 点完"开始"才载入好
+      final src = f.video.source!;
+      await pumpUntil(tester, () => src.startedAt != null);
+      expect(click.status, ClickStatus.ready);
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      expect(f.native.clickPlays, isEmpty, reason: '不会半路开始报数');
+      expect(fakeTicks, hasLength(4), reason: '这一条用滴答声数');
+      await pumpUntil(tester, () => find.text('重录').evaluate().isNotEmpty);
+      await retake(tester);
+      await tapStart(tester);
+      await pumpUntil(tester, () => f.native.exports.length >= 2);
+      expect(f.native.clickPlays, isNotEmpty, reason: '下一条报数');
+      await finishUp(tester);
+    });
+  });
 }
