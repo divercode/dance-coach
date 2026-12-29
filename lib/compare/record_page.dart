@@ -237,30 +237,43 @@ void _release(
 /// 每台摄像头这一条录像的停录（同一条录像只叫停一次）。
 final Expando<Future<XFile>> _stops = Expando<Future<XFile>>('stop');
 
+/// 这一条的停录已经成功回来了：文件已经有了着落（交给对比页、或者删掉），释放时不再管它
+/// （产品经理读 09ff590 时发现：不这样的话，录制页拆掉时会把交给对比页的录像删掉）。
+final Expando<bool> _stopDone = Expando<bool>('stopDone');
+
+/// 这一条的停录已经等满过一次、放弃了：晚到的文件到了就删掉。
+final Expando<bool> _stopGaveUp = Expando<bool>('stopGaveUp');
+
+/// 新的一条录像开始录之前调：还没叫停过。
+void _resetStop(CameraController camera) {
+  _stops[camera] = null;
+  _stopDone[camera] = null;
+  _stopGaveUp[camera] = null;
+}
+
 /// 停掉 [camera] 上这一条录像：同一条录像只叫停一次，再叫拿到的是同一个 Future（OPT-10 第四批
 /// 验收第 1 条：`android_camera_camerax` 一条录像只有一个 Finalize 事件，停两次的话没等到的那次
 /// 一直挂着，下一条开始录以后把下一条的 Finalize 抢走，之后每一条都"保存录像超时"）。
-Future<XFile> _stopOnce(CameraController camera) =>
-    _stops[camera] ??= camera.stopVideoRecording();
+Future<XFile> _stopOnce(CameraController camera) {
+  final had = _stops[camera];
+  if (had != null) return had;
+  final stop = camera.stopVideoRecording();
+  stop.then<void>((_) => _stopDone[camera] = true, onError: (Object _) {});
+  return _stops[camera] = stop;
+}
 
-/// 这台摄像头上有没停完的录像：在录，或者已经叫停了还没回来。
-bool _stopPending(CameraController camera) =>
-    camera.value.isRecordingVideo || _stops[camera] != null;
+/// 这台摄像头上有没停完的录像：在录、还没叫停，或者叫停了还没回来（报错的也算，摄像头要放掉）。
+bool _stopPending(CameraController camera) {
+  if (_stops[camera] != null) return _stopDone[camera] != true;
+  return camera.value.isRecordingVideo;
+}
 
-/// 这台摄像头这一条的停录已经等满过一次、放弃了（释放时不再等第二轮）。
-final Expando<bool> _stopGaveUp = Expando<bool>('stopGaveUp');
-
-/// 已经等满过一次的停录，释放时最多再等这么久（晚到的文件趁摄像头还没关掉收下来删掉）。
-/// 新的一页等释放链是 10 秒，这里不能再等 10 秒，不然两边同时到点。
-const Duration _stuckStopExtraWait = Duration(seconds: 5);
-
-/// 等停录最多 [recordStopTimeout]（已经等满过一次的再等 [_stuckStopExtraWait]）；没等到的，
-/// 晚到的文件到了就删掉（不留在缓存里）。
-Future<XFile> _stopWithin(CameraController camera) {
+/// 等停录最多 [limit]；第一次等满还没回来的，晚到的文件到了就删掉（不留在缓存里）。
+Future<XFile> _stopWithin(
+  CameraController camera, {
+  Duration limit = recordStopTimeout,
+}) {
   final stop = _stopOnce(camera);
-  final limit = _stopGaveUp[camera] == true
-      ? _stuckStopExtraWait
-      : recordStopTimeout;
   return stop.timeout(
     limit,
     onTimeout: () {
@@ -273,28 +286,35 @@ Future<XFile> _stopWithin(CameraController camera) {
   );
 }
 
+/// 放掉一台摄像头时，等"开始录制"返回和等停录一共最多这么久，到点直接关掉。新的一页等释放链
+/// 是 10 秒（[_RecordPageState.oldCameraLimit]），这里要比它短，取消时停录卡住、马上返回再进来
+/// 这几种走法才不会写成"摄像头还没关掉"。
+const Duration releaseBudget = Duration(seconds: 8);
+
 Future<void> _releaseNow(
   CameraController? camera,
   VideoPlayerController? video,
   Future<void>? busy, {
   Duration busyLimit = recordStopTimeout,
 }) async {
-  {
-    try {
-      if (busy != null) {
-        await busy.timeout(busyLimit, onTimeout: () {});
-      }
-      if (camera != null && _stopPending(camera)) {
-        final f = await _stopWithin(camera);
-        deleteRecording(f.path);
-      }
-    } catch (_) {}
-    // 播放器放不掉的不用等（2.5）：新的播放器和它不冲突。摄像头要放完，新的才能开。
-    if (video != null) unawaited(video.dispose().catchError((Object _) {}));
-    try {
-      await camera?.dispose();
-    } catch (_) {}
-  }
+  final watch = recordStopwatch()..start();
+  Duration left() => releaseBudget - watch.elapsed;
+  try {
+    if (busy != null) {
+      final wait = busyLimit < releaseBudget ? busyLimit : releaseBudget;
+      await busy.timeout(wait, onTimeout: () {});
+    }
+    // 只管"叫停了还没回来"、或者还在录没叫停的：停成功了的文件已经有了着落。
+    if (camera != null && _stopPending(camera) && left() > Duration.zero) {
+      final f = await _stopWithin(camera, limit: left());
+      deleteRecording(f.path);
+    }
+  } catch (_) {}
+  // 播放器放不掉的不用等（2.5）：新的播放器和它不冲突。摄像头要放完，新的才能开。
+  if (video != null) unawaited(video.dispose().catchError((Object _) {}));
+  try {
+    await camera?.dispose();
+  } catch (_) {}
 }
 
 /// 删掉临时录像。用同步删除：文件不大，而且测试的假时钟里异步文件操作不会完成。
@@ -1134,8 +1154,7 @@ class _RecordPageState extends State<RecordPage>
       _log.sessionAt = _clock.elapsed;
       _log.cameraStart = _clock.elapsed;
       _sourceStartedAt = null;
-      _stops[camera] = null; // 新的一条录像，还没叫停过
-      _stopGaveUp[camera] = null;
+      _resetStop(camera); // 新的一条录像，还没叫停过
       final starting = camera.startVideoRecording();
       _cameraBusy = starting.catchError((Object _) {});
       await starting;
@@ -1166,7 +1185,9 @@ class _RecordPageState extends State<RecordPage>
     } catch (e) {
       if (attempt != _attempt) return;
       await _abortRecording();
-      _fail('开始录制失败：$e');
+      debugPrint('DanceCoach record start failed: $e');
+      _logTake('start-failed');
+      _failAndRelease('摄像头没能开始录。请点"重试"重新准备。');
     } finally {
       limit.cancel();
     }
@@ -1758,18 +1779,28 @@ class _RecordPageState extends State<RecordPage>
     } on TimeoutException {
       _recordingStarted = false;
       _logTake('save-timeout');
-      // 停录卡住的摄像头多半已经不能用了：放掉，点"重试"重新准备（2.5），不用退出这一页。
-      _engine?.dispose();
-      _engine = null;
-      _release(_camera, _video, _cameraBusy);
-      _camera = null;
-      _video = null;
-      _cameraBusy = Future<void>.value();
-      _fail('保存录像超时了，这条没能保存。请点"重试"重新准备。', retry: true);
+      _failAndRelease('保存录像超时了，这条没能保存。请点"重试"重新准备。');
     } catch (e) {
-      await _abortRecording();
-      _fail('结束录制失败：$e');
+      // 停录报错：和超时一样放掉摄像头、写中文、给"重试"，英文只进日志（第四批验收）。
+      _recordingStarted = false;
+      debugPrint('DanceCoach record stop failed: $e');
+      _logTake('save-failed');
+      _failAndRelease('这条录像没能保存。请点"重试"重新准备。');
     }
+  }
+
+  /// 摄像头多半已经不能用了：放掉摄像头和播放器，写 [message]，点"重试"重新准备（2.5），
+  /// 不用退出这一页。
+  void _failAndRelease(String message) {
+    _watch?.cancel();
+    _engine?.dispose();
+    _engine = null;
+    _release(_camera, _video, _cameraBusy);
+    _camera = null;
+    _video = null;
+    _cameraBusy = Future<void>.value();
+    _recordingStarted = false;
+    _fail(message, retry: true);
   }
 
   // ------------------------------------------------------------ 界面
@@ -1855,6 +1886,24 @@ class _RecordPageState extends State<RecordPage>
                   ),
                 ),
               if (_stage == _Stage.failed) _failedView(),
+              // 标题栏底下垫一层渐变的暗色：竖屏、很亮的原视频上白字也看得清（第四批验收）。
+              const Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: 64,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [Color(0x99000000), Color(0x00000000)],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
               _topBar(),
               if (ready && !_counting) _bottomBar(skin),
             ],
@@ -1970,39 +2019,55 @@ class _RecordPageState extends State<RecordPage>
                 ? null
                 : () => Navigator.of(context).maybePop(),
           ),
-          const Text(
-            '录制对比',
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: 18,
-              fontWeight: FontWeight.w700,
+          // 字号很大、屏幕又窄时放不下就省略，不溢出（第四批验收）。
+          const Flexible(
+            child: Text(
+              '录制对比',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                color: Colors.white,
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+              ),
             ),
           ),
           const Spacer(),
           if (recording)
-            DecoratedBox(
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.6),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 6,
+            Flexible(
+              flex: 3,
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  color: Colors.black.withValues(alpha: 0.6),
+                  borderRadius: BorderRadius.circular(999),
                 ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    const Icon(Icons.circle, color: Colors.redAccent, size: 12),
-                    const SizedBox(width: 6),
-                    Text(
-                      '录制中 ${formatTime(_recordedFromA)}',
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontFeatures: [FontFeature.tabularFigures()],
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 12,
+                    vertical: 6,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Icon(
+                        Icons.circle,
+                        color: Colors.redAccent,
+                        size: 12,
                       ),
-                    ),
-                  ],
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(
+                          '录制中 ${formatTime(_recordedFromA)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontFeatures: [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
               ),
             ),

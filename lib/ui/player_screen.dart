@@ -1746,6 +1746,8 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 练习页被盖着（例如在录制页上）：等回到练习页再问，不弹在别的页面上面（OPT-10 第三批
       // 验收：弹在录制页上、没去点它，录到 B 点以后返回会卡在"正在保存录像…"）。
       if (!_onTop) {
+        // 面板上不能一直写"正在识别…"（开着练习设置时，"取消"也没反应）。
+        _beat.setDetecting(false);
         _askWhenOnTop = () {
           if (mounted && key == _videoKey) {
             _applyDetect(

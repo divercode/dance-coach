@@ -436,6 +436,8 @@ void main() {
         tester.getSemantics(find.byKey(const ValueKey('record-voice'))),
         isSemantics(label: '报数', hasToggledState: true),
       );
+      // 第四批验收第 7 条："不会录进成品"这句留着，读屏不念它（开关的名字还是"报数"）。
+      expect(find.text('不会录进成品'), findsOneWidget);
       await tester.tap(find.text('报数'));
       await tester.pump();
       expect(sw().value, isFalse);

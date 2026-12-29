@@ -148,6 +148,41 @@ void main() {
     }
   });
 
+  testWidgets('360×640、字号 200%、有横条：对比页不溢出，"保存到相册"滚得到', (tester) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(360, 640);
+    addTearDown(tester.view.reset);
+    final f = installFakes(tester);
+    seedRecordLatency(120);
+    f.video.stallAt = sec(12);
+    f.video.stallFor = sec(3);
+    f.video.stallReports = 'paused';
+    await tester.pumpWidget(
+      MaterialApp(
+        builder: (context, child) => MediaQuery(
+          data: MediaQuery.of(context)
+              .copyWith(textScaler: const TextScaler.linear(2)),
+          child: child!,
+        ),
+        home: (page() as MaterialApp).home,
+      ),
+    );
+    await tapStart(tester);
+    await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+    await tester.pump(sec(1));
+    expect(tester.takeException(), isNull, reason: '没有溢出');
+    expect(find.byKey(const ValueKey('compare-notice')), findsOneWidget);
+    final save = find.text('保存到相册');
+    await tester.scrollUntilVisible(
+      save,
+      100,
+      scrollable: find.byType(Scrollable).last,
+    );
+    expect(tester.getRect(save).bottom, lessThanOrEqualTo(640));
+    await finishUp(tester);
+  });
+
   testWidgets('UT-11c 数完拍原视频一直走不起来：作废，写"原视频放不出来"，不写"手机太忙"', (tester) async {
     final f = installFakes(tester);
     seedRecordLatency(120);

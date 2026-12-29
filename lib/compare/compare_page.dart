@@ -609,15 +609,27 @@ class _ComparePageState extends State<ComparePage> {
             Expanded(
               child: _error != null
                   ? _failedView(_error!)
-                  : Column(
-                      children: [
-                        Expanded(
-                          child: player == null
-                              ? _firstComposeView()
-                              : _videoView(player),
-                        ),
-                        if (player != null) _controls(player),
-                      ],
+                  : LayoutBuilder(
+                      builder: (context, box) => Column(
+                        children: [
+                          Expanded(
+                            child: player == null
+                                ? _firstComposeView()
+                                : _videoView(player),
+                          ),
+                          // 字号很大、小屏又有横条时控件区放不下："保存到相册"会整个跑到屏幕
+                          // 外面（OPT-10 第四批验收）。最多占六成，放不下就能滚动。
+                          if (player != null)
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxHeight: box.maxHeight * 0.6,
+                              ),
+                              child: SingleChildScrollView(
+                                child: _controls(player),
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
             ),
           ],
@@ -825,10 +837,17 @@ class _ComparePageState extends State<ComparePage> {
                             player.seekTo(Duration(milliseconds: x.round())),
                       ),
                     ),
-                    Text(
-                      '${formatTime(v.position)} / ${formatTime(v.duration)}',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        fontFeatures: const [FontFeature.tabularFigures()],
+                    // 字号很大时缩小，不把这一行撑出屏幕（OPT-10 第四批验收）。
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 120),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '${formatTime(v.position)} / ${formatTime(v.duration)}',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
                       ),
                     ),
                   ],

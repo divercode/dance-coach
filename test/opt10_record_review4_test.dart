@@ -96,6 +96,42 @@ void expectNoLeftovers(FakeCamera camera, {String? keep}) {
 }
 
 void main() {
+  // 产品经理读 09ff590 时发现：停录成功以后那条还记着，录制页拆掉时释放又拿到它，把交给对比页的
+  // 录像删了（合成、改镜像微调后重新合成、"保存我的录像"都会失败）。
+  testWidgets('录完进对比页：录制页拆掉以后录像还在，改微调重新合成也在，离开对比页才删', (tester) async {
+    final f = installFakes(tester);
+    seedRecordLatency(120);
+    final nav = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(navigatorKey: nav, home: const Text('练习页')),
+    );
+    nav.currentState!.push(
+      MaterialPageRoute<void>(builder: (_) => recordPage()),
+    );
+    await tapStart(tester);
+    await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+    await tester.pump(sec(2));
+    expect(find.byType(RecordPage), findsNothing, reason: '录制页拆掉了');
+    final file = File(f.camera.files.single);
+    expect(file.existsSync(), isTrue, reason: '交给对比页的录像还在');
+    await tester.tap(find.byTooltip('录像往后挪 0.04 秒'));
+    await tester.pump(sec(1));
+    await pumpUntil(tester, () => f.native.exports.length >= 2);
+    expect(file.existsSync(), isTrue, reason: '重新合成时还在');
+    nav.currentState!.maybePop();
+    for (var i = 0; i < 50; i++) {
+      await tester.pump(ms(20));
+      if (find.text('不要了').evaluate().isNotEmpty) {
+        await tester.tap(find.text('不要了'));
+        break;
+      }
+    }
+    await pumpUntil(tester, () => find.text('练习页').evaluate().isNotEmpty);
+    await tester.pump(sec(1));
+    expect(file.existsSync(), isFalse, reason: '离开对比页才删');
+    await finishUp(tester);
+  });
+
   group('第 1 条：同一条录像只叫停一次', () {
     testWidgets('保存时停录卡 12 秒：超时、重试，之后再录两条都进对比页；晚到的文件删掉', (tester) async {
       final f = installFakes(tester);
@@ -183,6 +219,40 @@ void main() {
         await tester.pump(const Duration(hours: 1));
       });
     }
+  });
+
+  testWidgets('取消时停录卡住、马上返回、马上再进来：旧的 8 秒内放掉，新的一页能开始，不写"摄像头还没关掉"', (
+    tester,
+  ) async {
+    final f = installFakes(tester);
+    seedRecordLatency(120);
+    final nav = GlobalKey<NavigatorState>();
+    await tester.pumpWidget(
+      MaterialApp(navigatorKey: nav, home: const Text('练习页')),
+    );
+    nav.currentState!.push(
+      MaterialPageRoute<void>(builder: (_) => recordPage()),
+    );
+    await tapStart(tester);
+    await pumpUntil(tester, () => fakeTicks.length >= 2);
+    f.camera.stopDelay = const Duration(hours: 1);
+    await tester.tap(find.text('取消'));
+    await tester.pump(ms(100));
+    nav.currentState!.maybePop();
+    await tester.pump(ms(500));
+    nav.currentState!.push(
+      MaterialPageRoute<void>(builder: (_) => recordPage()),
+    );
+    final t1 = tester.binding.clock.now();
+    await pumpUntil(
+      tester,
+      () => find.text('开始').evaluate().isNotEmpty || shows('摄像头还没关掉'),
+    );
+    expect(shows('摄像头还没关掉'), isFalse);
+    final at = tester.binding.clock.now().difference(t1).inMilliseconds;
+    expect(at, lessThan(9000), reason: '第 $at 毫秒');
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump(const Duration(hours: 1));
   });
 
   testWidgets('第 2 条：摄像头一直录不上（关掉要 300ms）：自己回到"开始"，不写"摄像头还没关掉"', (tester) async {
