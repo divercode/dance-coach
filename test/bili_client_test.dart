@@ -8,6 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   downloadWriteErrorTests();
   cancelEarlyTests();
+  cancelWhileConnectingTests();
 
   test('连不上网、超时、连接断了：下载页写中文', () {
     expect(
@@ -159,5 +160,38 @@ void cancelEarlyTests() {
     expect('$error', '已取消');
     expect(sw.elapsed, lessThan(const Duration(seconds: 1)));
     expect(File('${dir.path}/v.m4s').existsSync(), isFalse, reason: '没开始写');
+  });
+}
+
+// 卡在"连接"这一步时点取消（产品经理验收 a32fbfe）：原来要等连接超时 15 秒。
+void cancelWhileConnectingTests() {
+  test('连接一直连不上时点取消：2 秒内停', () async {
+    final http = HttpClient()
+      ..connectionFactory = (uri, proxyHost, proxyPort) async =>
+          ConnectionTask.fromSocket(Completer<Socket>().future, () {});
+    final dir = Directory.systemTemp.createTempSync('bili_connect_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final stream = BiliStream(
+      urls: ['http://example.invalid/v.m4s', 'http://example.invalid/b.m4s'],
+      id: 80,
+      codecId: 7,
+      codecs: 'avc1',
+      width: 1920,
+      height: 1080,
+      bandwidth: 1000,
+    );
+    final token = BiliCancelToken();
+    Timer(const Duration(milliseconds: 100), token.cancel);
+    final sw = Stopwatch()..start();
+    Object? error;
+    try {
+      await BiliClient(http: http)
+          .download(stream, File('${dir.path}/v.m4s'), cancel: token);
+    } catch (e) {
+      error = e;
+    }
+    expect('$error', '已取消');
+    expect(sw.elapsed, lessThan(const Duration(seconds: 2)));
+    expect(File('${dir.path}/v.m4s').existsSync(), isFalse);
   });
 }

@@ -10,6 +10,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:crypto/crypto.dart' show md5;
 
 String md5Hex(List<int> bytes) => md5.convert(bytes).toString();
@@ -164,7 +165,10 @@ class BiliCancelToken {
 }
 
 class BiliClient {
-  BiliClient({String? sessdata}) : _sessdata = sessdata?.trim() {
+  /// [http]：测试用，换一个假的连接（例如一直连不上）。
+  BiliClient({String? sessdata, @visibleForTesting HttpClient? http})
+    : _sessdata = sessdata?.trim(),
+      _http = http ?? HttpClient() {
     _http.connectionTimeout = const Duration(seconds: 15);
   }
 
@@ -172,7 +176,7 @@ class BiliClient {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-  final HttpClient _http = HttpClient();
+  final HttpClient _http;
   final String? _sessdata;
   final String _buvid3 = '${_uuid()}infoc';
   String? _wbiKey;
@@ -553,7 +557,18 @@ class BiliClient {
     });
     final HttpClientResponse res;
     try {
-      req = await _http.getUrl(Uri.parse(url));
+      // 连接这一步也要能马上停（产品经理验收 a32fbfe：原来要等连接超时 15 秒）：和取消谁先到
+      // 算谁；取消以后才连上的那个请求马上掐断。
+      final connecting = _http.getUrl(Uri.parse(url));
+      unawaited(
+        connecting.then((r) {
+          if (cancelled()) r.abort(BiliException('已取消'));
+        }, onError: (Object _) {}),
+      );
+      req = await Future.any<HttpClientRequest>([
+        connecting,
+        done.future.then<HttpClientRequest>((_) => throw BiliException('已取消')),
+      ]);
       if (cancelled()) throw BiliException('已取消');
       _setHeaders(req);
       // B 站 CDN 不带 Range 的请求会返回 567（防盗链），必须带上。
@@ -566,7 +581,8 @@ class BiliClient {
     }
     if (cancelled()) {
       removeCancel?.call();
-      unawaited(res.drain<void>().catchError((Object _) {}));
+      // 不收剩下的（drain 会把整个视频在后台收完）：开始收马上停，连接跟着断。
+      unawaited(res.listen(null).cancel().catchError((Object _) {}));
       throw BiliException('已取消');
     }
     if (res.statusCode != 200 && res.statusCode != 206) {
