@@ -32,7 +32,7 @@ class RecordPage extends StatefulWidget {
     required this.config,
     this.bpm,
     this.grid,
-    this.soundLeadMs = 0,
+    this.soundLead,
   });
 
   final String videoPath;
@@ -48,8 +48,9 @@ class RecordPage extends StatefulWidget {
   /// 练习页的节拍网格（OPT-10 2.1 第 3 条：有网格才按拍数）。
   final BeatGrid? grid;
 
-  /// 练习页当前输出方式的声音提前量（毫秒）：滴答声按它提前发（2.1 第 3 条）。
-  final int soundLeadMs;
+  /// 练习页当前输出方式的声音提前量（毫秒）：滴答声按它提前发（2.1 第 3 条）。每次点"开始"
+  /// 现取（进来以后才连上、断开蓝牙也对，验收第一批第 2 条）。不给时当作 0。
+  final int Function()? soundLead;
 
   @override
   State<RecordPage> createState() => _RecordPageState();
@@ -214,6 +215,12 @@ class _RecordPageState extends State<RecordPage>
 
   /// 排好的滴答声（按声音提前量提前发）。
   final List<Timer> _tickTimers = [];
+
+  /// 大数字上现在显示的。
+  String _shownCount = '';
+
+  /// 这一条用的声音提前量（毫秒），点"开始"时现取。
+  int _leadMs = 0;
 
   /// 原视频从这里开始放：A 点减去练习页设的"提前进入"（OPT-10 2.1 第 5 条）。
   Duration get _startPoint => _engine?.startPoint ?? widget.a;
@@ -478,13 +485,15 @@ class _RecordPageState extends State<RecordPage>
       endAction: EndAction.continuePlaying,
       leadInSeconds: p.leadInSeconds,
       countdownType: byBeats ? CountdownType.beats : CountdownType.seconds,
-      // 长度用练习页设的；练习页关了倒计时（或者选的是另一种）：按拍 4 拍，按秒 3 秒。
+      // 长度用练习页设的；练习页关了倒计时：按拍 4 拍，按秒 3 秒。
       countdownBeats: p.countdownType == CountdownType.beats
           ? p.countdownBeats
           : 4,
-      countdownSeconds: p.countdownType == CountdownType.seconds
-          ? p.countdownSeconds
-          : 3,
+      // 没有网格、练习页选"按拍"的，和练习页一样数设置里的秒数；只有关了倒计时才是 3 秒
+      // （验收第一批第 3 条）。
+      countdownSeconds: p.countdownType == CountdownType.off
+          ? 3
+          : p.countdownSeconds,
       countdownTrigger: CountdownTrigger.everyLoop,
       snapMode: p.snapMode,
     );
@@ -502,7 +511,7 @@ class _RecordPageState extends State<RecordPage>
     };
     // 滴答声按声音提前量提前发：倒计时先整体等这么久，按秒数的也一样（2.1 第 3 条）。
     e.countdownLead = () {
-      final ms = widget.soundLeadMs.clamp(0, 1000);
+      final ms = _leadMs.clamp(0, 1000);
       return Duration(milliseconds: ms);
     };
     e.countdownLeadForSeconds = true;
@@ -518,7 +527,7 @@ class _RecordPageState extends State<RecordPage>
   void _scheduleTicks(PracticeEngine e) {
     _cancelTicks();
     final attempt = _attempt;
-    final lead = Duration(milliseconds: widget.soundLeadMs);
+    final lead = Duration(milliseconds: _leadMs);
     final times = e.countdownTimes;
     final now = _clock.elapsed;
     for (var i = 0; i < times.length; i++) {
@@ -527,7 +536,8 @@ class _RecordPageState extends State<RecordPage>
       _tickTimers.add(
         Timer(d.isNegative ? Duration.zero : d, () {
           if (!mounted || attempt != _attempt) return;
-          if (_stage != _Stage.countdown) return;
+          // 提前量是负数（字比拍子晚念）时，最后一声可能在进入录制以后才到时刻（第 8 条）。
+          if (_stage != _Stage.countdown && _stage != _Stage.recording) return;
           _sound.tick(last: last);
         }),
       );
@@ -550,7 +560,9 @@ class _RecordPageState extends State<RecordPage>
       if (e.phase == PracticePhase.playing) {
         setState(() => _stage = _Stage.recording);
       } else {
-        setState(() {}); // 刷新数字
+        // 数字变了才重画（验收第一批第 9 条：边录边报数时手机更忙）。
+        final text = _countText();
+        if (text != _shownCount) setState(() => _shownCount = text);
       }
     }
   }
@@ -578,6 +590,7 @@ class _RecordPageState extends State<RecordPage>
     final engine = _engine;
     if (camera == null || video == null || engine == null) return;
     final attempt = ++_attempt;
+    _leadMs = widget.soundLead?.call() ?? 0;
     bool current() =>
         mounted &&
         attempt == _attempt &&
@@ -789,6 +802,9 @@ class _RecordPageState extends State<RecordPage>
     final kept = _scale(stalledAt - widget.a, 1 / widget.speed);
     final secs = (kept.isNegative ? 0 : kept.inMilliseconds / 1000)
         .toStringAsFixed(1);
+    // 作废时往下取到 0.1 秒：不到 1 秒的不显示成"1.0 秒"（验收第一批第 11 条）。
+    final short = (kept.isNegative ? 0 : kept.inMilliseconds ~/ 100 / 10)
+        .toStringAsFixed(1);
     if (kept >= minKept) {
       await _finish(
         cutAt: stalledAt,
@@ -797,27 +813,55 @@ class _RecordPageState extends State<RecordPage>
       return;
     }
     // 太短（包括还没到 A 点），没有意义：作废，回到可以重新开始。
-    await _voidRecording('原视频刚开始就停了（只录到 $secs 秒），这条作废了，请重新开始');
+    await _voidRecording('原视频刚开始就停了（只录到 $short 秒），这条作废了，请重新开始');
   }
 
+  /// 正在作废这一条（[_voidRecording]），按钮写"正在停止…"。
+  bool _voiding = false;
+
+  /// 作废途中切到后台了：做完以后放掉摄像头，回来重新准备。
+  bool _leftWhileVoiding = false;
+
   /// 作废这一条：停引擎、停录、删文件，原视频回到起播点，留在录制页写明原因（2.1 第 5 条）。
+  /// 一进来就当场停音乐、按钮不能再点（阶段改成 finishing），同一条录像只停一次摄像头
+  /// （产品经理验收第一批第 1 条：满 1 秒前后各点一下"提前结束"会停两次，camerax 里没等到结束
+  /// 事件的那次一直挂着，后面几条都报"保存录像超时"）。
   Future<void> _voidRecording(String notice) async {
+    if (_voiding) return;
+    _voiding = true;
+    _leftWhileVoiding = false;
     _watch?.cancel();
     _ticker.stop();
     _cancelTicks();
     _attempt++;
+    final video = _video;
+    if (mounted) setState(() => _stage = _Stage.finishing);
+    try {
+      await video?.pause();
+    } catch (_) {}
     await _abortRecording();
     final engine = _engine;
     try {
       await engine?.stop();
       await engine?.seek(_startPoint);
     } catch (_) {}
+    _voiding = false;
     if (!mounted) return;
     setState(() {
       _stage = _Stage.ready;
       // 写在按钮上面，不用会盖住"开始"的提示条（验收第 11 条）。
       _notice = notice;
     });
+    if (_leftWhileVoiding) {
+      // 作废途中切走过：摄像头可能已经被系统收走，放掉重新准备（不然回来是黑屏）。
+      _leftWhileVoiding = false;
+      _suspend();
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (state == null || state == AppLifecycleState.resumed) {
+        _suspended = false;
+        _prepare();
+      }
+    }
   }
 
   static Duration _scale(Duration d, double k) =>
@@ -871,6 +915,11 @@ class _RecordPageState extends State<RecordPage>
             (_stage == _Stage.opening ||
                 _stage == _Stage.countdown ||
                 _stage == _Stage.recording));
+    // 正在作废：记下来，做完以后放掉摄像头、回来重新准备（验收第一批第 1 条）。
+    if (_voiding &&
+        (leaving || state == AppLifecycleState.inactive)) {
+      _leftWhileVoiding = true;
+    }
     // 正在保存录像时不打断：停录已经在进行，再去停一次会把这条录像丢掉（BUG-04 1.5 d）。
     if (leaving &&
         !_suspended &&
@@ -890,7 +939,9 @@ class _RecordPageState extends State<RecordPage>
     _ticker.stop();
     _watch?.cancel();
     if (_stage == _Stage.recording) _interrupted = true;
-    // 播放器要放掉，引擎跟着它走；回来重新准备时再建。
+    // 播放命令可能已经提前发出去了：先停下（第 5 条）。播放器要放掉，引擎跟着它走；
+    // 回来重新准备时再建。
+    _video?.pause().catchError((Object _) {});
     _engine?.dispose();
     _engine = null;
     // 这一套摄像头、播放器交给释放链：先等"开始录制"、停录做完，再释放；很快切回来时
@@ -968,7 +1019,7 @@ class _RecordPageState extends State<RecordPage>
               config: widget.config,
               bpm: widget.bpm,
               grid: widget.grid,
-              soundLeadMs: widget.soundLeadMs,
+              soundLead: widget.soundLead,
             ),
           ),
         ),
@@ -1003,6 +1054,9 @@ class _RecordPageState extends State<RecordPage>
           _attempt++;
           _cancelTicks();
           _ticker.stop();
+          // 播放命令可能已经提前发出去了：停下，不然回到练习页音乐还会响一会儿（第 5 条）。
+          _engine?.stop();
+          _video?.pause().catchError((Object _) {});
           // 退场动画放完才 dispose；先在释放链上占位，马上又点进来的新页面会等旧的放完。
           _reserve();
         }
@@ -1049,7 +1103,9 @@ class _RecordPageState extends State<RecordPage>
   /// 字要提前念、还在等时不显示（2.1 第 3 条）。
   String _countText() {
     final e = _engine;
+    // 引擎已经不在倒计时（按秒数完的那一下）：不显示，不然会闪一下"0"（验收第一批第 4 条）。
     if (e == null || e.countdownWaiting) return '';
+    if (e.phase != PracticePhase.countdown) return '';
     if (e.countdownByBeats) return '${e.countdownNumber ?? ''}';
     return '${e.countdownRemaining}';
   }
@@ -1139,13 +1195,13 @@ class _RecordPageState extends State<RecordPage>
       _Stage.opening ||
       _Stage.countdown => ('取消', Icons.close, _cancelCountdown),
       _Stage.recording => ('提前结束', Icons.stop, () => _finish(early: true)),
-      _ => ('正在保存录像…', Icons.hourglass_top, null),
+      _ => (_voiding ? '正在停止…' : '正在保存录像…', Icons.hourglass_top, null),
     };
     final hint = _stage != _Stage.ready
         ? null
         : _notice ??
               '把手机立在前面，退到能拍到全身的地方。'
-                  '倒计时后从 ${formatTime(widget.a)} 播到 ${formatTime(widget.b)}'
+                  '倒计时后从 ${formatTime(_startPoint)} 播到 ${formatTime(widget.b)}'
                   '（${formatSpeed(widget.speed)}），同时录下你，到 B 点自动停。';
     return Positioned(
       left: 16,

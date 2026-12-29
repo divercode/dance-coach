@@ -427,7 +427,8 @@ class _ComparePageState extends State<ComparePage> {
           _recordingSaved = true;
         }
       });
-      _toast(compare ? '已保存到$where' : '录像已保存到$where');
+      // 没裁过的录像开头多出准备和数拍的几秒（OPT-10：先录上再数拍，需求 2.6）。
+      _toast(compare ? '已保存到$where' : '录像已保存到$where（开头几秒是准备和数拍）');
       return true;
     } catch (e) {
       _toast('保存失败：${e.toString().replaceFirst('Exception: ', '')}');

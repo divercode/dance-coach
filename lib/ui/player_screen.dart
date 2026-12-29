@@ -2093,14 +2093,16 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast('先设好 A、B 点，选出要录的那一段');
       return;
     }
+    // 先停引擎再取 A、B（OPT-10 验收第一批第 10 条：有挂着的识别结果时，停下才会换成新的
+    // 网格和 A、B，不然传进去的是新网格、旧 A、B）。
+    await engine.stop();
+    if (!mounted) return;
     final a = engine.effectiveA;
     final b = engine.effectiveB;
     if (b - a < const Duration(seconds: 1)) {
       _toast('A 到 B 太短了');
       return;
     }
-    await engine.stop();
-    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => RecordPage(
@@ -2111,9 +2113,10 @@ class _PlayerScreenState extends State<PlayerScreen>
           mirrored: _mirrored,
           config: engine.config,
           bpm: engine.bpm,
-          // OPT-10：有网格才按拍数；滴答声按这种输出方式的声音提前量提前发。
+          // OPT-10：有网格才按拍数；滴答声按这种输出方式的声音提前量提前发，每次点"开始"现取
+          // （进来以后才连上、断开蓝牙也对）。滴答声一直走标准方式（SoundPool），取那一份。
           grid: _beat.grid,
-          soundLeadMs: _leadMs,
+          soundLead: () => _latency.leadFor(_beat.settings, 'pool'),
         ),
       ),
     );
