@@ -204,12 +204,23 @@ class MainActivity : FlutterActivity() {
                         result.error("ARGS", "缺少参数：$e", null)
                         return@setMethodCallHandler
                     }
-                    exporter.start(
-                        p,
-                        onProgress = { channel?.invokeMethod("stackProgress", it) },
-                        onDone = { result.success(null) },
-                        onError = { result.error("EXPORT", it, null) },
-                    )
+                    // 每次只回一次；StackExporter 自己也接住了所有异常，这里再兜一层（BUG-12）。
+                    val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+                    try {
+                        exporter.start(
+                            p,
+                            onProgress = { channel?.invokeMethod("stackProgress", it) },
+                            onDone = { if (replied.compareAndSet(false, true)) result.success(null) },
+                            onError = {
+                                if (replied.compareAndSet(false, true)) result.error("EXPORT", it, null)
+                            },
+                        )
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "stackExport failed", e)
+                        if (replied.compareAndSet(false, true)) {
+                            result.error("EXPORT", "START_FAILED: ${e.javaClass.simpleName}: ${e.message}", null)
+                        }
+                    }
                 }
                 "micPermission" -> requestMic(result)
                 "micStart" -> {
