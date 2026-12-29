@@ -131,7 +131,11 @@ void main() {
       for (final o in r.offsets) {
         expect(o.abs(), lessThanOrEqualTo(15), reason: '${r.offsets}');
       }
-      expect((r.wait - lead).inMilliseconds.abs(), lessThanOrEqualTo(10));
+      // 再多留 50ms 余量（OPT-10 第二批验收第 6 条：正好等于提前量时，主线程一忙第一声就晚）。
+      expect(
+        (r.wait - lead - PracticeEngine.countdownMargin).inMilliseconds.abs(),
+        lessThanOrEqualTo(10),
+      );
       // 4 拍、120 BPM、A 在拍子上：最后一下之后正好一拍开始播，从第一下算起 2 秒。
       expect(r.playAt - r.firstCount, ms(2000));
     });
@@ -149,9 +153,12 @@ void main() {
   });
 
   group('UT-05 外放提前量 30ms', () {
-    test('嗒嗒声（字没有起点）：只等 30ms，几乎和原来一样；每一下准时', () {
+    test('嗒嗒声（字没有起点）：只等 30ms + 50ms 余量，几乎和原来一样；每一下准时', () {
       final r = countdown(leadMs: 30, countdownLead: () => ms(30));
-      expect(r.wait.inMilliseconds, lessThanOrEqualTo(40));
+      expect(r.wait.inMilliseconds, lessThanOrEqualTo(90));
+      for (final o in r.offsets) {
+        expect(o.abs(), lessThanOrEqualTo(15), reason: '${r.offsets}');
+      }
     });
 
     test('倒计时不由节拍器念（countdownLead 为 0）：不等，和原来一样', () {
