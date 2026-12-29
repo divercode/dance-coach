@@ -157,6 +157,13 @@ class PracticeEngine extends ChangeNotifier {
   int _loopIndex = 0;
   int get loopIndex => _loopIndex;
 
+  /// 播放中点了暂停以后动过 A、B，或者换了练法（改分解方式、打开渐进加速）：再点播放回到这一遍的
+  /// 起点先倒计时（OPT-11 2.1 表里的②）。用户自己拖进度条、逐帧、退、进时清掉。
+  bool _reframed = false;
+
+  /// 停着离终点不到这么多也算停在终点（OPT-11 2.1 ②）：播放器停在整毫秒，对齐到拍子的 B 带微秒。
+  static const Duration _nearLoopEnd = Duration(milliseconds: 100);
+
   int _countdownRemaining = 0;
   int get countdownRemaining => _countdownRemaining;
 
@@ -172,6 +179,27 @@ class PracticeEngine extends ChangeNotifier {
   /// 到了 B 点真的会折返或停下（FEAT-07）。练完设成"继续往后播"、已经过了 B 以后，A、B 和循环开关
   /// 都还在，但已经是自由播放，这时是 false。
   bool get looping => practiceMode && !_freeRun;
+
+  /// 暂停着、再点播放要回到这一遍的起点先倒计时（OPT-11 2.1 表里的②），不是接着放。
+  /// [togglePlay] 和页面用同一个判断。
+  bool get resumeFromStart =>
+      _phase == PracticePhase.paused &&
+      looping &&
+      (_reframed || position.value >= loopB - _nearLoopEnd);
+
+  /// 停着、再点播放接着这一遍练（OPT-11 2.1 表里的③）：遍数、步数、速度都留着，从这一遍的起点
+  /// 开始，倒计时没关就先数。
+  bool get resumesProgress =>
+      _phase == PracticePhase.idle &&
+      looping &&
+      _loopIndex >= 1 &&
+      !_waitingNext;
+
+  /// 再点播放要从这一遍的起点开始（从头练、接着练、②都算）。
+  bool get playStartsAtLoopStart =>
+      resumeFromStart ||
+      ((_phase == PracticePhase.idle || _phase == PracticePhase.finished) &&
+          practiceMode);
 
   Duration _lastTick = Duration.zero;
   Duration get _now => clock?.call() ?? _lastTick;
@@ -1198,9 +1226,15 @@ class PracticeEngine extends ChangeNotifier {
         : _config.speed,
   );
 
-  Future<void> _startPractice() async {
+  /// 开始练：从这一遍的起点开始。[keep] 为 true 时是接着练（OPT-11 2.1），遍数、步数不动；
+  /// 遍数还是 0（头半遍、重新设了点）的从第 1 遍开始。接着练只要倒计时没关就数，哪怕设的是
+  /// "只在第 1 遍"：人要走回去。
+  Future<void> _startPractice({bool keep = false}) async {
     _freeRun = false;
-    _loopIndex = 1;
+    _reframed = false;
+    _warm = false;
+    _cancelJump();
+    if (!keep || _loopIndex < 1) _loopIndex = 1;
     _waitingNext = false;
     if (_stepIndex >= drillPlan.length) _stepIndex = 0;
     await player.pause();
@@ -1209,7 +1243,10 @@ class PracticeEngine extends ChangeNotifier {
     final moved = await _seekToStart(start);
     _markSeek(start);
     _ignoreEndUntil = Duration.zero;
-    if (_countdownActiveFor(1)) {
+    final countdown = keep
+        ? _config.countdownType != CountdownType.off
+        : _countdownActiveFor(1);
+    if (countdown) {
       _beginCountdown();
       await _probeWhileWaiting(start, moved);
     } else {
@@ -1349,6 +1386,7 @@ class PracticeEngine extends ChangeNotifier {
   }
 
   Future<void> _cancelToIdle() async {
+    if (_phase == PracticePhase.finished) _leaveFinished();
     // 倒计时、休息最后已经提前发了播放命令（OPT-05），视频走了一点：暂停后回到起点（OPT-07 3.3）。
     final launched = _launched;
     _launched = false;
@@ -1379,8 +1417,13 @@ class PracticeEngine extends ChangeNotifier {
         // 用的还是暂停前最后一帧的位置）。播着点的暂停，再播算"接着播"（[StartKind.cont]）。
         if (moving) position.value = await player.position();
         _phase = PracticePhase.paused;
+        _reframed = false;
       case PracticePhase.paused:
-        await _play(fresh: true);
+        if (resumeFromStart) {
+          await _startPractice(keep: true); // OPT-11 2.1 ②：这一遍不算练完，遍数不加
+        } else {
+          await _play(fresh: true);
+        }
       case PracticePhase.countdown:
       case PracticePhase.resting:
         await _cancelToIdle();
@@ -1388,7 +1431,9 @@ class PracticeEngine extends ChangeNotifier {
       case PracticePhase.finished:
         // 练完以后再按播放，分解练习从第一步开始；切后台停下的从当前这一步开头继续。
         if (_phase == PracticePhase.finished) _resetDrill();
-        if (practiceMode) {
+        if (resumesProgress) {
+          await _startPractice(keep: true); // OPT-11 2.1 ③
+        } else if (practiceMode) {
           await _startPractice();
         } else {
           await _startFree();
@@ -1526,13 +1571,30 @@ class PracticeEngine extends ChangeNotifier {
     });
   }
 
-  Future<void> seek(Duration target) => _serial(() async {
+  ///
+  /// [byUser] 为 false：页面在微调、设点以后自己跳到新的点，不算用户拖（OPT-11 2.1 ②）。
+  Future<void> seek(Duration target, {bool byUser = true}) => _serial(() async {
     _cancelJump();
-    final t = _clamp(target);
+    if (byUser) _reframed = false;
+    var t = _clamp(target);
+    // 循环练习播放中拖到这一遍的终点或以后（包括视频最末尾）：直接回到这一遍的起点接着放，
+    // 不休息、不倒计时，遍数、步数都不变（OPT-11 2.5）。在发给播放器之前就换目标：先跳过去、
+    // 走到终点再跳回的话，节拍器一过终点就念"一"；拖到最末尾时插件的"放完了"有时比跳回的
+    // 命令晚到，会把跳回盖掉，画面停住不走。头半遍里的（还没开始算遍数）从这时起算第 1 遍。
+    if (_phase == PracticePhase.playing && looping && t >= loopB) {
+      if (_loopIndex == 0) {
+        _loopIndex = 1;
+        await _applyLoopSpeed();
+      }
+      t = startPoint;
+    }
     if (_phase == PracticePhase.countdown || _phase == PracticePhase.resting) {
       await _cancelToIdle();
     }
-    if (_phase == PracticePhase.finished) _phase = PracticePhase.idle;
+    if (_phase == PracticePhase.finished) {
+      _leaveFinished();
+      _phase = PracticePhase.idle;
+    }
     await player.seekTo(t);
     _markSeek(t);
     _ignoreEndUntil = Duration.zero;
@@ -1541,6 +1603,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 逐帧前进（+1）或后退（-1）；会先暂停。
   Future<void> stepFrame(int direction) => _serialStart(() async {
+    _reframed = false;
     if (_phase == PracticePhase.playing) {
       _commitMeasure();
       await player.pause();
@@ -1569,7 +1632,11 @@ class PracticeEngine extends ChangeNotifier {
     final speedChanged =
         next.speed != _config.speed ||
         (_config.trainerEnabled && !next.trainerEnabled);
+    final reframe =
+        next.drillMode != _config.drillMode ||
+        (!_config.trainerEnabled && next.trainerEnabled);
     if (next.drillMode != _config.drillMode) _resetDrill();
+    if (reframe) _reframe(reset: true);
     _config = next;
     if (speedChanged) await _applySpeed(next.speed);
     _notify();
@@ -1613,24 +1680,125 @@ class PracticeEngine extends ChangeNotifier {
     _loopIndex = 0;
   }
 
-  void setA(Duration value) {
+  /// 点"设 A"。离原来的点 4 拍以上（没有网格时 2 秒以上，原来没有 A 的也算）是换了一段，
+  /// 从第 1 遍算；近的当微调（OPT-11 2.1 第 3、4 条）。
+  void setA(Duration value) => _movePoint(true, value, nudge: false);
+
+  /// 点"设 B"，规则同 [setA]。
+  void setB(Duration value) => _movePoint(false, value, nudge: false);
+
+  void _movePoint(bool isA, Duration value, {required bool nudge}) {
     _cancelJump();
-    _resetDrill();
-    _a = _clamp(value);
+    final t = _clamp(value);
+    final old = isA ? _a : _b;
+    final spot = _drillSpot();
+    if (isA) {
+      _a = t;
+    } else {
+      _b = t;
+    }
     _normalizeAB();
+    if (!nudge && _farMove(old, t)) {
+      _resetDrill();
+      _reframe(reset: true);
+    } else {
+      _reframe(reset: false);
+      _remapDrill(spot);
+    }
     if (!_loopEnabled) _leaveLoop();
     _loopIfReady();
     _notify();
   }
 
-  void setB(Duration value) {
-    _cancelJump();
+  /// 新的点离旧的够远，算重新设点（OPT-11 2.1 第 3 条）。比 3 拍半：对齐以后两个点总是差整拍，
+  /// 取整、存盘会差出几毫秒，拿正好 4 拍比有时算到有时算不到。
+  bool _farMove(Duration? old, Duration now) {
+    if (old == null) return true;
+    final g = _grid;
+    if (g == null) return (now - old).abs() >= const Duration(seconds: 2);
+    return (g.beatIndexAt(now) - g.beatIndexAt(old)).abs() >= 3.5;
+  }
+
+  /// 动过 A、B 或换了练法：暂停着的再点播放回起点（2.1 ②）。[reset] 为 true 时进度从第 1 遍算
+  /// （2.1 第 3 条），当场记：正在倒计时、休息的记成 1，别的记成 0（播放中的到下一次回起点算第 1 遍，
+  /// 第 5 条）。
+  void _reframe({required bool reset}) {
+    _reframed = true;
+    if (!reset) return;
+    _loopIndex =
+        _phase == PracticePhase.countdown || _phase == PracticePhase.resting
+        ? 1
+        : 0;
+  }
+
+  /// 练完以后去了别处（停下、拖进度条）：进度没了，再点播放从第 1 遍、第 1 步算（2.1 第 3 条）。
+  void _leaveFinished() {
+    _loopIndex = 0;
     _resetDrill();
-    _b = _clamp(value);
-    _normalizeAB();
-    if (!_loopEnabled) _leaveLoop();
-    _loopIfReady();
-    _notify();
+  }
+
+  /// 分解练习现在练的这几个八拍（按时间），给微调以后重新认用（2.1 第 6 条）。
+  ({Duration start, Duration end, bool whole})? _drillSpot() {
+    final plan = drillPlan;
+    if (plan.isEmpty) return null;
+    final e = eights;
+    final s = plan[_stepIndex.clamp(0, plan.length - 1)];
+    return (
+      start: e[s.first].start,
+      end: e[s.last].end,
+      whole: e.length > 1 && s.first == 0 && s.last == e.length - 1,
+    );
+  }
+
+  /// 微调以后按新的 A、B 重新切八拍，接着练刚才那几个（OPT-11 2.1 第 6 条）：整段的还练整段；
+  /// 其余的按时间认，和刚才重合最多的那一步（一样多的取短的）。都不重合了才回到第 1 步第 1 遍，
+  /// 也不再等"下一步"。
+  ///
+  /// "重合最多"按重合的部分占两段合起来的比例比，不按重合的长度：整段（累加的后几步也是）总是把
+  /// 刚才那个八拍整个包住，按长度比，A 挪 0.1 秒就会认成整段。
+  void _remapDrill(({Duration start, Duration end, bool whole})? spot) {
+    if (spot == null) return;
+    final plan = drillPlan;
+    final e = eights;
+    int? pick;
+    if (spot.whole && e.length > 1) {
+      for (var i = plan.length - 1; i >= 0; i--) {
+        if (plan[i].first == 0 && plan[i].last == e.length - 1) {
+          pick = i;
+          break;
+        }
+      }
+    }
+    if (pick == null) {
+      var best = 0.0;
+      var bestLen = Duration.zero;
+      const tie = Duration(milliseconds: 1);
+      for (var i = 0; i < plan.length; i++) {
+        final s = e[plan[i].first].start;
+        final t = e[plan[i].last].end;
+        final from = s > spot.start ? s : spot.start;
+        final to = t < spot.end ? t : spot.end;
+        final ov = to - from;
+        if (ov <= tie) continue;
+        final union =
+            (t > spot.end ? t : spot.end) - (s < spot.start ? s : spot.start);
+        final r = ov.inMicroseconds / union.inMicroseconds;
+        final len = t - s;
+        if (pick == null ||
+            r > best + 1e-6 ||
+            ((r - best).abs() <= 1e-6 && len < bestLen)) {
+          pick = i;
+          best = r;
+          bestLen = len;
+        }
+      }
+    }
+    if (pick == null) {
+      _resetDrill();
+      _reframe(reset: true);
+      return;
+    }
+    _stepIndex = pick;
   }
 
   /// 整段换掉：A、B 一次设好，不经过中间状态（分两次设会被 [_normalizeAB] 交换或压短，BUG-06 2.2）。
@@ -1641,6 +1809,7 @@ class PracticeEngine extends ChangeNotifier {
   void setRange(Duration? a, Duration? b, {bool byUser = true}) {
     _cancelJump();
     _resetDrill();
+    if (byUser) _reframe(reset: true);
     _a = a == null ? null : _clamp(a);
     _b = b == null ? null : _clamp(b);
     _normalizeAB();
@@ -1649,16 +1818,19 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   }
 
+  /// 微调那一排（OPT-11 2.1 第 4 条）：不算换段，"±1 个八拍"也不算，遍数不变；分解练习按新的
+  /// A、B 接着练刚才那几个八拍（第 6 条）。
   void nudgeA(Duration delta) {
-    if (_a != null) setA(_a! + delta);
+    if (_a != null) _movePoint(true, _a! + delta, nudge: true);
   }
 
   void nudgeB(Duration delta) {
-    if (_b != null) setB(_b! + delta);
+    if (_b != null) _movePoint(false, _b! + delta, nudge: true);
   }
 
   void clearAB() {
     _resetDrill();
+    _reframe(reset: true);
     _a = null;
     _b = null;
     _leaveLoop();
@@ -1737,6 +1909,9 @@ class PracticeEngine extends ChangeNotifier {
     _bpm = grid?.bpm;
     _taps.clear();
     _resetDrill();
+    // 选了分解练习时节拍变了，回到第 1 步第 1 遍（FEAT-03 第 4 节、OPT-11 2.1 第 3 条）；没选的
+    // A、B 跟着对齐，进度不丢。
+    if (_config.drillMode != DrillMode.off) _loopIndex = 0;
     if (wasDrilling) {
       _serial(() async {
         await _cancelToIdle();

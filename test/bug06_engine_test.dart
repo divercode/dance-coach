@@ -254,7 +254,9 @@ void main() {
       expect(h.engine.loopIndex, 1);
     });
 
-    test('循环练习中暂停、改 B、继续：从原处接着练，遍数不变', () async {
+    // OPT-11 2.1 表里的②取代了原来的"从原处接着练"：暂停以后动过 A、B，再点播放回到这一遍的
+    // 起点（倒计时关着，直接放），这一遍不算练完，遍数不变。
+    test('循环练习中暂停、改 B、继续：从这一遍的起点开始，遍数不变（OPT-11 2.1 ②）', () async {
       final h = Harness(config: base);
       h.engine
         ..setA(sec(4))
@@ -265,7 +267,7 @@ void main() {
       h.player.seeks.clear();
       h.engine.setB(sec(9));
       await h.engine.togglePlay();
-      expect(h.player.seeks, isEmpty);
+      expect(h.player.seeks, [sec(4)]);
       expect(h.engine.phase, PracticePhase.playing);
       expect(h.engine.loopIndex, 2);
     });

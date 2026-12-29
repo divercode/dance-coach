@@ -311,9 +311,12 @@ class _PlayerScreenState extends State<PlayerScreen>
     final engine = _engine;
     if (!mounted) return;
     if (engine != null) {
-      if (engine.phase == PracticePhase.playing) {
+      // 循环练习中打开校准算停下（OPT-11 2.1 表里的③）：校准完人要走回去，再点播放从这一遍的
+      // 起点先倒计时。自由播放的照旧暂停。
+      if (engine.phase == PracticePhase.playing && !engine.looping) {
         engine.togglePlay();
-      } else if (engine.phase == PracticePhase.countdown ||
+      } else if (engine.phase == PracticePhase.playing ||
+          engine.phase == PracticePhase.countdown ||
           engine.phase == PracticePhase.resting) {
         engine.stop();
       }
@@ -352,8 +355,49 @@ class _PlayerScreenState extends State<PlayerScreen>
         ask?.call();
         _maybePromptCalibrate();
         _maybeRemoteHint();
+        _maybeStopHint();
       });
     }
+  }
+
+  /// 停下时要说"停在第 7 遍……"（OPT-11 2.1 第 7 条），还没说。练习页被盖着、App 不在前台时
+  /// 先记着，回来再说。
+  bool _stopHintDue = false;
+
+  /// 正显示着的"停在第 7 遍……"。
+  Notice? _stopHint;
+
+  /// 去相册选视频：选的时候不说"停在第几遍"，回来再看。
+  bool _holdStopHint = false;
+
+  /// 进度没了、又开始练了：收掉"停在第几遍"，不再等着说。
+  void _syncStopHint(PracticeEngine engine) {
+    if (engine.phase == PracticePhase.idle && engine.resumesProgress) {
+      if (_stopHintDue) {
+        // 等这一帧画完：先停再打开别的页面的，停下这一刻练习页还在最上面。
+        WidgetsBinding.instance.addPostFrameCallback((_) => _maybeStopHint());
+        WidgetsBinding.instance.ensureVisualUpdate();
+      }
+      return;
+    }
+    _stopHintDue = false;
+    final shown = _stopHint;
+    _stopHint = null;
+    if (shown != null && identical(_notice.current, shown)) _notice.hide();
+  }
+
+  void _maybeStopHint() {
+    final engine = _engine;
+    if (!_stopHintDue || !mounted || engine == null || _holdStopHint) return;
+    final state = WidgetsBinding.instance.lifecycleState;
+    final foreground = state == null || state == AppLifecycleState.resumed;
+    if (!_onTop || !foreground) return;
+    _stopHintDue = false;
+    if (engine.phase != PracticePhase.idle || !engine.resumesProgress) return;
+    // 正显示着带按钮的提示（例如"撤销"）：不出这句。
+    if (_notice.current?.actionLabel != null) return;
+    _toast(stopHintText(engine));
+    _stopHint = _notice.current;
   }
 
   @override
@@ -438,6 +482,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       }
       _click.setActive(false); // 后台不让兼容方式空跑（OPT-02 3.3）
     } else if (state == AppLifecycleState.resumed) {
+      _maybeStopHint();
       _updateClickActive();
       _latency.refreshOutput(); // 在后台时可能换了耳机（OPT-05 E3）
     }
@@ -625,7 +670,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     // 没在播放时跳到对齐后的位置，能看到那一帧。
     if (snap != null && engine.phase != PracticePhase.playing) {
       _mover.reset();
-      engine.seek(t);
+      engine.seek(t, byUser: false); // 不算用户拖（OPT-11 2.1 ②）
     }
   }
 
@@ -639,14 +684,20 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   /// 主播放键。从头开始练时，分解练习用不了就说明原因（第 4 节）。
   void _onPlayPressed(PracticeEngine engine) {
+    // 暂停着、但动过 A、B 或停在终点的，也是回到起点先倒计时（OPT-11 2.1 表里的②，和引擎
+    // [PracticeEngine.togglePlay] 用同一个判断）。
     final starting =
         _asked?.practicing != true && // 刚点过、还没开始：这一下是停下
         (engine.phase == PracticePhase.idle ||
-            engine.phase == PracticePhase.finished);
+            engine.phase == PracticePhase.finished ||
+            engine.resumeFromStart);
+    // 接着练的（2.1 ②③）不再说一遍"先设置节拍"这类开始时的说明。
+    final fresh =
+        starting && !engine.resumeFromStart && !engine.resumesProgress;
     // 旧的提示先收起来，留下的就是这一下点出来的说明，开始倒计时时不收它（见 [_onEngineChanged]）。
     final counting = starting && _startsWithCountdown(engine);
     if (counting) _notice.hidePlain();
-    if (starting &&
+    if (fresh &&
         engine.practiceMode &&
         engine.config.drillMode != DrillMode.off) {
       final group = _beat.grid?.beatsPerBar == 4 ? '四拍' : '八拍';
@@ -1158,6 +1209,7 @@ class _PlayerScreenState extends State<PlayerScreen>
   Future<void> _pickVideo() async {
     if (_loading || _importing) return;
     setState(() => _importing = true);
+    _holdStopHint = true;
     try {
       _engine?.stop();
       final picked = await ImagePicker().pickVideo(source: ImageSource.gallery);
@@ -1172,7 +1224,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     } catch (e) {
       _toast('无法打开相册：$e');
     } finally {
+      _holdStopHint = false;
       if (mounted && _importing) setState(() => _importing = false);
+      _maybeStopHint();
     }
   }
 
@@ -1302,6 +1356,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       _mover.reset();
       _lastRange = null;
       _parked = false;
+      _stopHintDue = false; // 带着新视频回来的不说停在第几遍（OPT-11 2.1 第 7 条）
       _settingsGrid = null;
       setState(() {
         _tapAlong = false;
@@ -1442,8 +1497,18 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
     // 换了状态（开始倒计时、休息、播放、停下）时顺便看一下声音从哪里出（OPT-05 E3）。
     if (engine.phase != _lastPhase) {
+      final prev = _lastPhase;
       _lastPhase = engine.phase;
       _latency.refreshOutput();
+      // 停下来了、进度留着、不是从头开始的：说一句停在第几遍（OPT-11 2.1 第 7 条）。自己点的暂停
+      // 是 paused，不说；练完、等"下一步"、节拍变了从头开始的不算（[resumesProgress]、遍数）。
+      if (engine.phase == PracticePhase.idle &&
+          prev != null &&
+          prev != PracticePhase.finished) {
+        _stopHintDue =
+            engine.resumesProgress &&
+            (engine.loopIndex >= 2 || engine.drillStepIndex >= 1);
+      }
       // 开始倒计时，不管是怎么进来的，都收起没有按钮的提示：小屏、横屏上它会压在大数字上
       // （BUG-06 2.3）。点播放键点出来的说明留着。
       if (engine.phase == PracticePhase.countdown) {
@@ -1475,6 +1540,7 @@ class _PlayerScreenState extends State<PlayerScreen>
     _updateClickActive();
     _scheduleSave();
     _maybeRemoteHint();
+    _syncStopHint(engine);
   }
 
   /// 节拍网格或节拍器设置变了：同步给按拍倒计时，保存。
@@ -3375,15 +3441,19 @@ class _PlayerScreenState extends State<PlayerScreen>
     void moveTo(Duration Function(Duration point) next) {
       final point = target == _NudgeTarget.a ? engine.a : engine.b;
       if (point == null) return;
+      // 微调不算换段，"±1 个八拍"也不算，遍数不变（OPT-11 2.1 第 4 条）。
       if (target == _NudgeTarget.a) {
-        engine.setA(next(point));
+        engine.nudgeA(next(point) - point);
       } else {
-        engine.setB(next(point));
+        engine.nudgeB(next(point) - point);
       }
-      // 不在播放时跳到新的点，方便看清那一帧。
+      // 不在播放时跳到新的点，方便看清那一帧。页面自己跳的，不算用户拖（2.1 ②）。
       if (engine.phase != PracticePhase.playing) {
         final moved = target == _NudgeTarget.a ? engine.a : engine.b;
-        if (moved != null) _seek(engine, moved);
+        if (moved != null) {
+          _mover.reset();
+          engine.seek(moved, byUser: false);
+        }
       }
     }
 
@@ -3743,4 +3813,13 @@ class _ImportingHint extends StatelessWidget {
       ),
     );
   }
+}
+
+/// 停下时的提示（OPT-11 2.1 第 7 条）："停在第 7 遍，点播放接着练，点 ⟲ 从头再来"；分解练习写
+/// "停在第 3 步第 2 遍"。
+String stopHintText(PracticeEngine engine) {
+  final where = engine.drilling
+      ? '第 ${engine.drillStepIndex + 1} 步第 ${engine.loopIndex} 遍'
+      : '第 ${engine.loopIndex} 遍';
+  return '停在$where，点播放接着练，点 ⟲ 从头再来';
 }

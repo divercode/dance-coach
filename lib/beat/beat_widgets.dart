@@ -570,11 +570,13 @@ class BeatSettingsSection extends StatelessWidget {
           ),
           TextButton(
             onPressed: () {
-              // 校准时视频暂停（OPT-04 R10）：在播就暂停，位置、速度、练到第几遍都留着，
-              // 关掉校准后点播放接着练；倒计时、休息中就取消。
-              if (engine.phase == PracticePhase.playing) {
+              // 校准时视频停下（OPT-04 R10）。循环练习中算停下（OPT-11 2.1 表里的③，取代 OPT-04
+              // 5.1）：遍数、速度、第几步留着，校准完人要走回去，再点播放从这一遍的起点先倒计时。
+              // 自由播放的照旧暂停；倒计时、休息中就停下。
+              if (engine.phase == PracticePhase.playing && !engine.looping) {
                 engine.togglePlay();
-              } else if (engine.phase == PracticePhase.countdown ||
+              } else if (engine.phase == PracticePhase.playing ||
+                  engine.phase == PracticePhase.countdown ||
                   engine.phase == PracticePhase.resting) {
                 engine.stop();
               }
