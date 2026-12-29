@@ -32,7 +32,7 @@ class _FakeAudio {
   final _playing = <String, bool>{};
   final _url = <String, String>{};
 
-  /// 真的出了声的，按先后：'高' 或 '低'（看装的是哪个声音文件）。
+  /// 真的出了声的，按先后：'高'、'低' 或 '提示'（看装的是哪个声音文件）。
   final sounded = <String>[];
 
   /// 装声音要这么久才回"准备好了"；装不上（报错）；一直不回。
@@ -50,7 +50,14 @@ class _FakeAudio {
       case 'resume':
         if (_playing[id] != true) {
           _playing[id] = true;
-          sounded.add((_url[id] ?? '').contains('high') ? '高' : '低');
+          final url = _url[id] ?? '';
+          sounded.add(
+            url.contains('high')
+                ? '高'
+                : url.contains('cue')
+                ? '提示'
+                : '低',
+          );
         }
       case 'stop' || 'pause' || 'release':
         _playing[id] = false;
@@ -229,5 +236,36 @@ void main() {
     await pumpEventQueue();
     expect(never.sounded, isEmpty);
     await b.dispose();
+  });
+
+  // OPT-10 2.3：录制页走位最后 3 秒的提示音，用自己的一个播放器、自己的声音文件，每一声都响，
+  // 和倒计时的两种"滴"不一样，也不挡它们。
+  test('走位提示音：每一声都响，和滴答声分开，用的是另一个声音文件', () async {
+    final dir = Directory.systemTemp.createTempSync('tick_sound_test');
+    final audio = _FakeAudio(binding.defaultBinaryMessenger, dir.path);
+    addTearDown(() {
+      audio.dispose();
+      dir.deleteSync(recursive: true);
+    });
+    final sound = TickSound();
+    await sound.init();
+    for (var i = 0; i < 3; i++) {
+      sound.cue();
+      await pumpEventQueue();
+    }
+    sound.tick(last: false);
+    await pumpEventQueue();
+    sound.tick(last: true);
+    await pumpEventQueue();
+    for (var i = 0; i < 3; i++) {
+      sound.cue();
+      await pumpEventQueue();
+    }
+    expect(audio.sounded, ['提示', '提示', '提示', '低', '高', '提示', '提示', '提示']);
+    final cue = File('${dir.path}/tick_cue.wav');
+    final low = File('${dir.path}/tick_low.wav');
+    expect(cue.existsSync(), isTrue);
+    expect(cue.readAsBytesSync(), isNot(low.readAsBytesSync()));
+    await sound.dispose();
   });
 }

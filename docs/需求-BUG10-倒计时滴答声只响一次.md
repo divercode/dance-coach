@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 缺陷修复 |
 | 优先级 | **高**（默认设置就会碰到，每个人每次练习都受影响；改动很小） |
-| 状态 | 第一步（2.1）开发完成，待验收（`fix/bug07-slow-start`，草稿 PR #70，单独一个提交）；第二步（2.2）和 OPT-10 第二批一起做，还没做 |
+| 状态 | 第一步（2.1）开发完成，待验收（`fix/bug07-slow-start`，草稿 PR #70，单独一个提交）；第二步（2.2）开发完成，待验收（`feat/opt10-record-count-in`，草稿 PR #71，和 OPT-10 第二批一起） |
 | 来源 | 给 OPT-10 录"改之前"的声音时发现，2026-12-29，模拟器。v0.3.0、v0.4.0 都有 |
 | 涉及代码 | 第一步 `lib/tick_sound.dart`；第二步 `lib/ui/player_screen.dart`（`_onCountTick`、`_countdownLead`） |
 | 测试文档 | [测试-BUG10-倒计时滴答声只响一次.md](测试-BUG10-倒计时滴答声只响一次.md) |
@@ -99,4 +99,12 @@ OPT-10 的录制页本来就要这样做（2.1 第 3 条），所以和它第二
 - `tick()` 每一声先 `await player.stop()` 再 `player.resume()`，不再每次 `play(DeviceFileSource)`；同一个播放器的上一声没做完，下一声排在后面（`_busy`），不交叉；
 - `positionUpdater` 还是建的时候就设成 null（BUG-06 2.12）。
 
-第二步（2.2）和 OPT-10 第二批一起做，还没做。录制页（OPT-10 第一批）的滴答声也走这里。
+第二步（2.2）和 OPT-10 第二批一起，在 `feat/opt10-record-count-in`（PR #71）上：
+
+- 练习页按拍倒计时、节拍器关着时，倒计时一开始就按 `countdownTimes − 声音提前量` 把每一下滴答声排好（`_scheduleTicks`），和节拍器开着时报数一样提前发；中途暂停、取消了，后面的不响；
+- 倒计时先整体等滴答声的提前量（`_countdownLead`），第一下也来得及提前；
+- 提前量取标准方式（SoundPool）那一份（`leadFor(设置, 'pool')`），滴答声一直走它；
+- 按秒数的不动（到时刻才响，和原来一样）；
+- 为了测试，练习页的滴答声可以在测试里换掉（`playerTickSound`），播放页测试底座记下每一声（`PlayerHarness.ticks`）。
+
+录制页（OPT-10）的滴答声也走 `TickSound`，第一步改好以后每一声都响。

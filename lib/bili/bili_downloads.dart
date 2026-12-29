@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path_provider/path_provider.dart';
 
+import '../compare/record_files.dart';
 import '../native_bridge.dart';
 import 'bili_client.dart';
 
@@ -104,11 +105,21 @@ class BiliDownloads {
     BiliCancelToken? cancel,
   }) async {
     final audio = play.audios.first;
+    // 下之前先看空间（BUG-11 2.6）：画面 + 声音的临时文件、合并出来的一份，再留 100 MB。
+    final need = play.estimateBytes(video) * 2 + 100 * 1024 * 1024;
+    final free = await NativeBridge.freeBytes();
+    if (free != null && free < need) {
+      int mb(int b) => (b / 1024 / 1024).ceil();
+      throw BiliNoSpaceException(
+        '手机空间不够，还剩 ${mb(free)} MB，下这个视频大约要 ${mb(need)} MB。先清出一些再下',
+      );
+    }
     final out = File(
       '${(await dir()).path}${Platform.pathSeparator}'
       '${fileName(info: info, page: page, quality: play.nameOf(video))}',
     );
-    final tmpDir = await getTemporaryDirectory();
+    // 画面、声音的临时文件也不放缓存（BUG-11 2.1 第 4 条）：下的时候系统可能清缓存。
+    final tmpDir = await RecordFiles.downloadTempDir();
     final vFile = File('${tmpDir.path}${Platform.pathSeparator}$tag.video.m4s');
     final aFile = File('${tmpDir.path}${Platform.pathSeparator}$tag.audio.m4s');
 
@@ -135,26 +146,30 @@ class BiliDownloads {
         });
     try {
       await Future.wait([
-        guard(client.download(
-          video,
-          vFile,
-          cancel: both,
-          onProgress: (r, t) {
-            vGot = r;
-            vTotal = t;
-            report();
-          },
-        )),
-        guard(client.download(
-          audio,
-          aFile,
-          cancel: both,
-          onProgress: (r, t) {
-            aGot = r;
-            aTotal = t;
-            report();
-          },
-        )),
+        guard(
+          client.download(
+            video,
+            vFile,
+            cancel: both,
+            onProgress: (r, t) {
+              vGot = r;
+              vTotal = t;
+              report();
+            },
+          ),
+        ),
+        guard(
+          client.download(
+            audio,
+            aFile,
+            cancel: both,
+            onProgress: (r, t) {
+              aGot = r;
+              aTotal = t;
+              report();
+            },
+          ),
+        ),
       ]);
       if (firstError case final e?) Error.throwWithStackTrace(e, firstStack!);
       if (cancel?.isCancelled ?? false) throw BiliException('已取消');

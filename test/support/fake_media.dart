@@ -6,6 +6,8 @@ import 'dart:io';
 
 import 'package:camera_platform_interface/camera_platform_interface.dart';
 import 'package:clock/clock.dart';
+import 'package:dance_coach/beat/start_latency.dart';
+import 'package:dance_coach/compare/record_files.dart';
 import 'package:dance_coach/compare/record_page.dart';
 import 'package:dance_coach/tick_sound.dart';
 import 'package:flutter/services.dart';
@@ -17,6 +19,20 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
 String _norm(String p) => p.replaceAll('\\', '/').toLowerCase();
 
 /// 这个测试进程自己的临时目录：并行跑的测试文件、假时钟时间相同时，录像文件不会重名互删。
+/// 假的缓存目录（BUG-11）。
+final Directory fakeCacheDir = Directory.systemTemp.createTempSync(
+  'dance_cache_',
+);
+
+/// 清缓存：把缓存目录里的文件全删掉（系统空间少时每分钟一次）。
+void clearFakeCache() {
+  for (final f in fakeCacheDir.listSync()) {
+    try {
+      f.deleteSync(recursive: true);
+    } catch (_) {}
+  }
+}
+
 final Directory fakeTempDir = Directory.systemTemp.createTempSync(
   'dance_fake_',
 );
@@ -38,17 +54,38 @@ class FakeCamera extends CameraPlatform {
   bool failInit = false;
   Duration initDelay = Duration.zero;
 
+  /// 初始化一直不返回（OPT-10 2.5、AC-8）。
+  bool initNever = false;
+
   /// 释放要多久（真插件关摄像头要一会儿）。
   Duration disposeDelay = Duration.zero;
 
   /// 停录后收尾（写完文件）要多久才返回。
   Duration stopDelay = Duration.zero;
 
+  /// 停录报错（OPT-10 2.5），报的话是 [stopErrorMessage]。
+  bool stopFails = false;
+  String stopErrorMessage = '停录失败';
+
+  /// 开始录制时报这个错（BUG-11 UT-09，例如 error code 3）。
+  String? startError;
+
+  /// 同一条录像被叫停了两次的次数（第二次永远不返回）。
+  int doubleStops = 0;
+  int _stoppedRecording = -1;
+  String? _outPath;
+
   /// 录像的第 0 帧、停录的时刻。
   DateTime? frame0;
   DateTime? stoppedAt;
   bool recording = false;
   int starts = 0;
+
+  /// "开始录制"一直不返回（OPT-10 AC-5）。
+  bool hangStart = false;
+
+  /// 最近一次让摄像头开始录的时刻（OPT-10 2.3：走位剩 3 秒时）。
+  DateTime? startCalledAt;
   int stops = 0;
   int disposed = 0;
   final List<String> files = [];
@@ -116,12 +153,15 @@ class FakeCamera extends CameraPlatform {
       );
     }
     if (initDelay > Duration.zero) await Future<void>.delayed(initDelay);
+    if (initNever) return; // 不报"初始化好了"：CameraController.initialize 一直不返回
     scheduleMicrotask(
       () => _init.add(
         CameraInitializedEvent(
           cameraId,
-          1080,
-          1920,
+          // 和真的摄像头一样报横着的 1280×720（第三批验收第 7 条：报 1080×1920 时预览在
+          // 测试里矮一大截，按钮压在预览上也查不出来）。
+          1280,
+          720,
           ExposureMode.auto,
           false,
           FocusMode.auto,
@@ -150,7 +190,16 @@ class FakeCamera extends CameraPlatform {
     if (!alive.contains(options.cameraId)) {
       throw PlatformException(code: 'closed', message: '摄像头已经关了');
     }
+    if (startError case final e?) {
+      throw PlatformException(code: 'videoRecordingFailed', message: e);
+    }
     starts++;
+    startCalledAt = clock.now();
+    // 和 RecordingCameraX 一样，写到录制页说的地方（BUG-11 2.1）。
+    _outPath = RecordFiles.nextRecordingPath;
+    // 真的 CameraX 一开始录就往这个文件里写（停不下来的，文件也已经有了）。
+    if (_outPath case final p?) File(p).writeAsBytesSync([0]);
+    if (hangStart) await Completer<void>().future;
     await Future<void>.delayed(firstFrameDelay);
     frame0 = clock.now();
     recording = true;
@@ -160,12 +209,24 @@ class FakeCamera extends CameraPlatform {
   @override
   Future<XFile> stopVideoRecording(int cameraId) async {
     stops++;
+    // 和 android_camera_camerax 一样：一条录像只有一个结束事件，同一条停第二次的那次永远等不到
+    // （OPT-10 第四批验收第 1 条）。
+    if (_stoppedRecording == starts) {
+      doubleStops++;
+      await Completer<void>().future;
+    }
+    _stoppedRecording = starts;
+    if (stopFails) {
+      recording = false;
+      throw PlatformException(code: 'stop', message: stopErrorMessage);
+    }
     final stop = clock.now();
     stoppedAt = stop;
     recording = false;
     await Future<void>.delayed(stopDelay);
     final f = File(
-      '${fakeTempDir.path}/fake_rec_${starts}_${stop.microsecondsSinceEpoch}.mp4',
+      _outPath ??
+          '${fakeTempDir.path}/fake_rec_${starts}_${stop.microsecondsSinceEpoch}.mp4',
     )..writeAsBytesSync([0, 0, 0, 0]);
     fakeFileDurations[_norm(f.absolute.path)] = stop.difference(frame0!);
     files.add(f.path);
@@ -195,12 +256,19 @@ class FakeVideo extends VideoPlayerPlatform {
   Duration? stallAt;
   Duration stallFor = Duration.zero;
 
+  /// 停住的那一段播放器报什么（OPT-10 2.4）：'none' 只是位置不动、照样说在放（手机太忙）；
+  /// 'paused' 报停了（被系统停的：来电、闹钟、别的 App 出声）；'buffering' 报缓冲、同时报停。
+  String stallReports = 'none';
+
   /// 放到 [jumpAt] 时自己往前跳 [jumpBy]（验收第 7 条）。
   Duration? jumpAt;
   Duration jumpBy = Duration.zero;
 
   /// 路径里有这段文字的文件打不开（验收第 14 条）。
   String? failOpen;
+
+  /// 打开时一直不返回（OPT-10 2.5、AC-8）。
+  bool openNever = false;
 
   /// 刚开播时报的位置差这么多（正数报得靠前），之后每秒最多修正 10%·经过的时间，直到对上：
   /// Media3 1.11.1 的 AudioTrackPositionTracker 先用手机报的声音延迟估位置，拿到准确时间后
@@ -238,6 +306,17 @@ class FakeVideo extends VideoPlayerPlatform {
   FakePlayer? get source =>
       _players.values.where((p) => !p.isRecording).lastOrNull;
 
+  /// 原视频的播放器报错（解码器被系统收走，OPT-10 第四批验收第 4、5 条）：从事件流报错，
+  /// `VideoPlayerController.value.hasError` 变成 true，之后不再走。
+  void failSource() {
+    final p = source!;
+    p.pause();
+    p.events?.addError(PlatformException(code: 'decoder', message: '解码器没了'));
+  }
+
+  /// 播放器放掉了几个（OPT-10 2.5：建了一半的原视频播放器也要放掉）。
+  int disposedPlayers = 0;
+
   @override
   Future<void> init() async {}
 
@@ -256,12 +335,14 @@ class FakeVideo extends VideoPlayerPlatform {
   Stream<VideoEvent> videoEventsFor(int playerId) {
     final p = _players[playerId]!;
     late final StreamController<VideoEvent> c;
-    c = StreamController<VideoEvent>(
+    p.events = c = StreamController<VideoEvent>(
       // 返回当前 zone 里的 Future：默认的取消结果属于根 zone，假时钟里 await 不到。
       onCancel: () => Future<void>.value(),
       onListen: () => scheduleMicrotask(
         // 打不开：和真的播放器一样，建好以后从事件流报错。
-        () => p.failOpen
+        () => openNever
+            ? null // 一直不报"打开了"：VideoPlayerController.initialize 一直不返回
+            : p.failOpen
             ? c.addError(PlatformException(code: 'open', message: '打不开'))
             : c.add(
                 VideoEvent(
@@ -275,8 +356,12 @@ class FakeVideo extends VideoPlayerPlatform {
     return c.stream;
   }
 
+  /// 最近一次设的"和别的声音混放"（OPT-10 2.4：录制页要写明 false）。
+  bool? mixWithOthers;
+
   @override
-  Future<void> setMixWithOthers(bool mixWithOthers) async {}
+  Future<void> setMixWithOthers(bool mixWithOthers) async =>
+      this.mixWithOthers = mixWithOthers;
   @override
   Future<void> setPreventsDisplaySleepDuringVideoPlayback(
     int playerId,
@@ -285,7 +370,19 @@ class FakeVideo extends VideoPlayerPlatform {
   @override
   Future<void> setLooping(int playerId, bool looping) async {}
   @override
-  Future<void> setVolume(int playerId, double volume) async {}
+  Future<void> setVolume(int playerId, double volume) async =>
+      volumes[playerId] = volume;
+
+  /// 每个播放器最后设的音量（OPT-10 2.2：报数开着时原视频按"音乐音量"）。
+  final Map<int, double> volumes = {};
+
+  /// [p] 最后设的音量，没设过是 null。
+  double? volumeOf(FakePlayer p) {
+    for (final e in _players.entries) {
+      if (identical(e.value, p)) return volumes[e.key];
+    }
+    return null;
+  }
   @override
   Future<void> setPlaybackSpeed(int playerId, double speed) async =>
       _players[playerId]!.setSpeed(speed);
@@ -347,7 +444,7 @@ class FakeVideo extends VideoPlayerPlatform {
 
   @override
   Future<void> dispose(int playerId) async {
-    _players.remove(playerId);
+    if (_players.remove(playerId) != null) disposedPlayers++;
   }
 
   @override
@@ -466,15 +563,65 @@ class FakePlayer {
     }
   }
 
+  /// 事件流（报停、报缓冲用）。
+  StreamController<VideoEvent>? events;
+  final List<Timer> _stallTimers = [];
+
   void play() {
     _anchorTime = v.clock.now().add(
       isRecording ? Duration.zero : v.playLatency,
     );
     _anchorPos = _base;
     startedAt = _anchorTime;
+    _scheduleStallEvents();
+  }
+
+  /// 停住那一段的开头、结尾按 [FakeVideo.stallReports] 报事件。
+  void _scheduleStallEvents() {
+    final s = v.stallAt;
+    final kind = v.stallReports;
+    final at = _anchorTime;
+    if (isRecording || s == null || at == null || kind == 'none') return;
+    if (_anchorPos >= s) return;
+    void send(VideoEvent e) {
+      final c = events;
+      if (c != null && !c.isClosed) c.add(e);
+    }
+
+    final begin = at.add(_timeTo(s)).difference(v.clock.now());
+    _stallTimers.add(
+      Timer(begin, () {
+        if (kind == 'buffering') {
+          send(VideoEvent(eventType: VideoEventType.bufferingStart));
+        }
+        send(
+          VideoEvent(
+            eventType: VideoEventType.isPlayingStateUpdate,
+            isPlaying: false,
+          ),
+        );
+      }),
+    );
+    _stallTimers.add(
+      Timer(begin + v.stallFor, () {
+        if (kind == 'buffering') {
+          send(VideoEvent(eventType: VideoEventType.bufferingEnd));
+        }
+        send(
+          VideoEvent(
+            eventType: VideoEventType.isPlayingStateUpdate,
+            isPlaying: true,
+          ),
+        );
+      }),
+    );
   }
 
   void pause() {
+    for (final t in _stallTimers) {
+      t.cancel();
+    }
+    _stallTimers.clear();
     _base = position;
     _commitIfPassed(_base);
     _anchorTime = null;
@@ -485,6 +632,31 @@ class FakePlayer {
 class FakeNative {
   final List<Map<Object?, Object?>> exports = [];
   final List<String> saved = [];
+
+  /// 报数（OPT-10 2.2）：载入、释放了几次；每一声的时刻和第几个声音（`ClickSound.indexFor`）。
+  int clickLoads = 0;
+  int clickReleases = 0;
+  final List<({DateTime at, int sound})> clickPlays = [];
+
+  /// 手机还剩多少字节（BUG-11 2.2）；默认 32 GB。
+  int? freeBytes = 32 * 1024 * 1024 * 1024;
+
+  /// 查了几次剩余空间（BUG-11 UT-18：没有提示时不一直查）。
+  int freeBytesCalls = 0;
+
+  /// 查剩余空间报错、一直不回（BUG-11 UT-08）。
+  bool freeBytesFails = false;
+  bool freeBytesNever = false;
+
+  /// 存相册报这个错（BUG-11 2.3）。
+  String? saveError;
+
+  /// 报数声音载入都失败（OPT-10 第二批验收第 2 条）。
+  bool clickLoadFails = false;
+
+  /// 发声通道开、关的每一次（`clickActive`，第二批验收第 1 条）。
+  final List<bool> clickActives = [];
+  Clock? clock;
 
   /// 合成要报错时设成错误信息。
   String? exportError;
@@ -507,6 +679,28 @@ class FakeNative {
       call,
     ) async {
       switch (call.method) {
+        case 'clickLoad':
+          clickLoads++;
+          if (clickLoadFails) {
+            return {
+              'ok': false,
+              'engine': (call.arguments as Map)['mode'],
+              'detail': '假的载入失败',
+            };
+          }
+          return {'ok': true, 'engine': (call.arguments as Map)['mode']};
+        case 'clickActive':
+          clickActives.add((call.arguments as Map)['active'] as bool);
+          return null;
+        case 'clickPlay':
+          clickPlays.add((
+            at: clock?.now() ?? DateTime.now(),
+            sound: (call.arguments as Map)['level'] as int,
+          ));
+          return true;
+        case 'clickRelease':
+          clickReleases++;
+          return null;
         case 'canEncode':
           return true;
         case 'stackExport':
@@ -545,45 +739,81 @@ class FakeNative {
           _timer?.cancel();
           if (r != null && !r.isCompleted) r.completeError('cancelled');
           return null;
+        case 'freeBytes':
+          freeBytesCalls++;
+          if (freeBytesFails) throw PlatformException(code: 'statfs');
+          if (freeBytesNever) await Completer<void>().future;
+          return freeBytes;
         case 'saveToGallery':
           await Future<void>.delayed(saveDelay);
+          if (saveError case final e?) {
+            throw PlatformException(code: 'save', message: e);
+          }
           saved.add((call.arguments as Map)['path'] as String);
           return '相册/舞蹈跟练';
       }
       return null;
     });
+    // 缓存目录单独一个（BUG-11："清缓存"就是把它里面的全删掉）。
     m.setMockMethodCallHandler(
       const MethodChannel('plugins.flutter.io/path_provider'),
-      (call) async => Directory.systemTemp.path,
+      (call) async => call.method == 'getTemporaryDirectory'
+          ? fakeCacheDir.path
+          : Directory.systemTemp.path,
     );
   }
 }
 
-/// 不出声的倒计时音效（不碰 audioplayers）。
+/// 不出声的倒计时音效（不碰 audioplayers），每一声记下时刻（OPT-10：滴答声要会记录）。
 class SilentTick extends TickSound {
   @override
   Future<void> init() async {}
   @override
-  void tick({required bool last}) {}
+  void tick({required bool last}) =>
+      fakeTicks.add((at: _tickClock?.now() ?? DateTime.now(), last: last));
+  @override
+  void cue() => fakeCues.add(_tickClock?.now() ?? DateTime.now());
   @override
   Future<void> dispose() async {}
 }
+
+/// [SilentTick] 记下的每一声：什么时候、是不是最后一下。[installFakes] 时清空。
+final List<({DateTime at, bool last})> fakeTicks = [];
+
+/// [SilentTick] 记下的走位提示音（OPT-10 2.3）的时刻。
+final List<DateTime> fakeCues = [];
+Clock? _tickClock;
 
 /// 装好假摄像头、假播放器、假通道，返回它们。
 ({FakeCamera camera, FakeVideo video, FakeNative native}) installFakes(
   WidgetTester tester, {
   bool frontCamera = true,
+  int? walkInSec = 0,
 }) {
   final clock = tester.binding.clock;
   final camera = FakeCamera(clock, frontCamera: frontCamera);
   final video = FakeVideo(clock);
-  final native = FakeNative()..install(tester);
+  final native = FakeNative()
+    ..clock = clock
+    ..install(tester);
   CameraPlatform.instance = camera;
   VideoPlayerPlatform.instance = video;
-  SharedPreferences.setMockInitialValues({});
+  // 录制页的走位时间（OPT-10 2.3）：之前的用例都是按点"开始"马上让摄像头录写的，默认 0 秒；
+  // 测走位的传 10 之类，传 null 是没存过（用默认的 10 秒）。
+  SharedPreferences.setMockInitialValues({'recordWalkInSec': ?walkInSec});
   recordStopwatch = () => clock.stopwatch();
+  // 录像、对比视频放的地方（BUG-11）：每个用例一个新的目录。
+  final base = Directory.systemTemp.createTempSync('dance_rec_');
+  RecordFiles.base = () async => base;
+  RecordFiles.nextRecordingPath = null;
   recordTickSound = SilentTick.new;
+  fakeTicks.clear();
+  fakeCues.clear();
+  _tickClock = clock;
   resetRecordReleaseChain();
+  // 录制页、练习页的起播延迟样本都从空的开始（OPT-10：录制页自己记一份）。
+  resetRecordStartLatency();
+  StartLatencyTracker.instance.load(StartLatencyModel());
   fakeFileDurations.clear();
   return (camera: camera, video: video, native: native);
 }

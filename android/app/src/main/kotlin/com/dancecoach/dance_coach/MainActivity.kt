@@ -28,6 +28,44 @@ private const val TAG = "DanceCoach"
 private const val REQ_MIC = 7305
 
 class MainActivity : FlutterActivity() {
+    // 录像不要声音：摄像头插件不管 enableAudio，只要查到有麦克风权限就会开麦克风（录像里多一条
+    // 没声音的音轨，手机亮麦克风的绿点），这里让它查不到。插件查权限走
+    // ContextCompat.checkSelfPermission(activity, …)，最后落到这个方法。自动校准自己用的是
+    // checkSelfPermission，不受影响（产品经理在安卓 16 模拟器上试过）。
+    override fun checkPermission(permission: String, pid: Int, uid: Int): Int =
+        if (permission == Manifest.permission.RECORD_AUDIO) {
+            PackageManager.PERMISSION_DENIED
+        } else {
+            super.checkPermission(permission, pid, uid)
+        }
+
+    private fun appInfo(): Map<String, Any?> {
+        val info = try {
+            if (Build.VERSION.SDK_INT >= 33) {
+                packageManager.getPackageInfo(
+                    packageName,
+                    PackageManager.PackageInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+        } catch (e: Exception) {
+            null
+        }
+        val code = info?.let {
+            if (Build.VERSION.SDK_INT >= 28) it.longVersionCode
+            else @Suppress("DEPRECATION") it.versionCode.toLong()
+        }
+        return mapOf(
+            "versionName" to info?.versionName,
+            "versionCode" to code,
+            "model" to "${Build.MANUFACTURER} ${Build.MODEL}",
+            "android" to Build.VERSION.RELEASE,
+            "sdk" to Build.VERSION.SDK_INT,
+        )
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     private var channel: MethodChannel? = null
     private val exporter by lazy { StackExporter(applicationContext, mainHandler) }
@@ -166,12 +204,23 @@ class MainActivity : FlutterActivity() {
                         result.error("ARGS", "缺少参数：$e", null)
                         return@setMethodCallHandler
                     }
-                    exporter.start(
-                        p,
-                        onProgress = { channel?.invokeMethod("stackProgress", it) },
-                        onDone = { result.success(null) },
-                        onError = { result.error("EXPORT", it, null) },
-                    )
+                    // 每次只回一次；StackExporter 自己也接住了所有异常，这里再兜一层（BUG-12）。
+                    val replied = java.util.concurrent.atomic.AtomicBoolean(false)
+                    try {
+                        exporter.start(
+                            p,
+                            onProgress = { channel?.invokeMethod("stackProgress", it) },
+                            onDone = { if (replied.compareAndSet(false, true)) result.success(null) },
+                            onError = {
+                                if (replied.compareAndSet(false, true)) result.error("EXPORT", it, null)
+                            },
+                        )
+                    } catch (e: Throwable) {
+                        Log.e(TAG, "stackExport failed", e)
+                        if (replied.compareAndSet(false, true)) {
+                            result.error("EXPORT", "START_FAILED: ${e.javaClass.simpleName}: ${e.message}", null)
+                        }
+                    }
                 }
                 "micPermission" -> requestMic(result)
                 "micStart" -> {
@@ -187,6 +236,18 @@ class MainActivity : FlutterActivity() {
                 "micStop" -> result.success(mic.stop())
                 "audioOutput" -> result.success(audioOutput())
                 "outputLatency" -> result.success(outputLatencies())
+                // OPT-13：版本号（安装包的 versionName / versionCode，分架构的包已经加了 2000，
+                // 照系统报的给）、手机型号、安卓版本。
+                "appInfo" -> result.success(appInfo())
+                // BUG-11 2.2：App 自己的目录所在的分区还剩多少字节（availableBytes，不用
+                // freeBytes / getAllocatableBytes；FEAT-09 导入时也用它）。
+                "freeBytes" -> result.success(
+                    try {
+                        android.os.StatFs(filesDir.path).availableBytes
+                    } catch (e: Exception) {
+                        null
+                    },
+                )
                 "canEncode" -> {
                     val w = call.argument<Number>("width")?.toInt() ?: 1080
                     val h = call.argument<Number>("height")?.toInt() ?: 1920

@@ -29,6 +29,7 @@ import '../remote/remote_keys.dart';
 import '../skin/skin.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
+import '../test_log.dart';
 import '../tick_sound.dart';
 import '../video_library.dart';
 import '../video_port.dart';
@@ -82,9 +83,13 @@ class PlayerScreen extends StatefulWidget {
   State<PlayerScreen> createState() => _PlayerScreenState();
 }
 
+/// 练习页的倒计时滴答声（测试里换成会记下每一声的，BUG-10）。
+@visibleForTesting
+TickSound Function() playerTickSound = TickSound.new;
+
 class _PlayerScreenState extends State<PlayerScreen>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
-  final TickSound _sound = TickSound();
+  final TickSound _sound = playerTickSound();
   final TransformationController _zoom = TransformationController();
 
   /// 画面放大到哪里（FEAT-06 2.3），null 是没放大。只有手指让 [_zoom] 变了才更新它，
@@ -326,6 +331,12 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 播放页在最上面，没有被面板、对话框、别的页面盖着。
   bool _onTop = true;
 
+  /// 测试记录里最后一行手动网格是哪个视频的（OPT-13：只盖同一个视频的）。
+  String? _manualGridVideo;
+
+  /// 被盖着时识别完、要问"替换原来的吗"的：回到最上面再问。
+  VoidCallback? _askWhenOnTop;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -336,6 +347,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (onTop) {
       // 现在正在重建，提示要等这一帧画完再出。
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ask = _askWhenOnTop;
+        _askWhenOnTop = null;
+        ask?.call();
         _maybePromptCalibrate();
         _maybeRemoteHint();
       });
@@ -454,12 +468,43 @@ class _PlayerScreenState extends State<PlayerScreen>
 
   void _onCountTick(PracticeEngine engine, int remaining) {
     if (!engine.config.countdownSound) return;
-    if (engine.countdownByBeats && _metroCountdown) {
+    if (engine.countdownByBeats) {
       // 倒计时一开始就把每一下排好，按听感起点和声音提前量提前发声，和节拍器一样准。
-      if (remaining == engine.countdownTotal) _scheduleCountdown(engine);
+      // 节拍器关着时用滴答声，也按声音提前量提前发（BUG-10 2.2：原来到时刻才响，最后一声
+      // 到第一拍少了提前量那么多）。按秒数的不动。
+      if (remaining == engine.countdownTotal) {
+        if (_metroCountdown) {
+          _scheduleCountdown(engine);
+        } else {
+          _scheduleTicks(engine);
+        }
+      }
       return;
     }
     _sound.tick(last: remaining == 1);
+  }
+
+  /// 按拍倒计时、节拍器关着：每一下的滴答声按声音提前量提前发（BUG-10 2.2）。滴答声一直
+  /// 走标准方式（SoundPool），用那一份提前量。
+  int get _tickLeadMs => _latency.leadFor(_beat.settings, 'pool');
+
+  void _scheduleTicks(PracticeEngine engine) {
+    _cancelCountdown();
+    final lead = Duration(milliseconds: _tickLeadMs);
+    final times = engine.countdownTimes;
+    final now = _clock.elapsed;
+    for (var i = 0; i < times.length; i++) {
+      final last = i == times.length - 1;
+      final delay = times[i] - lead - now;
+      _countTimers.add(
+        Timer(delay.isNegative ? Duration.zero : delay, () {
+          // 中途暂停、取消了：后面的不响。
+          if (_engine?.phase == PracticePhase.countdown) {
+            _sound.tick(last: last);
+          }
+        }),
+      );
+    }
   }
 
   void _scheduleCountdown(PracticeEngine engine) {
@@ -483,10 +528,14 @@ class _PlayerScreenState extends State<PlayerScreen>
     }
   }
 
-  /// 按拍倒计时由节拍器念时，字要提前多少（FEAT-05 3.1）：引擎先整体等这么久再开始倒计时。
+  /// 按拍倒计时的声音要提前多少（FEAT-05 3.1、BUG-10 2.2）：引擎先整体等这么久再开始倒计时。
   Duration _countdownLead(PracticeEngine engine) {
-    if (!engine.config.countdownSound || !_metroCountdown) return Duration.zero;
-    final d = Duration(milliseconds: _leadMs) + _click.maxLead;
+    if (!engine.config.countdownSound) return Duration.zero;
+    // 节拍器关着、用滴答声：先整体等滴答声的提前量，第一下也来得及提前（BUG-10 2.2）。
+    // 只有按拍倒计时会问这里（练习页按秒的不等）。
+    final d = _metroCountdown
+        ? Duration(milliseconds: _leadMs) + _click.maxLead
+        : Duration(milliseconds: _tickLeadMs);
     return d.isNegative ? Duration.zero : d;
   }
 
@@ -1221,9 +1270,15 @@ class _PlayerScreenState extends State<PlayerScreen>
       engine.latencySettled = (k) =>
           _latency.settled(k, a: engine.nextStartPoint);
       engine.onStartLatency = (k, d) =>
-          _latency.record(k, d, a: engine.measuredStart);
+          _latency.record(
+            k,
+            d,
+            a: engine.measuredStart,
+            speed: engine.currentSpeed,
+          );
       // 停着跳到一段起点用了多久，当这一段第一次跳回的估计（BUG-08 2.4）。
-      engine.onSeekProbe = (d, a) => _latency.recordProbe(d, a: a);
+      engine.onSeekProbe = (d, a) =>
+          _latency.recordProbe(d, a: a, speed: engine.currentSpeed);
       engine.needSeekProbe = _latency.needsSeekProbe;
       if (saved != null) {
         await engine.restore(
@@ -1289,6 +1344,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       await oldController?.dispose();
     } catch (e) {
       await controller?.dispose();
+      TestLog.instance.add(TestLog.error, '视频打不开：$e');
       if (!silent) _toast('这个视频打不开：$e');
     } finally {
       if (mounted) setState(() => _loading = false);
@@ -1431,13 +1487,29 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (g != _loggedGrid) {
       // OPT-06 G8：测试集的标准答案从这里抄（BPM 和起拍点的精确值，界面上只显示一位小数）。
       _loggedGrid = g;
-      debugPrint(
-        g == null
-            ? 'DanceCoach grid: none'
-            : 'DanceCoach grid: bpm=${g.bpm} downbeatMs='
-                  '${(g.downbeat.inMicroseconds / 1000).toStringAsFixed(1)} '
-                  'perBar=${g.beatsPerBar} auto=${_beat.autoConfidence ?? 'manual'}',
-      );
+      final line = g == null
+          ? 'DanceCoach grid: none'
+          : 'DanceCoach grid: bpm=${g.bpm} downbeatMs='
+                '${(g.downbeat.inMicroseconds / 1000).toStringAsFixed(1)} '
+                'perBar=${g.beatsPerBar} auto=${_beat.autoConfidence ?? 'manual'}';
+      debugPrint(line);
+      // 上一行也是手动调的网格就盖掉它（点 20 下不会把识别结果挤出去）。
+      bool manual(String l) =>
+          l.contains('DanceCoach grid') && l.contains('auto=manual');
+      // 只盖同一个视频的（上一个视频的手动节拍那一行要留着，产品经理验收 e22667f）。
+      final sameVideo =
+          _manualGridVideo != null && _manualGridVideo == _videoKey;
+      if (manual(line)) {
+        TestLog.instance.addOrReplace(
+          TestLog.detect,
+          line,
+          replaces: (l) => sameVideo && manual(l),
+        );
+        _manualGridVideo = _videoKey;
+      } else {
+        TestLog.instance.add(TestLog.detect, line);
+        _manualGridVideo = null;
+      }
     }
     if (engine != null) {
       // 分解练习、按拍倒计时都按网格走；网格变了引擎自己会从头开始（FEAT-03）。
@@ -1557,6 +1629,7 @@ class _PlayerScreenState extends State<PlayerScreen>
       outcome = 'cancelled';
     } catch (e) {
       debugPrint('DanceCoach beat detect failed: $e');
+      TestLog.instance.add(TestLog.error, '识别节拍失败：$e');
       outcome = 'error';
     }
     _detectSlowTimer?.cancel();
@@ -1696,6 +1769,24 @@ class _PlayerScreenState extends State<PlayerScreen>
         // 识别期间用户自己设好了网格：不覆盖（RG-01）。
         _beat.setDetected(outcome);
         await _flushSave();
+        return;
+      }
+      // 练习页被盖着（例如在录制页上）：等回到练习页再问，不弹在别的页面上面（OPT-10 第三批
+      // 验收：弹在录制页上、没去点它，录到 B 点以后返回会卡在"正在保存录像…"）。
+      if (!_onTop) {
+        // 面板上不能一直写"正在识别…"（开着练习设置时，"取消"也没反应）。
+        _beat.setDetecting(false);
+        _askWhenOnTop = () {
+          if (mounted && key == _videoKey) {
+            _applyDetect(
+              key,
+              outcome,
+              grid,
+              oneUnsure: oneUnsure,
+              manual: manual,
+            );
+          }
+        };
         return;
       }
       // 修订 V6：旧版本只存了 BPM 的网格，识别出来先问再替换。
@@ -2045,6 +2136,40 @@ class _PlayerScreenState extends State<PlayerScreen>
     );
   }
 
+  /// 复制测试记录时的现场情况（OPT-13 2.2）：声音从哪里出、提前量，现在的视频。不写视频名字、
+  /// 路径、段落名字、蓝牙设备的名字。
+  Map<String, String> _testInfo() {
+    final s = _beat.settings;
+    final output = _latency.output;
+    final kind = AudioOutput.kindOf(output);
+    final engineName = _click.engine;
+    final how = switch (engineName) {
+      'track' => '兼容',
+      null => '没载入',
+      _ => '标准',
+    };
+    final sound = StringBuffer(
+      '输出 $kind，提前量 ${_latency.leadFor(s, engineName)}ms'
+      '（${s.hasLeadFor(engineName, output) ? (kind == AudioOutput.speaker ? '外放的值' : '校准过') : '默认'}），'
+      '发声方式 $how，节拍器${s.enabled ? '开' : '关'}',
+    );
+    if (_latency.bluetoothDefaultMs case final b?) {
+      sound.write('，系统报的蓝牙延迟 ${b}ms');
+    }
+    final engine = _engine;
+    final v = _controller?.value;
+    final g = _beat.grid;
+    final video = v == null || engine == null
+        ? '没有打开视频'
+        : '${v.size.width.round()}×${v.size.height.round()}，'
+              '时长 ${formatTime(v.duration)}，'
+              '${g == null ? '没有节拍' : 'BPM ${g.bpm.toStringAsFixed(2)}（${_beat.autoConfidence ?? '手动'}）'}，'
+              'A ${engine.a == null ? '-' : formatTime(engine.a!)}、'
+              'B ${engine.b == null ? '-' : formatTime(engine.b!)}，'
+              '速度 ${engine.currentSpeed}×';
+    return {'声音': sound.toString(), '现在的视频': video};
+  }
+
   /// 打开练习设置。[toTrainer]：直接停在“渐进加速”那一组（BUG-06 2.7）。
   Future<void> _showSettings({bool toTrainer = false}) async {
     final engine = _engine;
@@ -2073,6 +2198,7 @@ class _PlayerScreenState extends State<PlayerScreen>
             },
             onAutoDetect: () => _autoDetect(manual: true),
             onCancelDetect: _cancelDetect,
+            testInfo: _testInfo,
           ),
         ),
       ),
@@ -2093,14 +2219,21 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast('先设好 A、B 点，选出要录的那一段');
       return;
     }
+    // 太短的先说，不停练习（OPT-10 验收第一批修改的第 1 条）。
+    if (engine.effectiveB - engine.effectiveA < const Duration(seconds: 1)) {
+      _toast('A 到 B 太短了');
+      return;
+    }
+    // 先停引擎再取 A、B（OPT-10 验收第一批第 10 条：有挂着的识别结果时，停下才会换成新的
+    // 网格和 A、B，不然传进去的是新网格、旧 A、B），停完再查一次长度。
+    await engine.stop();
+    if (!mounted) return;
     final a = engine.effectiveA;
     final b = engine.effectiveB;
     if (b - a < const Duration(seconds: 1)) {
       _toast('A 到 B 太短了');
       return;
     }
-    await engine.stop();
-    if (!mounted) return;
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => RecordPage(
@@ -2111,6 +2244,13 @@ class _PlayerScreenState extends State<PlayerScreen>
           mirrored: _mirrored,
           config: engine.config,
           bpm: engine.bpm,
+          // OPT-10：有网格才按拍数；滴答声按这种输出方式的声音提前量提前发，每次点"开始"现取
+          // （进来以后才连上、断开蓝牙也对）。滴答声一直走标准方式（SoundPool），取那一份。
+          grid: _beat.grid,
+          soundLead: () => _latency.leadFor(_beat.settings, 'pool'),
+          // 录的时候报数（OPT-10 2.2）：跟练习页的节拍器，用已经载入的这一份声音。
+          metronome: _beat.settings,
+          click: _click,
         ),
       ),
     );
@@ -2789,6 +2929,10 @@ class _PlayerScreenState extends State<PlayerScreen>
               ),
               const SizedBox(height: 10),
               const SkinPicker(),
+              // 打不开视频、第一次下载就失败时，"练习设置"够不着：首页最下面也放版本号和
+              // "复制测试记录"（OPT-13，产品经理验收 259ea48）。
+              const SizedBox(height: 32),
+              TestRecordRow(testInfo: _testInfo),
             ],
           ),
         ),

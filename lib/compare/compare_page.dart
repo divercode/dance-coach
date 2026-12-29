@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 import '../beat/start_latency.dart';
@@ -10,7 +9,9 @@ import '../models.dart';
 import '../native_bridge.dart';
 import '../skin/skin.dart';
 import '../store.dart';
+import '../test_log.dart';
 import 'compare_math.dart';
+import 'record_files.dart';
 
 /// 录完后的对比页：先把原视频（A→B 段，上）和自己的录像（下）合成一个视频，
 /// 再播放这一个视频。两路画面在同一个文件里，播放时绝不会一路卡、一路不卡，
@@ -93,6 +94,9 @@ class _ComparePageState extends State<ComparePage> {
   /// 编码器支持 1080×1920；不支持或合成失败过就用 720×1280。
   bool _fullHd = true;
 
+  /// 打开时查到的：这台手机能不能编 1080×1920。"重试"时恢复成它。
+  bool _canFullHd = true;
+
   // ------------------------------------------------------------ 合成状态
 
   bool _composing = false;
@@ -153,9 +157,6 @@ class _ComparePageState extends State<ComparePage> {
   @override
   void initState() {
     super.initState();
-    if (widget.notice case final n?) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _toast(n));
-    }
     _init();
   }
 
@@ -218,14 +219,16 @@ class _ComparePageState extends State<ComparePage> {
           _inheritedOffset = saved;
         }
       }
+      _canFullHd = results[0] as bool;
       setState(() {
         _timing = timing;
-        _fullHd = results[0] as bool;
+        _fullHd = _canFullHd;
         _labels = results[1] as bool;
       });
       await _compose();
     } catch (e) {
-      if (mounted) setState(() => _error = '打不开录像：${_reason(e)}');
+      TestLog.instance.add(TestLog.error, '打不开录像：${_reason(e)}');
+      if (mounted) setState(() => _error = '录像打不开了。请点"重录"再录一条。');
     }
   }
 
@@ -257,18 +260,21 @@ class _ComparePageState extends State<ComparePage> {
       _updateFailed = false;
     });
 
-    final dir = await getTemporaryDirectory();
-    final out =
-        '${dir.path}/compare_${DateTime.now().microsecondsSinceEpoch}.mp4';
+    // 对比视频也不放缓存（BUG-11 2.1）：在对比页上看、改对齐的时候系统可能清缓存。
+    final out = await RecordFiles.newComparePath();
     _tempFiles.add(out);
     try {
       try {
         await _export(timing, out, _fullHd, gen);
       } on StackExportCancelled {
         rethrow;
-      } catch (_) {
-        // 有的手机声称支持 1080×1920 却编不出来，降到 720×1280 再试一次。
+      } catch (e) {
+        // 有的手机声称支持 1080×1920 却编不出来，降到 720×1280 再试一次。空间满了不降：降了以后
+        // 只有重新打开才改回来，腾出空间再合成也是 720p（产品经理验收 2477ae9）。
         if (!_fullHd || !mounted || gen != _generation) rethrow;
+        if (await RecordFiles.isNoSpace(e)) rethrow;
+        // 等查空间的时候可能离开了、又开始了新的一次合成。
+        if (!mounted || gen != _generation) rethrow;
         _fullHd = false;
         if (mounted) setState(() => _progress = 0);
         await _export(timing, out, false, gen);
@@ -279,17 +285,19 @@ class _ComparePageState extends State<ComparePage> {
       return;
     } catch (e) {
       _deleteQuietly(out);
+      TestLog.instance.add(TestLog.error, '合成失败：$e');
+      final reason = await _composeReason(e);
       if (!mounted || gen != _generation) return;
       setState(() {
         _composing = false;
         if (_player == null) {
-          _error = _reason(e);
+          _error = reason;
         } else {
           // 改了设置后重新合成失败：现在播的是旧设置的视频，不能当成新的存（BUG-04 1.5 c）。
           _updateFailed = true;
         }
       });
-      if (_player != null) _toast('按新设置更新画面失败：${_reason(e)}');
+      if (_player != null) _toast('按新设置更新画面失败：$reason');
       return;
     }
     if (!mounted || gen != _generation) {
@@ -304,13 +312,14 @@ class _ComparePageState extends State<ComparePage> {
     } catch (e) {
       await next.dispose();
       _deleteQuietly(out);
+      TestLog.instance.add(TestLog.error, '合成的视频打不开：${_reason(e)}');
       if (mounted && gen == _generation) {
         // 按合成失败处理（验收第 14 条）：第一次就去失败页；改设置后的这一次就标记
         // "画面没更新"，不能把旧的当成新的存下来。
         setState(() {
           _composing = false;
           if (_player == null) {
-            _error = '合成的视频打不开：${_reason(e)}';
+            _error = '合成好的视频打不开。请点"重试"；还不行就点"保存我的录像"，录像还在。';
           } else {
             _updateFailed = true;
           }
@@ -427,19 +436,35 @@ class _ComparePageState extends State<ComparePage> {
           _recordingSaved = true;
         }
       });
-      _toast(compare ? '已保存到$where' : '录像已保存到$where');
+      // 没裁过的录像开头多出准备和数拍的几秒（OPT-10：先录上再数拍，需求 2.6）。
+      _toast(compare ? '已保存到$where' : '录像已保存到$where（开头几秒是准备和数拍）');
       return true;
     } catch (e) {
-      _toast('保存失败：${e.toString().replaceFirst('Exception: ', '')}');
+      // 英文原因进测试记录，页面上写中文（BUG-11 2.3）。
+      TestLog.instance.add(TestLog.error, '存相册失败：$e');
+      final full = await RecordFiles.isNoSpace(e);
+      _toast(full ? '手机空间不够，没存进相册。清出一些空间再点一次，录像还在。' : '没存进相册，请再点一次。录像还在。');
       return false;
     }
+  }
+
+  /// 合成失败时页面上写的（BUG-11 2.3）：空间不够的说清楚、录像还在；HDR、录像太短换成看得懂的话；
+  /// 别的原因写一句中文（英文原因已经进了测试记录）。
+  static Future<String> _composeReason(Object e) async {
+    if (await RecordFiles.isNoSpace(e)) {
+      return '手机空间不够，没能生成对比视频。清出一些空间，再点"重试"，你的录像还在。';
+    }
+    final msg = e.toString();
+    if (msg.contains('HDR') || msg.contains('录像太短')) return _reason(e);
+    return '这台手机合成时出错了。请点"重试"；还不行就点"保存我的录像"，录像还在。';
   }
 
   /// 合成出错的原因，换成看得懂的话。
   static String _reason(Object e) {
     final msg = e.toString().replaceFirst('Exception: ', '');
     if (msg.contains('HDR')) {
-      return '原视频是 HDR（高动态范围）格式，这台手机合成不了。$msg';
+      // 英文原因不接在后面（已经进了测试记录）。
+      return '原视频是 HDR（高动态范围）格式，这台手机合成不了。可以点"保存我的录像"。';
     }
     if (msg.contains('录像太短')) return '录像太短，请重录。';
     return msg;
@@ -529,7 +554,10 @@ class _ComparePageState extends State<ComparePage> {
   }
 
   void _retry() {
-    setState(() => _error = null);
+    setState(() {
+      _error = null;
+      _fullHd = _canFullHd; // 上一次降到 720p 的，重试时恢复成原来查到的能力
+    });
     if (_timing == null) {
       _init();
     } else {
@@ -604,18 +632,64 @@ class _ComparePageState extends State<ComparePage> {
       },
       child: Scaffold(
         appBar: AppBar(title: const Text('对比')),
-        body: _error != null
-            ? _failedView(_error!)
-            : Column(
-                children: [
-                  Expanded(
-                    child: player == null
-                        ? _firstComposeView()
-                        : _videoView(player),
-                  ),
-                  if (player != null) _controls(player),
-                ],
+        body: Column(
+          children: [
+            // 这一条为什么短：一直写着，直到离开（OPT-10 2.4），不用只闪几秒的提示条。
+            if (widget.notice case final n?) _noticeBanner(n),
+            Expanded(
+              child: _error != null
+                  ? _failedView(_error!)
+                  : LayoutBuilder(
+                      builder: (context, box) => Column(
+                        children: [
+                          Expanded(
+                            child: player == null
+                                ? _firstComposeView()
+                                : _videoView(player),
+                          ),
+                          // 字号很大、小屏又有横条时控件区放不下："保存到相册"会整个跑到屏幕
+                          // 外面（OPT-10 第四批验收）。最多占六成，放不下就能滚动。
+                          if (player != null)
+                            ConstrainedBox(
+                              constraints: BoxConstraints(
+                                maxHeight: box.maxHeight * 0.6,
+                              ),
+                              child: SingleChildScrollView(
+                                child: _controls(player),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _noticeBanner(String message) {
+    final theme = Theme.of(context);
+    return Material(
+      key: const ValueKey('compare-notice'),
+      color: theme.colorScheme.tertiaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        child: Row(
+          children: [
+            Icon(
+              Icons.info_outline,
+              color: theme.colorScheme.onTertiaryContainer,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: TextStyle(color: theme.colorScheme.onTertiaryContainer),
               ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -749,7 +823,15 @@ class _ComparePageState extends State<ComparePage> {
                           ),
                         ),
                       ),
-                      TextButton(onPressed: _compose, child: const Text('重试')),
+                      TextButton(
+                        // 和失败页的"重试"一样先按手机本来的能力（1080p 偶尔失败过一次、又不是
+                        // 空间的原因时，不一直停在 720p，产品经理验收 e22667f）。
+                        onPressed: () {
+                          _fullHd = _canFullHd;
+                          _compose();
+                        },
+                        child: const Text('重试'),
+                      ),
                     ],
                   ),
                 ),
@@ -793,10 +875,17 @@ class _ComparePageState extends State<ComparePage> {
                             player.seekTo(Duration(milliseconds: x.round())),
                       ),
                     ),
-                    Text(
-                      '${formatTime(v.position)} / ${formatTime(v.duration)}',
-                      style: theme.textTheme.labelMedium?.copyWith(
-                        fontFeatures: const [FontFeature.tabularFigures()],
+                    // 字号很大时缩小，不把这一行撑出屏幕（OPT-10 第四批验收）。
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 120),
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Text(
+                          '${formatTime(v.position)} / ${formatTime(v.duration)}',
+                          style: theme.textTheme.labelMedium?.copyWith(
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
                       ),
                     ),
                   ],

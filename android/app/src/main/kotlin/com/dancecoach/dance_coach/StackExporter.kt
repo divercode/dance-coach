@@ -88,7 +88,32 @@ class StackExporter(private val context: Context, private val handler: Handler) 
     ) {
         cancel()
         File(p.out).delete()
+        // 合成一开始就抛出什么（BUG-12：旧手机上 NoClassDefFoundError 是 Error，Flutter 只接
+        // RuntimeException，原来整个 App 就没了，录像跟着丢）：都当成合成失败回给页面，进度计时、
+        // 没写完的文件收拾干净，再点"重试"能重新开始。
+        try {
+            startUnsafe(p, onProgress, onDone, onError)
+        } catch (e: Throwable) {
+            Log.e(TAG, "stack export could not start", e)
+            stopProgress()
+            val t = transformer
+            transformer = null
+            pendingCancel = null
+            try {
+                t?.cancel()
+            } catch (_: Throwable) {
+            }
+            File(p.out).delete()
+            onError("START_FAILED: ${e.javaClass.simpleName}: ${describe(e)}")
+        }
+    }
 
+    private fun startUnsafe(
+        p: StackParams,
+        onProgress: (Int) -> Unit,
+        onDone: () -> Unit,
+        onError: (String) -> Unit,
+    ) {
         val source = EditedMediaItem.Builder(clip(p.source, p.sourceStartMs, p.sourceEndMs))
             .setEffects(Effects(listOf(), tileEffects(p, top = true)))
             .apply { if (p.speed != 1f) setSpeed(ConstantSpeed(p.speed)) }
@@ -338,7 +363,13 @@ class StackExporter(private val context: Context, private val handler: Handler) 
             val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "舞蹈跟练")
             dir.mkdirs()
             val dst = File(dir, name)
-            src.copyTo(dst, overwrite = true)
+            try {
+                src.copyTo(dst, overwrite = true)
+            } catch (e: Exception) {
+                // 空间满了等原因没拷完：相册里不留半截的（BUG-11 2.3）。
+                dst.delete()
+                throw e
+            }
             MediaScannerConnection.scanFile(context, arrayOf(dst.path), arrayOf("video/mp4"), null)
             return dst.path
         }

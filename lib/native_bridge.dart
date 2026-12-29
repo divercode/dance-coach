@@ -14,6 +14,35 @@ class DecodeCancelled implements Exception {
 class NativeBridge {
   static const _ch = MethodChannel('dance_coach/native');
 
+  /// 版本号、手机型号、安卓版本（OPT-13）。问不到的是 null。
+  static Future<AppInfo?> appInfo() async {
+    try {
+      final m = await _ch.invokeMapMethod<String, Object?>('appInfo');
+      if (m == null) return null;
+      return AppInfo(
+        versionName: m['versionName'] as String?,
+        versionCode: (m['versionCode'] as num?)?.toInt(),
+        model: m['model'] as String?,
+        android: m['android'] as String?,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// App 自己的目录所在的分区还剩多少字节（BUG-11 2.2）；问不到是 null。
+  static Future<int?> freeBytes() async {
+    try {
+      // 一直不回的当作够用（BUG-11 UT-08），不卡住"开始"。
+      return (await _ch
+              .invokeMethod<num>('freeBytes')
+              .timeout(const Duration(seconds: 1)))
+          ?.toInt();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 冷启动时别的 App 分享过来的文字（只能取一次）。
   static Future<String?> takeSharedText() async {
     try {
@@ -211,4 +240,19 @@ class NativeBridge {
       throw Exception('合并音视频失败：${e.message}');
     }
   }
+}
+
+/// 安装包和手机的情况（OPT-13）。
+class AppInfo {
+  const AppInfo({this.versionName, this.versionCode, this.model, this.android});
+
+  final String? versionName;
+  final int? versionCode;
+  final String? model;
+  final String? android;
+
+  /// "0.4.1-test.2（2006）"；问不到时"未知"。
+  String get version => versionName == null
+      ? '未知'
+      : '$versionName${versionCode == null ? '' : '（$versionCode）'}';
 }

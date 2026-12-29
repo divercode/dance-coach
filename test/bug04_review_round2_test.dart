@@ -248,7 +248,7 @@ void main() {
       final cut = e == null ? '第一条作废' : '录到 ${e['sourceEndMs']}（应到 16000）';
       // ignore: avoid_print
       print(
-        'R5 ${ms}ms：$cut，提示停过：${find.textContaining('中途停过').evaluate().isNotEmpty}',
+        'R5 ${ms}ms：$cut，提示停过：${find.textContaining('只保留了前面这一段').evaluate().isNotEmpty}',
       );
       expect(e?['sourceEndMs'] as int? ?? 0, greaterThan(15800));
       await tester.pumpWidget(const SizedBox());

@@ -7,6 +7,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import '../test_log.dart';
 import 'beat_grid.dart';
 
 /// 起播的种类：从停着开始播（resume），还是播放中直接跳回（seek）。分开记、分开用（E2）。
@@ -403,6 +404,9 @@ class StartLatencyTracker extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// 测试记录里上次写的"系统报的蓝牙延迟"（OPT-13）。
+  (int?,)? _loggedSystemLatency;
+
   /// 输出方式变了（原生端插拔耳机、连上蓝牙时也会推过来，OPT-07 3.2）。[raw] 是输出键，
   /// 或原生端给的设备列表（OPT-08 2.3，用 [parseOutput] 判断）。
   /// 在蓝牙上时顺便问一下系统报的输出延迟（OPT-08 2.5 的顺序）。
@@ -413,6 +417,11 @@ class StartLatencyTracker extends ChangeNotifier {
     if (o == null) return;
     if (o != _output) {
       debugPrint('audio output $_output -> $o ($raw)');
+      // 测试记录只写种类：输出键里带着蓝牙设备（OPT-13 2.3）。
+      TestLog.instance.add(
+        TestLog.sound,
+        '输出 ${AudioOutput.kindOf(_output)} → ${AudioOutput.kindOf(o)}',
+      );
       _output = o;
       notifyListeners();
     }
@@ -422,6 +431,20 @@ class StartLatencyTracker extends ChangeNotifier {
         final r = await _ch.invokeMethod<Object?>('outputLatency');
         v = pickSystemLatency(r);
         debugPrint('system output latency $r -> ${v ?? '默认'}');
+        // 和上次写的差不到 20ms 就不写（每次开始、暂停都会问一次，兼容发声 + 蓝牙时每次差
+        // 1 毫秒，产品经理验收 259ea48、2477ae9）。
+        final last = _loggedSystemLatency;
+        final same = last == null
+            ? false
+            : (last.$1 == null && v == null) ||
+                  (last.$1 != null && v != null && (last.$1! - v).abs() < 20);
+        if (!same) {
+          _loggedSystemLatency = (v,);
+          TestLog.instance.add(
+            TestLog.sound,
+            '系统报的蓝牙延迟 ${v == null ? '没有' : '${v}ms'}',
+          );
+        }
       } catch (_) {}
       if (v != _bluetoothDefaultMs) {
         _bluetoothDefaultMs = v;
@@ -487,13 +510,19 @@ class StartLatencyTracker extends ChangeNotifier {
   }
 
   /// 记一次"停着跳到这一段起点、到跳好"用的时间（BUG-08 2.4），写一行日志。没有视频时不记。
-  void recordProbe(Duration took, {required Duration a}) {
+  void recordProbe(Duration took, {required Duration a, double? speed}) {
     final seg = _segment(a);
     if (seg == null) return;
     final ms = (took.inMicroseconds / 1000).round();
     final ok = _model.recordProbe(_output, ms, segment: seg);
     debugPrint(
       'start latency probe seek-ready=${ms}ms segment=$seg'
+      '${ok ? '' : ' (不计入)'}',
+    );
+    TestLog.instance.add(
+      TestLog.latency,
+      '练习 probe${speed == null ? '' : ' speed=${speed.toStringAsFixed(2)}'}'
+      ' seek-ready=${ms}ms output=${AudioOutput.kindOf(_output)}'
       '${ok ? '' : ' (不计入)'}',
     );
     save?.call(_model);
@@ -503,7 +532,9 @@ class StartLatencyTracker extends ChangeNotifier {
   /// 记一次实测，写一行日志：`start latency kind=… measured=…ms estimate=…ms`。
   /// estimate 是这次起播用的估计值，next 是记上这次之后的估计值；跳回还写上属于哪一段
   /// （BUG-03 AC-7，真机上收集分布用）。
-  void record(StartKind kind, Duration measured, {Duration? a}) {
+  /// [speed]：当时的速度，只写进测试记录（OPT-13：跳回的延迟 1× 和 0.55× 差得多，要看真机的
+  /// 数字再决定分不分开记，先只记）。
+  void record(StartKind kind, Duration measured, {Duration? a, double? speed}) {
     final seg = kind == StartKind.seek ? _segment(a) : null;
     int est() => _model.estimateMs(_output, kind, video: _video, segment: seg);
     final used = est();
@@ -519,6 +550,14 @@ class StartLatencyTracker extends ChangeNotifier {
           : ms > StartLatencyModel.maxMs
           ? ' (超过 ${StartLatencyModel.maxMs}ms，不计入)'
           : ' (和这一段差得太多，先不计入)'}',
+    );
+    TestLog.instance.add(
+      TestLog.latency,
+      '练习 kind=${kind.name}'
+      '${speed == null ? '' : ' speed=${speed.toStringAsFixed(2)}'}'
+      ' measured=${ms}ms estimate=${used}ms '
+      'next=${est()}ms output=${AudioOutput.kindOf(_output)}'
+      '${ok ? '' : ' (不计入)'}',
     );
     save?.call(_model);
     if (ok) notifyListeners();

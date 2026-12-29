@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'package:flutter/foundation.dart';
 
 import '../native_bridge.dart';
+import '../test_log.dart';
 import 'beat_detect.dart';
 
 /// 在 isolate 里分析。单独一个函数，闭包只带上 [bytes]（带上界面的回调会发不过去）。
@@ -61,11 +62,12 @@ class BeatDetectService {
     onProgress?.call(90);
     final r = await _analyze(bytes);
     if (_cancelled) throw const DecodeCancelled();
-    debugPrint(
-      'DanceCoach beat detect: decode ${decodeMs}ms, '
-      'total ${sw.elapsedMilliseconds}ms, '
-      '${(bytes.length / 2 / kDetectRate).toStringAsFixed(1)}s audio: $r',
-    );
+    final line =
+        'DanceCoach beat detect: decode ${decodeMs}ms, '
+        'total ${sw.elapsedMilliseconds}ms, '
+        '${(bytes.length / 2 / kDetectRate).toStringAsFixed(1)}s audio: $r';
+    debugPrint(line);
+    TestLog.instance.add(TestLog.detect, line);
     return r;
   }
 

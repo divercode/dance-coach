@@ -10,6 +10,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:crypto/crypto.dart' show md5;
 
 String md5Hex(List<int> bytes) => md5.convert(bytes).toString();
@@ -19,6 +20,19 @@ class BiliException implements Exception {
   final String message;
   @override
   String toString() => message;
+}
+
+/// 下载之前就看出空间不够（BUG-11 2.6）：下载页原样写这一句"还剩多少、要多少"。
+class BiliNoSpaceException extends BiliException {
+  BiliNoSpaceException(super.message);
+}
+
+/// 写下载的文件出错（多半是空间满了）：换备用地址也没用（BUG-11 2.6）。
+class BiliWriteError implements Exception {
+  BiliWriteError(this.cause);
+  final Object cause;
+  @override
+  String toString() => '$cause';
 }
 
 class BiliPage {
@@ -151,7 +165,10 @@ class BiliCancelToken {
 }
 
 class BiliClient {
-  BiliClient({String? sessdata}) : _sessdata = sessdata?.trim() {
+  /// [http]：测试用，换一个假的连接（例如一直连不上）。
+  BiliClient({String? sessdata, @visibleForTesting HttpClient? http})
+    : _sessdata = sessdata?.trim(),
+      _http = http ?? HttpClient() {
     _http.connectionTimeout = const Duration(seconds: 15);
   }
 
@@ -159,7 +176,7 @@ class BiliClient {
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
       'AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
-  final HttpClient _http = HttpClient();
+  final HttpClient _http;
   final String? _sessdata;
   final String _buvid3 = '${_uuid()}infoc';
   String? _wbiKey;
@@ -506,6 +523,9 @@ class BiliClient {
       try {
         await _downloadUrl(url, file, onProgress: onProgress, cancel: cancel);
         return;
+      } on BiliWriteError catch (e) {
+        // 写文件出错（多半是空间满了）换地址也没用，原样报出去（BUG-11 2.6）。
+        throw e.cause;
       } catch (e) {
         if (cancel?.isCancelled ?? false) throw BiliException('已取消');
         lastError = e;
@@ -520,36 +540,82 @@ class BiliClient {
     void Function(int received, int total)? onProgress,
     BiliCancelToken? cancel,
   }) async {
-    final req = await _http.getUrl(Uri.parse(url));
-    _setHeaders(req);
-    // B 站 CDN 不带 Range 的请求会返回 567（防盗链），必须带上。
-    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
-    final res = await req.close().timeout(const Duration(seconds: 30));
+    // 取消从一开始就要管用（产品经理验收 e22667f：0% 时点"取消"没用，整个视频照样下完）：
+    // 连接、等回应时点了就掐断请求，收数据时点了就停。
+    bool cancelled() => cancel?.isCancelled ?? false;
+    if (cancelled()) throw BiliException('已取消');
+    HttpClientRequest? req;
+    StreamSubscription<List<int>>? sub;
+    final done = Completer<void>();
+    // 连接阶段取消时还没人等它：先标成"有人管"，不然算没接住的错。
+    unawaited(done.future.catchError((Object _) {}));
+    // 每次尝试（包括换备用地址）各注册一个，结束时移除。
+    final removeCancel = cancel?._onCancel(() {
+      req?.abort(BiliException('已取消'));
+      sub?.cancel();
+      if (!done.isCompleted) done.completeError(BiliException('已取消'));
+    });
+    final HttpClientResponse res;
+    try {
+      // 连接这一步也要能马上停（产品经理验收 a32fbfe：原来要等连接超时 15 秒）：和取消谁先到
+      // 算谁；取消以后才连上的那个请求马上掐断。
+      final connecting = _http.getUrl(Uri.parse(url));
+      unawaited(
+        connecting.then((r) {
+          if (cancelled()) r.abort(BiliException('已取消'));
+        }, onError: (Object _) {}),
+      );
+      req = await Future.any<HttpClientRequest>([
+        connecting,
+        done.future.then<HttpClientRequest>((_) => throw BiliException('已取消')),
+      ]);
+      if (cancelled()) throw BiliException('已取消');
+      _setHeaders(req);
+      // B 站 CDN 不带 Range 的请求会返回 567（防盗链），必须带上。
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+      res = await req.close().timeout(const Duration(seconds: 30));
+    } catch (e) {
+      removeCancel?.call();
+      if (cancelled()) throw BiliException('已取消');
+      rethrow;
+    }
+    if (cancelled()) {
+      removeCancel?.call();
+      // 不收剩下的（drain 会把整个视频在后台收完）：开始收马上停，连接跟着断。
+      unawaited(res.listen(null).cancel().catchError((Object _) {}));
+      throw BiliException('已取消');
+    }
     if (res.statusCode != 200 && res.statusCode != 206) {
+      removeCancel?.call();
       await res.drain<void>();
       throw BiliException('HTTP ${res.statusCode}');
     }
     final total = res.contentLength > 0 ? res.contentLength : 0;
     await file.parent.create(recursive: true);
     final sink = file.openWrite();
+    // 马上写一下：打不开（空间满了、路径不对）的错当场就报出来，不等第一块数据（产品经理验收
+    // e22667f：测试偶尔要等到数据来了才报）。
+    sink.add(const <int>[]);
     var received = 0;
-    final done = Completer<void>();
-    late StreamSubscription<List<int>> sub;
-    // 每次尝试（包括换备用地址）各注册一个，结束时移除。
-    final removeCancel = cancel?._onCancel(() {
-      sub.cancel();
-      if (!done.isCompleted) done.completeError(BiliException('已取消'));
-    });
     // 30 秒没收到数据就算断了。
     Timer? stall;
     void armStall() {
       stall?.cancel();
       stall = Timer(const Duration(seconds: 30), () {
-        sub.cancel();
+        sub?.cancel();
         if (!done.isCompleted) done.completeError(BiliException('网络卡住了'));
       });
     }
 
+    // 写一出错（空间满了）就停：原来没人听写的错，照样把整个文件收完才报错，再换下一个地址
+    // 从头来，流量白跑好几倍（产品经理验收 2477ae9）。
+    Object? writeError;
+    sink.done.catchError((Object e) {
+      writeError ??= e;
+      sub?.cancel();
+      stall?.cancel();
+      if (!done.isCompleted) done.completeError(BiliWriteError(e));
+    });
     armStall();
     sub = res.listen(
       (chunk) {
@@ -571,8 +637,15 @@ class BiliClient {
     } finally {
       removeCancel?.call();
       stall?.cancel();
-      await sink.close();
+      // 写错、取消、卡住时都不再收（写错可能发生在开始收之前）。
+      unawaited(sub.cancel().catchError((Object _) {}));
+      try {
+        await sink.close();
+      } catch (e) {
+        writeError ??= e;
+      }
     }
+    if (writeError case final e?) throw BiliWriteError(e);
     if (total > 0 && received < total) {
       throw BiliException('下载不完整（$received / $total）');
     }

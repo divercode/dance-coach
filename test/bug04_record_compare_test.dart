@@ -6,6 +6,7 @@ import 'package:dance_coach/compare/compare_math.dart';
 import 'package:dance_coach/compare/compare_page.dart';
 import 'package:dance_coach/compare/record_page.dart';
 import 'package:dance_coach/models.dart';
+import 'package:dance_coach/test_log.dart';
 import 'package:dance_coach/video_speed.dart';
 import 'package:video_player/video_player.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -30,13 +31,25 @@ RecordPage _recordPage({double speed = 1, Duration b = _b, Duration a = _a}) =>
 
 /// 打开录制页，点"开始"，走完倒计时，进入录制。
 Future<void> _startRecording(WidgetTester tester) async {
+  await _tapStart(tester);
+  // OPT-10：先录上再数拍，数完原视频走起来才进入录制；等到显示"录制中"（原来是固定走 3 秒）。
+  for (var i = 0; i < 1000; i++) {
+    if (find.textContaining('录制中').evaluate().isNotEmpty) return;
+    await tester.pump(const Duration(milliseconds: 20));
+  }
+  fail('20 秒还没进入录制');
+}
+
+/// 等准备好（OPT-10：准备时引擎要跳到起播点、查位置，查位置慢时 0.1 秒还没好），点"开始"。
+/// 点完摄像头先开始录（"正在打开录像…"），录上以后才数拍。
+Future<void> _tapStart(WidgetTester tester) async {
   await tester.pump();
-  await tester.pump(const Duration(milliseconds: 100));
+  for (var i = 0; i < 500; i++) {
+    if (find.text('开始').evaluate().isNotEmpty) break;
+    await tester.pump(const Duration(milliseconds: 20));
+  }
   expect(find.text('开始'), findsOneWidget);
   await tester.tap(find.text('开始'));
-  for (var i = 0; i < 3; i++) {
-    await tester.pump(const Duration(seconds: 1));
-  }
 }
 
 /// 一直往前走，直到 [done]（最多 [limit]）。
@@ -272,7 +285,16 @@ void main() {
         2,
         reason: '1080×1920 失败后降到 720×1280 再试一次',
       );
-      expect(find.text('合成失败：Codec failure'), findsOneWidget);
+      // BUG-11 2.3：页面上写一句中文，英文原因进测试记录（OPT-13）。
+      expect(
+        find.text('这台手机合成时出错了。请点"重试"；还不行就点"保存我的录像"，录像还在。'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Codec failure'), findsNothing);
+      expect(
+        TestLog.instance.recent(TestLog.error, 5).join(),
+        contains('Codec failure'),
+      );
       expect(find.text('重试'), findsOneWidget);
       expect(find.text('重录'), findsOneWidget);
 
@@ -297,6 +319,9 @@ void main() {
         () => find.text('没能生成对比视频').evaluate().isNotEmpty,
       );
       expect(find.textContaining('原视频是 HDR（高动态范围）格式'), findsOneWidget);
+      // 英文原因不接在后面（产品经理验收 2477ae9）。
+      expect(find.textContaining('ERROR_CODE'), findsNothing);
+      expect(find.textContaining('可以点"保存我的录像"'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
   });
@@ -419,6 +444,7 @@ void main() {
       final f = installFakes(tester);
       f.video.stallAt = _a + const Duration(seconds: 2);
       f.video.stallFor = const Duration(milliseconds: 2500);
+      f.video.stallReports = 'paused'; // 来电时系统停了原视频
       await tester.pumpWidget(
         _app(_recordPage(b: _a + const Duration(seconds: 8))),
       );
@@ -437,7 +463,11 @@ void main() {
         span(e, 'sourceStartMs', 'sourceEndMs'),
       );
       await _frames(tester);
-      expect(find.text('原视频中途停过（可能是来电或闹钟），只保留了前 2.0 秒'), findsOneWidget);
+      // OPT-10 2.4：播放器报停了、不在缓冲，是被系统停的；一直写着，不只闪几秒。
+      expect(
+        find.text('录到第 2.0 秒时被打断了（来电、闹钟，或者别的 App 出声），只保留了前面这一段'),
+        findsOneWidget,
+      );
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -468,7 +498,7 @@ void main() {
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
       final e = f.native.exports.first;
       expect(span(e, 'sourceStartMs', 'sourceEndMs'), greaterThan(3800));
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
   });
@@ -501,8 +531,10 @@ void main() {
       f.camera.firstFrameDelay = const Duration(milliseconds: 800);
       f.camera.returnDelay = const Duration(milliseconds: 400);
       await tester.pumpWidget(_app(_recordPage()));
-      await _startRecording(tester);
-      // 倒计时完了，摄像头还在启动，按钮还是"取消"。
+      // OPT-10：先录上再数拍，摄像头启动就在点"开始"之后（原来在倒计时完了以后）。
+      await _tapStart(tester);
+      await tester.pump(const Duration(milliseconds: 300));
+      // 摄像头还在启动，按钮是"取消"。
       expect(find.text('取消'), findsOneWidget);
       await tester.tap(find.text('取消'));
       await _frames(tester);
@@ -643,7 +675,7 @@ void main() {
               .abs(),
           lessThanOrEqualTo(100),
         );
-        expect(find.textContaining('中途停过'), findsNothing);
+        expect(find.textContaining('只保留了前面这一段'), findsNothing);
         await tester.pumpWidget(const SizedBox());
       });
     }
@@ -734,17 +766,21 @@ void main() {
       final f = installFakes(tester);
       f.camera.firstFrameDelay = const Duration(milliseconds: 800);
       await tester.pumpWidget(_app(_recordPage()));
-      await _startRecording(tester);
+      // OPT-10：摄像头启动就在点"开始"之后。
+      await _tapStart(tester);
+      await tester.pump(const Duration(milliseconds: 300));
       await tester.tap(find.text('取消'));
       await tester.pump();
       await tester.tap(find.text('开始'));
       await tester.pump(const Duration(milliseconds: 1500));
-      // 新的一次还在倒计时，旧的那次启动回来后被停掉了。
+      // 新的一次还在倒计时，旧的那次启动回来后被停掉了。OPT-10：先录上再数拍，新的一次
+      // 数拍时摄像头本来就在录；改成查旧的那条停掉、删掉了（原来查"摄像头没在录"）。
       expect(find.text('取消'), findsOneWidget);
       expect(find.textContaining('录制中'), findsNothing);
-      expect(f.camera.recording, isFalse);
+      expect(f.camera.stops, 1);
+      expect(File(f.camera.files.first).existsSync(), isFalse);
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -752,7 +788,9 @@ void main() {
       final f = installFakes(tester);
       f.camera.firstFrameDelay = const Duration(milliseconds: 600);
       await tester.pumpWidget(_app(_recordPage()));
-      await _startRecording(tester);
+      // OPT-10：摄像头启动就在点"开始"之后。
+      await _tapStart(tester);
+      await tester.pump(const Duration(milliseconds: 300));
       await _lifecycle(tester, [AppLifecycleState.inactive]);
       await tester.pump(const Duration(milliseconds: 100));
       await _lifecycle(tester, [AppLifecycleState.resumed]);
@@ -762,7 +800,7 @@ void main() {
       f.camera.firstFrameDelay = const Duration(milliseconds: 60);
       await _startRecording(tester);
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -796,6 +834,8 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.text('取消'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
+      // OPT-10：点"开始"摄像头就开始录了，等它的启动、停录、释放做完。
+      await tester.pump(const Duration(seconds: 2));
     });
 
     testWidgets('第 6 条：查位置的回包慢 0.15 秒，不会把好好的录像截掉', (tester) async {
@@ -809,7 +849,7 @@ void main() {
         (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int),
         greaterThan(3800),
       );
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -826,7 +866,7 @@ void main() {
       final span = (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int);
       expect((span - 2000).abs(), lessThanOrEqualTo(100));
       await _frames(tester);
-      expect(find.textContaining('中途停过'), findsOneWidget);
+      expect(find.textContaining('只保留了前面这一段'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -837,7 +877,7 @@ void main() {
       await _startRecording(tester);
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
       await _frames(tester);
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       final e = f.native.exports.first;
       expect(
         (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int),
@@ -956,7 +996,7 @@ void main() {
         final e = f.native.exports.first;
         expect(e['sourceEndMs'], greaterThan(15800), reason: '被截短了');
         await _frames(tester);
-        expect(find.textContaining('中途停过'), findsNothing);
+        expect(find.textContaining('只保留了前面这一段'), findsNothing);
         // 对齐用的是真实位置（报的位置开头偏了，最后修正对了）。
         Duration actualAt(int recMs) {
           final t = f.camera.frame0!.add(Duration(milliseconds: recMs));
@@ -995,7 +1035,7 @@ void main() {
         lessThanOrEqualTo(100),
       );
       await _frames(tester);
-      expect(find.textContaining('中途停过'), findsOneWidget);
+      expect(find.textContaining('只保留了前面这一段'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
   });

@@ -1,14 +1,19 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../beat/beat_widgets.dart';
 import '../beat/eights.dart';
 import '../beat/metronome.dart';
 import '../models.dart';
+import '../native_bridge.dart';
 import '../practice_engine.dart';
 import '../remote/remote_controller.dart';
 import '../remote/remote_panel.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
+import '../test_log.dart';
 
 /// 练习设置：节拍、循环、倒计时、渐进加速。改动立即生效。
 class SettingsSheet extends StatefulWidget {
@@ -23,6 +28,7 @@ class SettingsSheet extends StatefulWidget {
     required this.onStartTapAlong,
     required this.onAutoDetect,
     required this.onCancelDetect,
+    this.testInfo,
   });
 
   final PracticeEngine engine;
@@ -48,6 +54,9 @@ class SettingsSheet extends StatefulWidget {
 
   /// 取消正在进行的识别。
   final VoidCallback onCancelDetect;
+
+  /// 复制测试记录时的现场情况（OPT-13）："声音""现在的视频"。
+  final Map<String, String> Function()? testInfo;
 
   @override
   State<SettingsSheet> createState() => _SettingsSheetState();
@@ -306,6 +315,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         : null,
                   ),
                 ],
+                const SizedBox(height: 24),
+                TestRecordRow(testInfo: widget.testInfo),
               ],
             ),
           ),
@@ -551,6 +562,94 @@ class _ChoiceRow<T> extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// "练习设置"最下面一行（OPT-13）：版本号和"复制测试记录"。
+class TestRecordRow extends StatefulWidget {
+  const TestRecordRow({super.key, this.testInfo});
+
+  final Map<String, String> Function()? testInfo;
+
+  /// 问一次就够了（版本号、型号不会变）。测试里可以清掉重问。
+  static Future<AppInfo?>? _info;
+
+  @visibleForTesting
+  static void resetInfo() => _info = null;
+
+  @override
+  State<TestRecordRow> createState() => _TestRecordRowState();
+}
+
+class _TestRecordRowState extends State<TestRecordRow> {
+  late final Future<AppInfo?> _info = TestRecordRow._info ??=
+      NativeBridge.appInfo();
+  bool _copied = false;
+  Timer? _timer;
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _copy() async {
+    final info = await _info;
+    final now = DateTime.now();
+    String two(int v) => v.toString().padLeft(2, '0');
+    final header =
+        '舞蹈跟练 ${info?.version ?? '未知'}，安卓 ${info?.android ?? '未知'}，'
+        '${info?.model ?? '型号未知'}，复制于 ${now.year}-${two(now.month)}-'
+        '${two(now.day)} ${two(now.hour)}:${two(now.minute)}';
+    var sections = const <String, String>{};
+    try {
+      sections = widget.testInfo?.call() ?? const {};
+    } catch (_) {}
+    final text = TestLog.instance.report(header: header, sections: sections);
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } catch (_) {}
+    if (!mounted) return;
+    // 不用提示条：面板开着时提示条会被挡住（2.1）。按钮变成"已复制"2 秒。
+    setState(() => _copied = true);
+    _timer?.cancel();
+    _timer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final small = theme.textTheme.bodySmall?.copyWith(
+      color: theme.colorScheme.onSurfaceVariant,
+    );
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: FutureBuilder<AppInfo?>(
+                future: _info,
+                builder: (context, snap) => Text(
+                  '版本 ${snap.data?.version ?? (snap.connectionState == ConnectionState.done ? '未知' : '…')}',
+                  key: const ValueKey('app-version'),
+                  style: small,
+                ),
+              ),
+            ),
+            TextButton.icon(
+              key: const ValueKey('copy-test-record'),
+              onPressed: _copy,
+              icon: Icon(_copied ? Icons.check : Icons.content_copy, size: 18),
+              label: Text(_copied ? '已复制' : '复制测试记录'),
+            ),
+          ],
+        ),
+        Text('粘贴到聊天里发给开发者。里面没有视频名字、链接和账号', style: small),
+      ],
     );
   }
 }

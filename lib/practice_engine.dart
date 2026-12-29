@@ -73,6 +73,14 @@ class PracticeEngine extends ChangeNotifier {
   /// 不设、或倒计时不由节拍器念时为 0（和原来一样）。
   Duration Function()? countdownLead;
 
+  /// 按秒倒计时也先等 [countdownLead]（OPT-10 2.1 第 3 条：录制页的滴答声也要按声音提前量提前发，
+  /// 人在三米外全靠听）。练习页按秒倒计时的滴答声不提前，不设。
+  bool countdownLeadForSeconds = false;
+
+  /// 刚发出播放命令（倒计时、休息结束前提前起播，或者点播放）。录制页从这一刻起量原视频真正
+  /// 走起来的时刻（OPT-10，BUG-04 的对齐要用）。
+  void Function()? onPlayCommand;
+
   /// 倒计时开始前最多等这么久。
   static const Duration _maxCountdownWait = Duration(seconds: 1);
 
@@ -346,6 +354,7 @@ class PracticeEngine extends ChangeNotifier {
     );
     await player.play();
     _afterPlayCommand();
+    onPlayCommand?.call();
     if (busy) _sampleOk = false;
   }
 
@@ -985,9 +994,15 @@ class PracticeEngine extends ChangeNotifier {
         loopIndex == 1;
   }
 
+  /// 要提前发声时，整体等的时间再多留这么多：正好等于提前量的话，主线程稍微一忙第一声就来不及
+  /// 提前（OPT-10 第二批验收第 6 条：36 次里 9 次晚 40～70ms）。只是开始数之前多等一下，
+  /// 每一声和最后一声到第一拍的间隔不变。
+  static const Duration countdownMargin = Duration(milliseconds: 50);
+
   Duration _countdownWait() {
-    final d = countdownLead?.call() ?? Duration.zero;
-    if (d <= Duration.zero) return Duration.zero;
+    final lead = countdownLead?.call() ?? Duration.zero;
+    if (lead <= Duration.zero) return Duration.zero;
+    final d = lead + countdownMargin;
     return d > _maxCountdownWait ? _maxCountdownWait : d;
   }
 
@@ -1027,8 +1042,10 @@ class PracticeEngine extends ChangeNotifier {
         : countdownNumbers(_countdownTotal);
     _phase = PracticePhase.countdown;
     _launched = false;
-    // 字要提前念：先整体等一下，第一下也来得及（FEAT-05 3.1）。按秒倒计时用的滴答声不提前，不用等。
-    final wait = byBeats ? _countdownWait() : Duration.zero;
+    // 字要提前念：先整体等一下，第一下也来得及（FEAT-05 3.1）。按秒倒计时用的滴答声不提前，不用等（录制页要提前，见 [countdownLeadForSeconds]）。
+    final wait = byBeats || countdownLeadForSeconds
+        ? _countdownWait()
+        : Duration.zero;
     _countWaiting = wait > Duration.zero;
     _countStart = _now + wait;
     _deadline = _countStart + _countInterval;
@@ -1109,6 +1126,7 @@ class PracticeEngine extends ChangeNotifier {
       _beginSettle(from, kind: kind);
       await player.play();
       _afterPlayCommand();
+      onPlayCommand?.call();
       if (busy) _sampleOk = false;
       // 等了 [maxSeekWait] 还没跳好：照常开始，这次量到的不记（2.1 第 3 条）。
       if (!ready) _sampleOk = false;

@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../practice_engine.dart';
 import '../skin/skin.dart';
+import '../test_log.dart';
 import 'beat_detect.dart';
 import 'beat_grid.dart';
 import 'calibrate.dart';
@@ -988,6 +989,7 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
       r = await _session.runAuto(_mic);
     } catch (e) {
       debugPrint('mic calibrate failed: $e');
+      TestLog.instance.add(TestLog.calibrate, '自动校准出错：$e');
       broken = true;
     } finally {
       _restoreSound();
@@ -997,6 +999,10 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
     final switched = _latency.output != _output;
     if (!mounted) return;
     debugPrint('mic calibrate output=$_output lead=${lead}ms $r');
+    TestLog.instance.add(
+      TestLog.calibrate,
+      '自动校准 output=${AudioOutput.kindOf(_output)} lead=${lead}ms $r',
+    );
     setState(() {
       _micRunning = false;
       if (switched && r != null) {
@@ -1043,6 +1049,11 @@ class _CalibrateDialogState extends State<CalibrateDialog> {
   }
 
   void _apply() {
+    TestLog.instance.add(
+      TestLog.calibrate,
+      '用这个值 ${_session.leadMs}ms（${widget.click.engine}，'
+      '${AudioOutput.kindOf(_output)}）',
+    );
     final s = widget.beat.settings;
     widget.beat.updateSettings(
       s.withLeadFor(widget.click.engine, _session.leadMs, output: _output),

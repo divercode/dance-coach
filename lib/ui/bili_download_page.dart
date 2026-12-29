@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -5,8 +6,10 @@ import 'package:material_ui/material_ui.dart';
 
 import '../bili/bili_client.dart';
 import '../bili/bili_downloads.dart';
+import '../compare/record_files.dart';
 import '../skin/skin_widgets.dart';
 import '../store.dart';
+import '../test_log.dart';
 import '../video_library.dart';
 
 /// 从 B 站下载视频。下载完成或在“我的视频”里点一个视频，会把文件路径返回给播放页。
@@ -99,8 +102,44 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
     await _parse();
   }
 
+  static const String _noSpace = '手机空间不够，没下完。清出一些空间再点一次';
+
+  /// 出错时页面上写的（BUG-11）：
+  /// - 下载前就看出空间不够（[BiliNoSpaceException]）：原样写它那句"还剩多少、要多少"；
+  /// - 连不上网、超时、连接断了：写"连不上网络……"；
+  /// - 报的就是空间满了（ENOSPC 等）：写"手机空间不够，没下完……"；
+  /// - 别的：B 站自己的提示（[BiliException]）原样写；不是它、又不是网络的错，剩不到 50 MB 才算满。
+  Future<String> _describe(Object e) async {
+    if (e is BiliNoSpaceException) return e.message;
+    if (biliNetworkError(e)) return '连不上网络，检查一下再点一次';
+    final m = '$e';
+    if (m.contains('ENOSPC') || m.contains('No space left')) return _noSpace;
+    if (e is! BiliException && await RecordFiles.isNoSpace(e)) return _noSpace;
+    // 合并画面和声音失败：原来是一整串英文加文件路径，写一句中文（英文进测试记录）。标题太长
+    // 合并不了本身（BUG-05 1.7）这次不修。
+    if (m.contains('合并音视频失败')) return '画面和声音没能合在一起，请再点一次';
+    return m;
+  }
+
+  /// 出错了：等原因查完、确认还在这一页（解析时按了返回会掐断连接，那是假错）以后，写在页面上，
+  /// 测试记录里记一行（中文和英文原因合成一行，产品经理验收 e22667f）。
+  Future<void> _fail(Object e) async {
+    final shown = await _describe(e);
+    if (!mounted) return;
+    final raw = '$e';
+    TestLog.instance.add(
+      TestLog.error,
+      shown == raw ? 'B 站：$raw' : 'B 站：$shown（$raw）',
+    );
+    setState(() => _error = shown);
+  }
+
   void _setError(String? e) {
-    if (mounted) setState(() => _error = e);
+    // 已经离开了（解析时按了返回）：不记，那是连接被掐断的假错（产品经理验收 259ea48）。
+    if (!mounted) return;
+    // 测试记录里链接、路径会洗掉（OPT-13）；只记出错的那句，不记输入的分享文字。
+    if (e != null) TestLog.instance.add(TestLog.error, 'B 站：$e');
+    setState(() => _error = e);
   }
 
   Future<void> _parse() async {
@@ -130,7 +169,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
         _qualityId = _defaultQuality(play);
       });
     } catch (e) {
-      _setError('$e');
+      await _fail(e);
     } finally {
       if (mounted) setState(() => _busy = _Busy.none);
     }
@@ -147,6 +186,7 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   Future<void> _selectPart(int index) async {
     final info = _info;
     if (info == null || index == _pageIndex) return;
+    final previous = _pageIndex;
     setState(() {
       _pageIndex = index;
       _busy = _Busy.loadingPart;
@@ -160,7 +200,10 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
         _qualityId = _defaultQuality(play);
       });
     } catch (e) {
-      _setError('$e');
+      // 切到这一 P 失败：退回原来那一 P，不然点"下载"会把原来那一 P 存成这一 P 的名字，
+      // 可能盖掉对的那个文件（产品经理验收 e22667f，以前就有）。
+      if (mounted) setState(() => _pageIndex = previous);
+      await _fail(e);
     } finally {
       if (mounted) setState(() => _busy = _Busy.none);
     }
@@ -192,7 +235,11 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
       _leaveWith(path);
     } catch (e) {
       if (!mounted) return;
-      _setError(cancel.isCancelled ? null : '$e');
+      if (cancel.isCancelled) {
+        _setError(null);
+      } else {
+        await _fail(e);
+      }
     } finally {
       if (mounted) {
         setState(() {
@@ -712,4 +759,27 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
     final s = d.inSeconds % 60;
     return '$m:${s.toString().padLeft(2, '0')}';
   }
+}
+
+/// 是不是连不上网、超时、连接断了（下载页写"连不上网络，检查一下再点一次"）。
+bool biliNetworkError(Object e) {
+  if (e is SocketException ||
+      e is HandshakeException ||
+      e is HttpException ||
+      e is TimeoutException) {
+    return true;
+  }
+  final m = '$e';
+  return const [
+    'SocketException',
+    'Failed host lookup',
+    'HandshakeException',
+    'HttpException',
+    'TimeoutException',
+    'Connection closed',
+    'Connection reset',
+    'Connection refused',
+    'Connection timed out',
+    'Network is unreachable',
+  ].any(m.contains);
 }

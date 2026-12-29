@@ -31,6 +31,7 @@ import 'package:dance_coach/models.dart';
 import 'package:dance_coach/practice_engine.dart';
 import 'package:dance_coach/skin/skin.dart';
 import 'package:dance_coach/store.dart';
+import 'package:dance_coach/tick_sound.dart';
 import 'package:dance_coach/ui/big_board.dart';
 import 'package:dance_coach/ui/player_screen.dart';
 import 'package:flutter/services.dart';
@@ -84,6 +85,9 @@ Future<PlayerHarness> pumpPlayer(
   bool realFonts = true,
 }) async {
   final p = PlayerHarness._(tester, fps, decodeAudio);
+  final oldTick = playerTickSound;
+  playerTickSound = () => _RecordingTick(p);
+  addTearDown(() => playerTickSound = oldTick);
   p.resize(size, padding: padding);
   tester.platformDispatcher.textScaleFactorTestValue = textScale;
 
@@ -190,6 +194,9 @@ class PlayerHarness {
   /// 序号含义见 `ClickSound.indexFor`。
   final List<({Duration at, int sound})> clicks = [];
   late final DateTime _start = tester.binding.clock.now();
+
+  /// 倒计时的滴答声响过的每一声（节拍器关着、按秒数时用它，BUG-10）：时刻和是不是最后一声。
+  final List<({Duration at, bool last})> ticks = [];
 
   /// 从打开播放页到现在过了多久（假时钟）。
   Duration get now => tester.binding.clock.now().difference(_start);
@@ -846,4 +853,16 @@ String? _materialFonts() {
     }
   }
   return null;
+}
+
+/// 不出声、记下每一声的滴答声（BUG-10：练习页按拍、节拍器关着时也要按提前量提前发）。
+class _RecordingTick extends TickSound {
+  _RecordingTick(this._p);
+  final PlayerHarness _p;
+  @override
+  Future<void> init() async {}
+  @override
+  void tick({required bool last}) => _p.ticks.add((at: _p.now, last: last));
+  @override
+  Future<void> dispose() async {}
 }

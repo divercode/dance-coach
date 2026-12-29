@@ -244,7 +244,41 @@ class Store {
     await prefs.setString(_startLatencyKey, jsonEncode(model.toJson()));
   }
 
+  static const _recordStartLatencyKey = 'recordStartLatency';
+
+  /// 录制页自己的起播延迟样本（OPT-10 2.1 第 7 条）：每录一条都新开一个播放器、摄像头又在录，
+  /// 走起来可能比练习页慢，和练习页的分开记。
+  static Future<StartLatencyModel> loadRecordStartLatency() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_recordStartLatencyKey);
+    if (raw == null) return StartLatencyModel();
+    try {
+      return StartLatencyModel.fromJson(jsonDecode(raw));
+    } catch (_) {
+      return StartLatencyModel();
+    }
+  }
+
+  static Future<void> saveRecordStartLatency(StartLatencyModel model) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_recordStartLatencyKey, jsonEncode(model.toJson()));
+  }
+
   static const _exportLabelsKey = 'exportLabels';
+
+  static const _recordWalkInKey = 'recordWalkInSec';
+
+  /// 录制页的走位时间（秒，OPT-10 2.3）：0 / 5 / 10 / 20，默认 10。
+  static Future<int> loadRecordWalkIn() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getInt(_recordWalkInKey);
+    return const [0, 5, 10, 20].contains(v) ? v! : 10;
+  }
+
+  static Future<void> saveRecordWalkIn(int seconds) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_recordWalkInKey, seconds);
+  }
 
   /// 录制对比的手动微调（毫秒），按声音输出方式分开记（BUG-04 2.1）。
   static String _compareOffsetKey(String output) => 'compareOffset:$output';
