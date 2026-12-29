@@ -17,8 +17,12 @@ class TickSound {
   /// 用到时才建（BUG-04 测试里的子类不碰 audioplayers）；建的时候就去掉，仍在第一次播之前。
   late final AudioPlayer _low = AudioPlayer()..positionUpdater = null;
   late final AudioPlayer _high = AudioPlayer()..positionUpdater = null;
+
+  /// 录制页走位最后 3 秒的提示音（OPT-10 2.3）：比滴答声低、长一点，听得出还没开始数。
+  late final AudioPlayer _cue = AudioPlayer()..positionUpdater = null;
   String? _lowPath;
   String? _highPath;
+  String? _cuePath;
   bool _ready = false;
 
   /// 每个播放器上一声的"stop 再 resume"：下一声排在它后面，不交叉。
@@ -29,14 +33,17 @@ class TickSound {
       final dir = await getTemporaryDirectory();
       _lowPath = '${dir.path}/tick_low.wav';
       _highPath = '${dir.path}/tick_high.wav';
+      _cuePath = '${dir.path}/tick_cue.wav';
       await File(_lowPath!).writeAsBytes(beepWav(frequency: 880));
       await File(_highPath!).writeAsBytes(beepWav(frequency: 1320));
+      await File(_cuePath!)
+          .writeAsBytes(beepWav(frequency: 520, decay: 12, milliseconds: 160));
 
       // 不抢音频焦点，否则会把视频的声音挤掉。
       final context = AudioContext(
         android: const AudioContextAndroid(audioFocus: AndroidAudioFocus.none),
       );
-      for (final p in [_low, _high]) {
+      for (final p in [_low, _high, _cue]) {
         await p.setAudioContext(context);
         await p.setPlayerMode(PlayerMode.lowLatency);
         await p.setReleaseMode(ReleaseMode.stop);
@@ -46,6 +53,7 @@ class TickSound {
       const limit = Duration(seconds: 3);
       await _low.setSourceDeviceFile(_lowPath!).timeout(limit);
       await _high.setSourceDeviceFile(_highPath!).timeout(limit);
+      await _cue.setSourceDeviceFile(_cuePath!).timeout(limit);
       _ready = true;
     } catch (_) {
       // 声音不可用时静默降级，倒计时的画面仍然正常。
@@ -54,9 +62,13 @@ class TickSound {
   }
 
   /// [last] 为 true 时用高音，提示下一拍就开始。
-  void tick({required bool last}) {
+  void tick({required bool last}) => _play(last ? _high : _low);
+
+  /// 录制页走位最后 3 秒的提示音（OPT-10 2.3），和倒计时的两种"滴"不一样。
+  void cue() => _play(_cue);
+
+  void _play(AudioPlayer player) {
     if (!_ready) return;
-    final player = last ? _high : _low;
     final before = _busy[player] ?? Future<void>.value();
     _busy[player] = before.then((_) async {
       try {
@@ -71,6 +83,7 @@ class TickSound {
   Future<void> dispose() async {
     await _low.dispose();
     await _high.dispose();
+    await _cue.dispose();
   }
 
   /// 生成一段带衰减的单声道 16 位正弦波 WAV。

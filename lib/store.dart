@@ -266,6 +266,20 @@ class Store {
 
   static const _exportLabelsKey = 'exportLabels';
 
+  static const _recordWalkInKey = 'recordWalkInSec';
+
+  /// 录制页的走位时间（秒，OPT-10 2.3）：0 / 5 / 10 / 20，默认 10。
+  static Future<int> loadRecordWalkIn() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getInt(_recordWalkInKey);
+    return const [0, 5, 10, 20].contains(v) ? v! : 10;
+  }
+
+  static Future<void> saveRecordWalkIn(int seconds) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setInt(_recordWalkInKey, seconds);
+  }
+
   /// 录制对比的手动微调（毫秒），按声音输出方式分开记（BUG-04 2.1）。
   static String _compareOffsetKey(String output) => 'compareOffset:$output';
 

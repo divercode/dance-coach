@@ -598,11 +598,16 @@ class SilentTick extends TickSound {
   void tick({required bool last}) =>
       fakeTicks.add((at: _tickClock?.now() ?? DateTime.now(), last: last));
   @override
+  void cue() => fakeCues.add(_tickClock?.now() ?? DateTime.now());
+  @override
   Future<void> dispose() async {}
 }
 
 /// [SilentTick] 记下的每一声：什么时候、是不是最后一下。[installFakes] 时清空。
 final List<({DateTime at, bool last})> fakeTicks = [];
+
+/// [SilentTick] 记下的走位提示音（OPT-10 2.3）的时刻。
+final List<DateTime> fakeCues = [];
 Clock? _tickClock;
 
 /// 装好假摄像头、假播放器、假通道，返回它们。
@@ -622,6 +627,7 @@ Clock? _tickClock;
   recordStopwatch = () => clock.stopwatch();
   recordTickSound = SilentTick.new;
   fakeTicks.clear();
+  fakeCues.clear();
   _tickClock = clock;
   resetRecordReleaseChain();
   // 录制页、练习页的起播延迟样本都从空的开始（OPT-10：录制页自己记一份）。

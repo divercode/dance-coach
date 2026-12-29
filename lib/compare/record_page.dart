@@ -70,10 +70,12 @@ class RecordPage extends StatefulWidget {
   State<RecordPage> createState() => _RecordPageState();
 }
 
-/// [opening]：点了"开始"，摄像头还没录上（先录上再数拍，OPT-10 2.1 第 1 条）。
+/// [walkIn]：点了"开始"，留给人走到镜头前的时间（OPT-10 2.3）。
+/// [opening]：走位完了，摄像头还没录上（先录上再数拍，OPT-10 2.1 第 1 条）。
 enum _Stage {
   preparing,
   ready,
+  walkIn,
   opening,
   countdown,
   recording,
@@ -233,6 +235,27 @@ class _RecordPageState extends State<RecordPage>
   /// 大数字上现在显示的。
   String _shownCount = '';
 
+  /// 走位时间（秒，2.3），会记住；读到存档之前先用默认的 10 秒。
+  int _walkInSec = 10;
+
+  /// 走位走完的时刻（[_clock] 上的时间）。
+  Duration _walkEnd = Duration.zero;
+
+  /// 走位走完了（或者点了"马上开始"、走位 0 秒）。
+  bool _walkDone = false;
+
+  /// 已经让摄像头开始录了（这一次"开始"里只做一次）。
+  bool _cameraStarting = false;
+
+  /// 摄像头录上了。
+  bool _cameraReady = false;
+
+  /// 走位的大数字上现在显示的。
+  String _shownWalk = '';
+
+  /// 重新准备好以后要提示的（摄像头太久没录上，AC-5）。
+  String? _pendingNotice;
+
   /// 录制页的"报数"开关（2.2）：没有节拍网格时没有这个开关，也不报数。
   late bool _voice =
       _canVoice && (widget.voice ?? (widget.metronome?.enabled ?? false));
@@ -368,7 +391,15 @@ class _RecordPageState extends State<RecordPage>
     _sound.init();
     WidgetsBinding.instance.addObserver(this);
     _loadRecordLatency();
+    Store.loadRecordWalkIn().then((s) {
+      if (mounted) setState(() => _walkInSec = s);
+    }, onError: (Object _) {});
     _prepare();
+  }
+
+  void _setWalkIn(int seconds) {
+    setState(() => _walkInSec = seconds);
+    Store.saveRecordWalkIn(seconds).catchError((Object _) {});
   }
 
   @override
@@ -465,6 +496,10 @@ class _RecordPageState extends State<RecordPage>
         if (_interrupted) {
           _interrupted = false;
           _notice = '刚才的录制被打断了，没有保存。请重新开始。';
+        }
+        if (_pendingNotice != null) {
+          _notice = _pendingNotice;
+          _pendingNotice = null;
         }
       });
     } on CameraException catch (e) {
@@ -640,6 +675,7 @@ class _RecordPageState extends State<RecordPage>
         (_stage == _Stage.countdown || _stage == _Stage.recording)) {
       _driveMetronome(e, wall);
     }
+    if (_stage == _Stage.walkIn) _walkFrame();
     if (_stage == _Stage.countdown) {
       // 数完了、原视频按计划走起来：开始算录制（引擎在最后一下之后正好一拍进入播放）。
       if (e.phase == PracticePhase.playing) {
@@ -704,8 +740,9 @@ class _RecordPageState extends State<RecordPage>
 
   // ------------------------------------------------------------ 流程
 
-  /// 点"开始"：先让摄像头录上（"正在打开录像…"），录上以后再数拍（2.1 第 1 条）。这样摄像头
-  /// 快慢都不影响接拍，多录的开头合成时本来就会跳过。
+  /// 点"开始"：先走位（2.3，默认 10 秒，剩 3 秒时让摄像头开始录、每秒一声提示音），走位完了、
+  /// 摄像头也录上了才数拍（2.1 第 1 条）。摄像头快慢都不影响接拍，多录的开头合成时本来就会跳过。
+  /// 走位 0 秒：直接"正在打开录像…"，录上再数。
   Future<void> _start() async {
     final camera = _camera;
     final video = _video;
@@ -725,14 +762,99 @@ class _RecordPageState extends State<RecordPage>
     video
         .setVolume(_voiceOn ? _metroSettings.musicVolume : 1.0)
         .catchError((Object _) {});
+    final walk = Duration(seconds: _walkInSec);
+    _walkEnd = _clock.elapsed + walk;
+    _walkDone = walk <= Duration.zero;
+    _cameraStarting = false;
+    _cameraReady = false;
+    setState(() {
+      _stage = _walkDone ? _Stage.opening : _Stage.walkIn;
+      _notice = null;
+      _shownWalk = _walkText();
+    });
+    if (!_ticker.isActive) _ticker.start();
+    _scheduleCues(attempt);
+    if (walk <= _cameraBefore) unawaited(_startCamera(attempt));
+  }
+
+  /// 走位剩这么久时让摄像头开始录（2.1 第 1 条）。
+  static const Duration _cameraBefore = Duration(seconds: 3);
+
+  /// 让摄像头开始录多久还没录上，就停下来提示、放掉重新准备（AC-5）。
+  static const Duration cameraStartLimit = Duration(seconds: 5);
+
+  /// 走位最后 3 秒，每秒一声提示音（2.3，和倒计时的"滴"不一样）。
+  void _scheduleCues(int attempt) {
+    final now = _clock.elapsed;
+    for (var k = 3; k >= 1; k--) {
+      final at =
+          _walkEnd - Duration(seconds: k) - Duration(milliseconds: _leadMs);
+      final d = at - now;
+      if (_walkEnd - Duration(seconds: k) < now) continue; // 走位不够这么长
+      _tickTimers.add(
+        Timer(d.isNegative ? Duration.zero : d, () {
+          if (!mounted || attempt != _attempt) return;
+          if (_stage != _Stage.walkIn) return;
+          _sound.cue();
+        }),
+      );
+    }
+  }
+
+  /// 走位剩下的整秒数（往上取）。
+  String _walkText() {
+    final left = _walkEnd - _clock.elapsed;
+    if (left <= Duration.zero) return '0';
+    return '${(left.inMilliseconds / 1000).ceil()}';
+  }
+
+  /// 走位每帧：剩 3 秒让摄像头开始录，走完了就数拍（摄像头还没录上的先"正在打开录像…"）。
+  void _walkFrame() {
+    final left = _walkEnd - _clock.elapsed;
+    if (!_cameraStarting && left <= _cameraBefore) {
+      unawaited(_startCamera(_attempt));
+    }
+    if (left <= Duration.zero) {
+      _walkFinished();
+      return;
+    }
+    final text = _walkText();
+    if (text != _shownWalk) setState(() => _shownWalk = text);
+  }
+
+  void _walkFinished() {
+    if (_walkDone) return;
+    _walkDone = true;
+    if (_cameraReady) {
+      unawaited(_beginCount(_attempt));
+    } else {
+      setState(() => _stage = _Stage.opening);
+    }
+  }
+
+  /// "马上开始"：剩下的走位跳过；还没录上的先等录上（2.3）。
+  void _skipWalk() {
+    if (_stage != _Stage.walkIn) return;
+    _cancelTicks(); // 剩下的提示音不响了
+    _walkEnd = _clock.elapsed;
+    if (!_cameraStarting) unawaited(_startCamera(_attempt));
+    _walkFinished();
+  }
+
+  /// 让摄像头开始录（走位剩 3 秒时，或者走位 0 秒、点"马上开始"时）。录上以后，走位也完了
+  /// 就数拍。从这一刻起 [cameraStartLimit] 还没录上：停下来提示，放掉这台摄像头重新准备（AC-5）。
+  Future<void> _startCamera(int attempt) async {
+    if (_cameraStarting) return;
+    final camera = _camera;
+    if (camera == null) return;
+    _cameraStarting = true;
     bool current() =>
         mounted &&
         attempt == _attempt &&
-        _stage == _Stage.opening &&
+        (_stage == _Stage.walkIn || _stage == _Stage.opening) &&
         camera == _camera;
-    setState(() {
-      _stage = _Stage.opening;
-      _notice = null;
+    final limit = Timer(cameraStartLimit, () {
+      if (current() && !_cameraReady) _cameraTooSlow();
     });
     try {
       // 上一次取消时的停录还没做完，先等它，不然这次开始会撞上"已经在录"。等的时候前一次的
@@ -751,12 +873,13 @@ class _RecordPageState extends State<RecordPage>
       await starting;
       final returnedAt = session.elapsed;
       if (!current()) {
-        // 摄像头启动过程中点了"取消"、离开或切走了：摄像头其实已经在录，停掉并删掉
-        // （BUG-04 1.5 a、验收第 3、9 条）。离开、切走时释放链会先等它返回再停。
+        // 摄像头启动过程中点了"取消"、离开、切走了，或者太慢被放弃了：摄像头其实已经在录，
+        // 停掉并删掉（BUG-04 1.5 a、验收第 3、9 条）。离开、切走时释放链会先等它返回再停。
         if (mounted && camera == _camera) _stopAndDelete(camera);
         return;
       }
       _recordingStarted = true;
+      _cameraReady = true;
       _offCount = 0;
       _lastGood = _startPoint;
       _track = Duration.zero;
@@ -766,16 +889,32 @@ class _RecordPageState extends State<RecordPage>
       _frozenAt = null;
       _haveBase = false;
       _returnedAt = returnedAt;
-      setState(() => _stage = _Stage.countdown);
-      if (!_ticker.isActive) _ticker.start();
-      // 从起播点开始数拍；最后一下之后正好一拍接上起播点之后的第一拍，播放命令提前
-      // "起播延迟"发（2.1 第 2 条，和练习页一样）。
-      await engine.togglePlay();
+      if (_walkDone) await _beginCount(attempt);
     } catch (e) {
       if (attempt != _attempt) return;
       await _abortRecording();
       _fail('开始录制失败：$e');
+    } finally {
+      limit.cancel();
     }
+  }
+
+  /// 摄像头太久还没录上（AC-5）：停下来提示，放掉这台摄像头、重新准备，好了回到可以开始。
+  void _cameraTooSlow() {
+    _pendingNotice = '摄像头还没准备好，已经重新打开了，请再点一次"开始"';
+    _suspend();
+    _suspended = false;
+    _prepare();
+  }
+
+  /// 走位完了、摄像头也录上了：从起播点开始数拍；最后一下之后正好一拍接上起播点之后的第一拍，
+  /// 播放命令提前"起播延迟"发（2.1 第 2 条，和练习页一样）。
+  Future<void> _beginCount(int attempt) async {
+    final engine = _engine;
+    if (engine == null || !mounted || attempt != _attempt) return;
+    setState(() => _stage = _Stage.countdown);
+    if (!_ticker.isActive) _ticker.start();
+    await engine.togglePlay();
   }
 
   /// 引擎刚发出播放命令（倒计时结束前提前发的）：量原视频真正走起来的时刻，开始核对它有没有
@@ -811,7 +950,12 @@ class _RecordPageState extends State<RecordPage>
     // 摄像头还在启动：当场排上停录，下一次"开始"一定等它（取消后马上点开始时，旧的那次
     // 启动回来、新的一次开始，谁先谁后说不定，会撞上"已经在录"）。
     final camera = _camera;
-    if (_stage == _Stage.opening && camera != null) _stopAndDelete(camera);
+    if ((_stage == _Stage.walkIn || _stage == _Stage.opening) &&
+        _cameraStarting &&
+        !_cameraReady &&
+        camera != null) {
+      _stopAndDelete(camera);
+    }
     _attempt++;
     _cancelTicks();
     _stopVoice();
@@ -1053,7 +1197,8 @@ class _RecordPageState extends State<RecordPage>
         state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
         (state == AppLifecycleState.inactive &&
-            (_stage == _Stage.opening ||
+            (_stage == _Stage.walkIn ||
+                _stage == _Stage.opening ||
                 _stage == _Stage.countdown ||
                 _stage == _Stage.recording));
     // 正在作废：记下来，做完以后放掉摄像头、回来重新准备（验收第一批第 1 条）。
@@ -1217,7 +1362,16 @@ class _RecordPageState extends State<RecordPage>
               if (ready)
                 Column(
                   children: [
-                    Expanded(child: _sourceView(video)),
+                    // 走位、正在打开录像、数拍时，数字和按钮都放在上半屏原视频这边，
+                    // 预览上什么都不压、也不变暗（2.3、AC-3）。
+                    Expanded(
+                      child: Stack(
+                        children: [
+                          Positioned.fill(child: _sourceView(video)),
+                          if (_counting) Positioned.fill(child: _countPanel()),
+                        ],
+                      ),
+                    ),
                     const SizedBox(height: 2),
                     Expanded(child: _cameraView(camera)),
                   ],
@@ -1225,25 +1379,61 @@ class _RecordPageState extends State<RecordPage>
               if (_stage == _Stage.preparing)
                 const Center(child: CircularProgressIndicator()),
               if (_stage == _Stage.failed) _failedView(),
-              if (_stage == _Stage.opening)
-                const Positioned.fill(
-                  child: CountdownOverlay(number: '', caption: '正在打开录像…'),
-                ),
-              if (_stage == _Stage.countdown)
-                Positioned.fill(
-                  child: CountdownOverlay(
-                    number: _countText(),
-                    caption: skin.countdownCaption.isEmpty
-                        ? '站到镜头前'
-                        : skin.countdownCaption,
-                  ),
-                ),
               _topBar(),
-              if (ready) _bottomBar(skin),
+              if (ready && !_counting) _bottomBar(skin),
             ],
           ),
         ),
       ),
+    );
+  }
+
+  /// 走位、正在打开录像、数拍：这时底下的按钮条收起来，数字和按钮在上半屏。
+  bool get _counting =>
+      _stage == _Stage.walkIn ||
+      _stage == _Stage.opening ||
+      _stage == _Stage.countdown;
+
+  /// 上半屏的大数字和"马上开始""取消"（2.3）。小字四套皮肤都一样：走位写"走到镜头前"，
+  /// 数拍写"准备"。
+  Widget _countPanel() {
+    final (number, caption) = switch (_stage) {
+      _Stage.walkIn => (_shownWalk, '走到镜头前'),
+      _Stage.countdown => (_countText(), '准备'),
+      _ => ('', '正在打开录像…'),
+    };
+    return Column(
+      children: [
+        Expanded(
+          child: CountdownOverlay(
+            number: number,
+            caption: caption,
+            clearTop: 52,
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Wrap(
+            spacing: 12,
+            alignment: WrapAlignment.center,
+            children: [
+              if (_stage == _Stage.walkIn)
+                FilledButton.icon(
+                  key: const ValueKey('record-skip-walk'),
+                  onPressed: _skipWalk,
+                  icon: const Icon(Icons.play_arrow),
+                  label: const Text('马上开始'),
+                ),
+              FilledButton.tonalIcon(
+                key: const ValueKey('record-cancel'),
+                onPressed: _cancelCountdown,
+                icon: const Icon(Icons.close),
+                label: const Text('取消'),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 
@@ -1340,6 +1530,7 @@ class _RecordPageState extends State<RecordPage>
       VoidCallback? onPressed,
     ) = switch (_stage) {
       _Stage.ready => ('开始', Icons.fiber_manual_record, _start),
+      _Stage.walkIn ||
       _Stage.opening ||
       _Stage.countdown => ('取消', Icons.close, _cancelCountdown),
       _Stage.recording => ('提前结束', Icons.stop, () => _finish(early: true)),
@@ -1349,7 +1540,8 @@ class _RecordPageState extends State<RecordPage>
         ? null
         : _notice ??
               '把手机立在前面，退到能拍到全身的地方。'
-                  '倒计时后从 ${formatTime(_startPoint)} 播到 ${formatTime(widget.b)}'
+                  '${_walkInSec > 0 ? '点"开始"后有 $_walkInSec 秒走到镜头前，' : ''}'
+                  '数完拍从 ${formatTime(_startPoint)} 播到 ${formatTime(widget.b)}'
                   '（${formatSpeed(widget.speed)}），同时录下你，到 B 点自动停。'
                   '${_voice && _canVoice ? '报数不会录进去，成品用的是原视频的声音。' : ''}';
     return Positioned(
@@ -1359,6 +1551,33 @@ class _RecordPageState extends State<RecordPage>
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
+          // 走位时间（2.3）：点"开始"后先留这么久走到镜头前，会记住。
+          if (_stage == _Stage.ready)
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+              decoration: BoxDecoration(
+                color: Colors.black.withValues(alpha: 0.6),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Text('走位', style: TextStyle(color: Colors.white)),
+                  const SizedBox(width: 8),
+                  for (final s in const [0, 5, 10, 20])
+                    Padding(
+                      padding: const EdgeInsets.only(left: 4),
+                      child: ChoiceChip(
+                        key: ValueKey('record-walk-$s'),
+                        label: Text('$s 秒'),
+                        selected: _walkInSec == s,
+                        onSelected: (_) => _setWalkIn(s),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           // 录制页的"报数"开关（2.2）：进来时和练习页一样，可以关、也可以开；没有网格时不显示。
           if (_stage == _Stage.ready && _canVoice)
             Container(
