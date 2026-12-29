@@ -421,6 +421,9 @@ class _RecordPageState extends State<RecordPage>
 
   /// 上一次录制被切后台打断了，回来时提示一下。
   bool _interrupted = false;
+
+  /// 走位、正在打开录像、数拍时被切走了（还没开始录），回来时提示一下（2.4）。
+  bool _interruptedEarly = false;
   CameraController? _camera;
   VideoPlayerController? _video;
 
@@ -535,7 +538,12 @@ class _RecordPageState extends State<RecordPage>
       await camera.lockCaptureOrientation(DeviceOrientation.portraitUp);
       if (stale()) return;
 
-      video = VideoPlayerController.file(File(widget.videoPath));
+      // 写明不和别的声音混放（2.4）：校准声音时把全 App 设成了混放，来电时原视频就不会停，
+      // "被打断了"这种原因就查不出来。
+      video = VideoPlayerController.file(
+        File(widget.videoPath),
+        videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
+      );
       await video.initialize();
       if (stale()) return;
       // 引擎设速度时马上生效、清掉按 1× 缓冲的声音，再跳到起播点（BUG-04 验收第 1、2 条，
@@ -565,7 +573,10 @@ class _RecordPageState extends State<RecordPage>
         if (_interrupted) {
           _interrupted = false;
           _notice = '刚才的录制被打断了，没有保存。请重新开始。';
+        } else if (_interruptedEarly) {
+          _notice = '刚才被打断了，还没开始录，请重新开始';
         }
+        _interruptedEarly = false;
         if (_pendingNotice != null) {
           _notice = _pendingNotice;
           _pendingNotice = null;
@@ -1003,6 +1014,7 @@ class _RecordPageState extends State<RecordPage>
     // 转圈下面当场写一句，人从远处走回来不会以为卡死了（第三批验收第 2 条）。
     _reopening = true;
     _suspend();
+    _interruptedEarly = false; // 不是被切走的，写上面那句
     _suspended = false;
     _prepare();
   }
@@ -1032,6 +1044,14 @@ class _RecordPageState extends State<RecordPage>
     () async {
       final startedAt = await _measureStart(video, from, session);
       if (!mounted || attempt != _attempt || video != _video) return;
+      if (startedAt == null) {
+        // 数完拍原视频一直没走起来：作废，写明原因，不写"手机太忙"（2.4、AC-4）。
+        await _voidRecording(
+          '原视频放不出来，可能正在响铃，或者别的 App 在出声。等停了再开始',
+          reason: 'no-start',
+        );
+        return;
+      }
       _sourceStartedAt = startedAt;
       final lead = _passA(startedAt) - _returnedAt;
       _recordLead = lead < Duration.zero ? Duration.zero : lead;
@@ -1127,7 +1147,8 @@ class _RecordPageState extends State<RecordPage>
         final since = _frozenSince ??= last ?? asked;
         _frozenAt ??= pos;
         if (asked - since > frozenLimit) {
-          await _stopAtStall(pos < from ? from : pos, from);
+          // 播放器一直说在放、只是位置不动：手机太忙（2.4）。
+          await _stopAtStall(pos < from ? from : pos, from, interrupted: false);
         }
         return;
       }
@@ -1167,7 +1188,14 @@ class _RecordPageState extends State<RecordPage>
       // 落后（停住）：截到停住的地方（停过时就是不动的那个位置）；超前（跳走）：截到
       // 上一次正常的位置。
       final cut = behind ? (_frozenAt ?? pos) : (_lastGood ?? from);
-      await _stopAtStall(cut < from ? from : cut, from);
+      // 原因要在 App 自己暂停原视频之前看（2.4）：播放器报告停了、又不在缓冲，是被系统停的
+      // （来电、闹钟、别的 App 出声）；在缓冲，或者没报停、只是落后、跳走了，是手机太忙。
+      final interrupted = !playing && !video.value.isBuffering;
+      await _stopAtStall(
+        cut < from ? from : cut,
+        from,
+        interrupted: interrupted,
+      );
     } finally {
       _checkingStall = false;
     }
@@ -1182,7 +1210,12 @@ class _RecordPageState extends State<RecordPage>
 
   /// 原视频中途停住了：停在 [stalledAt]（原视频的位置）。保留的长度从 A 点算（提前进入的那一段
   /// 不进成品，OPT-10 2.1 第 5 条）。
-  Future<void> _stopAtStall(Duration stalledAt, Duration from) async {
+  /// [interrupted]：被系统停的（来电、闹钟、别的 App 出声）；否则是手机太忙（2.4）。
+  Future<void> _stopAtStall(
+    Duration stalledAt,
+    Duration from, {
+    required bool interrupted,
+  }) async {
     final kept = _scale(stalledAt - widget.a, 1 / widget.speed);
     final secs = (kept.isNegative ? 0 : kept.inMilliseconds / 1000)
         .toStringAsFixed(1);
@@ -1192,13 +1225,20 @@ class _RecordPageState extends State<RecordPage>
     if (kept >= minKept) {
       await _finish(
         cutAt: stalledAt,
-        notice: '原视频中途停过（可能是来电或闹钟），只保留了前 $secs 秒',
-        reason: 'stall',
+        notice: interrupted
+            ? '录到第 $secs 秒时被打断了（来电、闹钟，或者别的 App 出声），只保留了前面这一段'
+            : '手机太忙，原视频卡了一下，只保留了前面这一段。关掉别的 App 再录一次',
+        reason: interrupted ? 'interrupted' : 'busy',
       );
       return;
     }
-    // 太短（包括还没到 A 点），没有意义：作废，回到可以重新开始。
-    await _voidRecording('原视频刚开始就停了（只录到 $short 秒），这条作废了，请重新开始');
+    // 太短（包括还没到 A 点），没有意义：作废，回到可以重新开始，按钮上面写同样的原因。
+    await _voidRecording(
+      interrupted
+          ? '录到第 $short 秒时被打断了（来电、闹钟，或者别的 App 出声），这条作废了，请重新开始'
+          : '手机太忙，原视频卡了一下，这条作废了。关掉别的 App 再录一次',
+      reason: interrupted ? 'interrupted-void' : 'busy-void',
+    );
   }
 
   /// 正在作废这一条（[_voidRecording]），按钮写"正在停止…"。
@@ -1262,8 +1302,8 @@ class _RecordPageState extends State<RecordPage>
   /// 原视频真正动起来的时刻（[clock] 上的时间）。
   ///
   /// `play()` 返回不代表画面已经在走，所以反复查询播放位置，直到它第一次真正前进，
-  /// 再用前进了多少倒推出开始的时刻。查不到就退回用 `play()` 返回的时间。
-  Future<Duration> _measureStart(
+  /// 再用前进了多少倒推出开始的时刻。2 秒还没动返回 null：原视频放不出来（2.4）。
+  Future<Duration?> _measureStart(
     VideoPlayerController video,
     Duration from,
     Stopwatch clock,
@@ -1283,7 +1323,7 @@ class _RecordPageState extends State<RecordPage>
       }
       await Future<void>.delayed(const Duration(milliseconds: 4));
     }
-    return fallback;
+    return null;
   }
 
   /// 中途失败或切到后台：停掉录像并删掉临时文件。
@@ -1333,6 +1373,8 @@ class _RecordPageState extends State<RecordPage>
     _ticker.stop();
     _watch?.cancel();
     if (_stage == _Stage.recording) _interrupted = true;
+    // 走位、正在打开录像、数拍时被切走、来电盖住整屏：回来写"还没开始录"（2.4）。
+    if (_counting) _interruptedEarly = true;
     // 播放命令可能已经提前发出去了：先停下（第 5 条）。播放器要放掉，引擎跟着它走；
     // 回来重新准备时再建。
     _video?.pause().catchError((Object _) {});

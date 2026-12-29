@@ -49,7 +49,7 @@ Future<(Map<Object?, Object?>?, String, int?)> _take(
   }
   final voided = find.textContaining('作废').evaluate().isNotEmpty;
   await tester.pump(const Duration(milliseconds: 300));
-  final said = find.textContaining('中途停过').evaluate().isNotEmpty;
+  final said = find.textContaining('只保留了前面这一段').evaluate().isNotEmpty;
   // OPT-10：先录上再数拍，录像开头多出数拍的几秒，不再是固定的 87～153ms；和真实的比
   // （起播点就是 A，原视频真正走起来的时刻就是经过 A 点的时刻）。
   final started = src.startedAt;

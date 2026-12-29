@@ -153,9 +153,6 @@ class _ComparePageState extends State<ComparePage> {
   @override
   void initState() {
     super.initState();
-    if (widget.notice case final n?) {
-      WidgetsBinding.instance.addPostFrameCallback((_) => _toast(n));
-    }
     _init();
   }
 
@@ -605,18 +602,52 @@ class _ComparePageState extends State<ComparePage> {
       },
       child: Scaffold(
         appBar: AppBar(title: const Text('对比')),
-        body: _error != null
-            ? _failedView(_error!)
-            : Column(
-                children: [
-                  Expanded(
-                    child: player == null
-                        ? _firstComposeView()
-                        : _videoView(player),
-                  ),
-                  if (player != null) _controls(player),
-                ],
+        body: Column(
+          children: [
+            // 这一条为什么短：一直写着，直到离开（OPT-10 2.4），不用只闪几秒的提示条。
+            if (widget.notice case final n?) _noticeBanner(n),
+            Expanded(
+              child: _error != null
+                  ? _failedView(_error!)
+                  : Column(
+                      children: [
+                        Expanded(
+                          child: player == null
+                              ? _firstComposeView()
+                              : _videoView(player),
+                        ),
+                        if (player != null) _controls(player),
+                      ],
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _noticeBanner(String message) {
+    final theme = Theme.of(context);
+    return Material(
+      key: const ValueKey('compare-notice'),
+      color: theme.colorScheme.tertiaryContainer,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+        child: Row(
+          children: [
+            Icon(
+              Icons.info_outline,
+              color: theme.colorScheme.onTertiaryContainer,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                message,
+                style: TextStyle(color: theme.colorScheme.onTertiaryContainer),
               ),
+            ),
+          ],
+        ),
       ),
     );
   }

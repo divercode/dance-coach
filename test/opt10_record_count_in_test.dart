@@ -682,13 +682,14 @@ void main() {
       seedRecordLatency(120);
       f.video.stallAt = sec(12);
       f.video.stallFor = sec(3);
+      f.video.stallReports = 'paused';
       await tester.pumpWidget(
         page(b: sec(16), config: beats4.copyWith(leadInSeconds: 2)),
       );
       await tapStart(tester);
       await pumpUntil(tester, () => f.native.exports.isNotEmpty);
       await tester.pump(ms(300));
-      expect(find.textContaining('2.0 秒'), findsWidgets);
+      expect(find.textContaining('录到第 2.0 秒时被打断了'), findsOneWidget);
       expect(f.native.exports.first['sourceStartMs'], 10000);
       await finishUp(tester);
     });
@@ -870,6 +871,7 @@ void main() {
       seedRecordLatency(120);
       f.video.stallAt = sec(10.96);
       f.video.stallFor = sec(3);
+      f.video.stallReports = 'paused';
       await tester.pumpWidget(page(b: sec(14)));
       await tapStart(tester);
       await tester.pump(ms(100));
@@ -877,7 +879,7 @@ void main() {
         tester,
         () => find.textContaining('作废').evaluate().isNotEmpty,
       );
-      expect(find.textContaining('0.9 秒'), findsOneWidget);
+      expect(find.textContaining('录到第 0.9 秒时被打断了'), findsOneWidget);
       expect(find.textContaining('1.0 秒'), findsNothing);
       await finishUp(tester);
     });

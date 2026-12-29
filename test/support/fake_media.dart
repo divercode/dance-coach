@@ -206,6 +206,10 @@ class FakeVideo extends VideoPlayerPlatform {
   Duration? stallAt;
   Duration stallFor = Duration.zero;
 
+  /// 停住的那一段播放器报什么（OPT-10 2.4）：'none' 只是位置不动、照样说在放（手机太忙）；
+  /// 'paused' 报停了（被系统停的：来电、闹钟、别的 App 出声）；'buffering' 报缓冲、同时报停。
+  String stallReports = 'none';
+
   /// 放到 [jumpAt] 时自己往前跳 [jumpBy]（验收第 7 条）。
   Duration? jumpAt;
   Duration jumpBy = Duration.zero;
@@ -267,7 +271,7 @@ class FakeVideo extends VideoPlayerPlatform {
   Stream<VideoEvent> videoEventsFor(int playerId) {
     final p = _players[playerId]!;
     late final StreamController<VideoEvent> c;
-    c = StreamController<VideoEvent>(
+    p.events = c = StreamController<VideoEvent>(
       // 返回当前 zone 里的 Future：默认的取消结果属于根 zone，假时钟里 await 不到。
       onCancel: () => Future<void>.value(),
       onListen: () => scheduleMicrotask(
@@ -286,8 +290,12 @@ class FakeVideo extends VideoPlayerPlatform {
     return c.stream;
   }
 
+  /// 最近一次设的"和别的声音混放"（OPT-10 2.4：录制页要写明 false）。
+  bool? mixWithOthers;
+
   @override
-  Future<void> setMixWithOthers(bool mixWithOthers) async {}
+  Future<void> setMixWithOthers(bool mixWithOthers) async =>
+      this.mixWithOthers = mixWithOthers;
   @override
   Future<void> setPreventsDisplaySleepDuringVideoPlayback(
     int playerId,
@@ -489,15 +497,65 @@ class FakePlayer {
     }
   }
 
+  /// 事件流（报停、报缓冲用）。
+  StreamController<VideoEvent>? events;
+  final List<Timer> _stallTimers = [];
+
   void play() {
     _anchorTime = v.clock.now().add(
       isRecording ? Duration.zero : v.playLatency,
     );
     _anchorPos = _base;
     startedAt = _anchorTime;
+    _scheduleStallEvents();
+  }
+
+  /// 停住那一段的开头、结尾按 [FakeVideo.stallReports] 报事件。
+  void _scheduleStallEvents() {
+    final s = v.stallAt;
+    final kind = v.stallReports;
+    final at = _anchorTime;
+    if (isRecording || s == null || at == null || kind == 'none') return;
+    if (_anchorPos >= s) return;
+    void send(VideoEvent e) {
+      final c = events;
+      if (c != null && !c.isClosed) c.add(e);
+    }
+
+    final begin = at.add(_timeTo(s)).difference(v.clock.now());
+    _stallTimers.add(
+      Timer(begin, () {
+        if (kind == 'buffering') {
+          send(VideoEvent(eventType: VideoEventType.bufferingStart));
+        }
+        send(
+          VideoEvent(
+            eventType: VideoEventType.isPlayingStateUpdate,
+            isPlaying: false,
+          ),
+        );
+      }),
+    );
+    _stallTimers.add(
+      Timer(begin + v.stallFor, () {
+        if (kind == 'buffering') {
+          send(VideoEvent(eventType: VideoEventType.bufferingEnd));
+        }
+        send(
+          VideoEvent(
+            eventType: VideoEventType.isPlayingStateUpdate,
+            isPlaying: true,
+          ),
+        );
+      }),
+    );
   }
 
   void pause() {
+    for (final t in _stallTimers) {
+      t.cancel();
+    }
+    _stallTimers.clear();
     _base = position;
     _commitIfPassed(_base);
     _anchorTime = null;

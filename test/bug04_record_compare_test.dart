@@ -431,6 +431,7 @@ void main() {
       final f = installFakes(tester);
       f.video.stallAt = _a + const Duration(seconds: 2);
       f.video.stallFor = const Duration(milliseconds: 2500);
+      f.video.stallReports = 'paused'; // 来电时系统停了原视频
       await tester.pumpWidget(
         _app(_recordPage(b: _a + const Duration(seconds: 8))),
       );
@@ -449,7 +450,11 @@ void main() {
         span(e, 'sourceStartMs', 'sourceEndMs'),
       );
       await _frames(tester);
-      expect(find.text('原视频中途停过（可能是来电或闹钟），只保留了前 2.0 秒'), findsOneWidget);
+      // OPT-10 2.4：播放器报停了、不在缓冲，是被系统停的；一直写着，不只闪几秒。
+      expect(
+        find.text('录到第 2.0 秒时被打断了（来电、闹钟，或者别的 App 出声），只保留了前面这一段'),
+        findsOneWidget,
+      );
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -480,7 +485,7 @@ void main() {
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
       final e = f.native.exports.first;
       expect(span(e, 'sourceStartMs', 'sourceEndMs'), greaterThan(3800));
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
   });
@@ -657,7 +662,7 @@ void main() {
               .abs(),
           lessThanOrEqualTo(100),
         );
-        expect(find.textContaining('中途停过'), findsNothing);
+        expect(find.textContaining('只保留了前面这一段'), findsNothing);
         await tester.pumpWidget(const SizedBox());
       });
     }
@@ -762,7 +767,7 @@ void main() {
       expect(f.camera.stops, 1);
       expect(File(f.camera.files.first).existsSync(), isFalse);
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -782,7 +787,7 @@ void main() {
       f.camera.firstFrameDelay = const Duration(milliseconds: 60);
       await _startRecording(tester);
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -831,7 +836,7 @@ void main() {
         (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int),
         greaterThan(3800),
       );
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -848,7 +853,7 @@ void main() {
       final span = (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int);
       expect((span - 2000).abs(), lessThanOrEqualTo(100));
       await _frames(tester);
-      expect(find.textContaining('中途停过'), findsOneWidget);
+      expect(find.textContaining('只保留了前面这一段'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
 
@@ -859,7 +864,7 @@ void main() {
       await _startRecording(tester);
       await _pumpUntil(tester, () => f.native.exports.isNotEmpty);
       await _frames(tester);
-      expect(find.textContaining('中途停过'), findsNothing);
+      expect(find.textContaining('只保留了前面这一段'), findsNothing);
       final e = f.native.exports.first;
       expect(
         (e['sourceEndMs']! as int) - (e['sourceStartMs']! as int),
@@ -978,7 +983,7 @@ void main() {
         final e = f.native.exports.first;
         expect(e['sourceEndMs'], greaterThan(15800), reason: '被截短了');
         await _frames(tester);
-        expect(find.textContaining('中途停过'), findsNothing);
+        expect(find.textContaining('只保留了前面这一段'), findsNothing);
         // 对齐用的是真实位置（报的位置开头偏了，最后修正对了）。
         Duration actualAt(int recMs) {
           final t = f.camera.frame0!.add(Duration(milliseconds: recMs));
@@ -1017,7 +1022,7 @@ void main() {
         lessThanOrEqualTo(100),
       );
       await _frames(tester);
-      expect(find.textContaining('中途停过'), findsOneWidget);
+      expect(find.textContaining('只保留了前面这一段'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
   });

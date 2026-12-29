@@ -1,0 +1,205 @@
+// OPT-10 第四批：被打断的原因留在页面上（需求 2.4，UT-11、UT-11c、AC-4、AC-7）。
+//
+// 假播放器停住的那一段报什么由 [FakeVideo.stallReports] 决定：'paused' 报停了（被系统停的），
+// 'buffering' 报缓冲、同时报停，'none' 只是位置不动、照样说在放。
+import 'package:dance_coach/beat/beat_grid.dart';
+import 'package:dance_coach/beat/start_latency.dart';
+import 'package:dance_coach/compare/record_page.dart';
+import 'package:dance_coach/models.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'support/fake_media.dart';
+
+Duration ms(num v) => Duration(microseconds: (v * 1000).round());
+Duration sec(num v) => Duration(microseconds: (v * 1e6).round());
+
+const beats4 = PracticeConfig(
+  countdownType: CountdownType.beats,
+  countdownBeats: 4,
+);
+
+void seedRecordLatency(int playMs) => resetRecordStartLatency(
+  StartLatencyModel()
+    ..record(AudioOutput.speaker, StartKind.resume, playMs)
+    ..record(AudioOutput.speaker, StartKind.resume, playMs),
+);
+
+/// A = 10 秒（120 BPM 的"一"），B = 16 秒。
+Widget page() => const MaterialApp(
+  home: RecordPage(
+    videoPath: 'source.mp4',
+    a: Duration(seconds: 10),
+    b: Duration(seconds: 16),
+    speed: 1,
+    mirrored: false,
+    config: beats4,
+    bpm: 120,
+    grid: BeatGrid(bpm: 120),
+  ),
+);
+
+Future<void> tapStart(WidgetTester tester) async {
+  await tester.pump();
+  for (var i = 0; i < 500; i++) {
+    if (find.text('开始').evaluate().isNotEmpty) break;
+    await tester.pump(ms(20));
+  }
+  await tester.tap(find.text('开始'));
+  await tester.pump();
+}
+
+Future<void> pumpUntil(WidgetTester tester, bool Function() done) async {
+  for (var i = 0; i < 6000 && !done(); i++) {
+    await tester.pump(ms(10));
+  }
+  expect(done(), isTrue, reason: '60 秒还没到');
+}
+
+Future<void> finishUp(WidgetTester tester) async {
+  await tester.pumpWidget(const SizedBox());
+  await tester.pump(sec(12));
+}
+
+const interruptedAt2 = '录到第 2.0 秒时被打断了（来电、闹钟，或者别的 App 出声），只保留了前面这一段';
+const busy = '手机太忙，原视频卡了一下，只保留了前面这一段。关掉别的 App 再录一次';
+
+void main() {
+  testWidgets('录制页的播放器写明不和别的声音混放', (tester) async {
+    final f = installFakes(tester);
+    await tester.pumpWidget(page());
+    await tapStart(tester);
+    expect(f.video.mixWithOthers, isFalse);
+    await finishUp(tester);
+  });
+
+  group('UT-11 / AC-7 对比页一直写着这一条为什么短', () {
+    testWidgets('第 2 秒被系统停住（报停了、不在缓冲）：写"被打断了"，合成完、等 1 分钟都还在', (tester) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      f.video.stallAt = sec(12);
+      f.video.stallFor = sec(3);
+      f.video.stallReports = 'paused';
+      await tester.pumpWidget(page());
+      await tapStart(tester);
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await tester.pump(ms(300));
+      expect(find.text(interruptedAt2), findsOneWidget);
+      expect(find.byKey(const ValueKey('compare-notice')), findsOneWidget);
+      for (var i = 0; i < 60; i++) {
+        await tester.pump(sec(1));
+      }
+      expect(find.text(interruptedAt2), findsOneWidget, reason: '1 分钟后还在');
+      await finishUp(tester);
+    });
+
+    for (final (name, reports, stall) in [
+      ('卡 0.3 秒（没报停）', 'none', 300),
+      ('进入缓冲 0.6 秒（同时报停）', 'buffering', 600),
+    ]) {
+      testWidgets('第 2 秒$name：写"手机太忙"', (tester) async {
+        final f = installFakes(tester);
+        seedRecordLatency(120);
+        f.video.stallAt = sec(12);
+        f.video.stallFor = ms(stall);
+        f.video.stallReports = reports;
+        await tester.pumpWidget(page());
+        await tapStart(tester);
+        await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+        await tester.pump(ms(300));
+        expect(find.text(busy), findsOneWidget);
+        expect(find.textContaining('被打断了'), findsNothing);
+        await finishUp(tester);
+      });
+    }
+
+    for (final (reports, want) in [
+      ('paused', '时被打断了（来电、闹钟，或者别的 App 出声），这条作废了，请重新开始'),
+      ('none', '手机太忙，原视频卡了一下，这条作废了。关掉别的 App 再录一次'),
+      ('buffering', '手机太忙，原视频卡了一下，这条作废了。关掉别的 App 再录一次'),
+    ]) {
+      testWidgets('第 0.5 秒停住（$reports）：作废，录制页按钮上面写对应的原因', (tester) async {
+        final f = installFakes(tester);
+        seedRecordLatency(120);
+        f.video.stallAt = sec(10.5);
+        f.video.stallFor = sec(3);
+        f.video.stallReports = reports;
+        await tester.pumpWidget(page());
+        await tapStart(tester);
+        await pumpUntil(
+          tester,
+          () => find.textContaining(want).evaluate().isNotEmpty,
+        );
+        await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+        expect(find.textContaining(want), findsOneWidget);
+        // 停在 0.5 秒左右（往下取到 0.1 秒）。
+        expect(
+          find.textContaining(RegExp(r'^录到第 0\.[45] 秒')),
+          findsNWidgets(reports == 'paused' ? 1 : 0),
+        );
+        expect(f.native.exports, isEmpty, reason: '不进对比页');
+        await finishUp(tester);
+      });
+    }
+  });
+
+  testWidgets('UT-11c 数完拍原视频一直走不起来：作废，写"原视频放不出来"，不写"手机太忙"', (tester) async {
+    final f = installFakes(tester);
+    seedRecordLatency(120);
+    f.video.playLatency = sec(30);
+    await tester.pumpWidget(page());
+    await tapStart(tester);
+    const want = '原视频放不出来，可能正在响铃，或者别的 App 在出声。等停了再开始';
+    await pumpUntil(tester, () => find.text(want).evaluate().isNotEmpty);
+    await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+    expect(find.textContaining('手机太忙'), findsNothing);
+    expect(find.textContaining('录制中'), findsNothing, reason: '不会一直显示"录制中"');
+    expect(f.camera.recording, isFalse);
+    expect(f.native.exports, isEmpty);
+    await finishUp(tester);
+  });
+
+  group('AC-4 走位、打开录像、数拍时被切走：回来写"还没开始录"', () {
+    for (final (name, walk, at) in [('走位', 10, 2000), ('数拍', 0, 1000)]) {
+      testWidgets('$name时切走再回来', (tester) async {
+        final f = installFakes(tester, walkInSec: walk);
+        seedRecordLatency(120);
+        await tester.pumpWidget(page());
+        await tapStart(tester);
+        await tester.pump(ms(at));
+        if (walk == 0) expect(fakeTicks, isNotEmpty, reason: '已经在数拍');
+        final binding = tester.binding;
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        await tester.pump(sec(2));
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+        binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+        expect(find.text('刚才被打断了，还没开始录，请重新开始'), findsOneWidget);
+        expect(f.camera.recording, isFalse);
+        await finishUp(tester);
+      });
+    }
+
+    testWidgets('还没点"开始"时切走再回来：不写', (tester) async {
+      installFakes(tester);
+      await tester.pumpWidget(page());
+      await tester.pump();
+      for (var i = 0; i < 500; i++) {
+        if (find.text('开始').evaluate().isNotEmpty) break;
+        await tester.pump(ms(20));
+      }
+      final binding = tester.binding;
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      await tester.pump(sec(1));
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      expect(find.textContaining('被打断了'), findsNothing);
+      await finishUp(tester);
+    });
+  });
+}
