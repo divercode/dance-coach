@@ -4,7 +4,7 @@
 |---|---|
 | 类型 | 缺陷修复 |
 | 优先级 | **高**（用户存好的段落、手动设的节拍、下载好的视频会没有，而且没有提示） |
-| 状态 | 1.1～1.4、1.9 已完成，随 v0.4.0 发布（`7d6b279`、`0c24224`、`10378f5`）；1.5～1.8、1.10 待开发，和 [FEAT-09](需求-FEAT09-我的视频.md) 第一批一起做；其中和视频列表有关的四条写在 FEAT-09 里（2.3、2.4、2.6 里标明了） |
+| 状态 | 1.1～1.4、1.9 已完成，随 v0.4.0 发布（`7d6b279`、`0c24224`、`10378f5`）；1.6 提前做，和 [BUG-11](需求-BUG11-没保存的录像会没.md) 2.7 一起改（12-29）；1.5、1.7、1.8、1.10 待开发，和 [FEAT-09](需求-FEAT09-我的视频.md) 第一批一起做；其中和视频列表有关的四条写在 FEAT-09 里（2.3、2.4、2.6 里标明了） |
 | 来源 | 产品经理只读走查 main `4079d0a`（代码同 v0.3.0），2026-12-25；逐条读代码核对过 |
 | 涉及代码 | `AndroidManifest.xml`、`MainActivity.kt`（`onNewIntent`、`mux`）、`lib/ui/player_screen.dart`（`_pickVideo`、`_openBili`、`_saveSegment`、`_showSegments`）、`lib/ui/bili_download_page.dart`、`lib/bili/bili_downloads.dart`、`lib/video_library.dart`、`lib/store.dart` |
 | 测试文档 | [测试-BUG05-存档和下载的视频会丢.md](测试-BUG05-存档和下载的视频会丢.md) |
