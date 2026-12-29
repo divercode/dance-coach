@@ -256,11 +256,15 @@ final Expando<bool> _stopDone = Expando<bool>('stopDone');
 /// 这一条的停录已经等满过一次、放弃了：晚到的文件到了就删掉。
 final Expando<bool> _stopGaveUp = Expando<bool>('stopGaveUp');
 
-/// 新的一条录像开始录之前调：还没叫停过。
-void _resetStop(CameraController camera) {
+/// 这台摄像头这一条录像写在哪（产品经理验收 2477ae9：停录报错、超时的，文件没人删）。
+final Expando<String> _takeFiles = Expando<String>('takeFile');
+
+/// 新的一条录像开始录之前调：还没叫停过，写在 [path]。
+void _resetStop(CameraController camera, String path) {
   _stops[camera] = null;
   _stopDone[camera] = null;
   _stopGaveUp[camera] = null;
+  _takeFiles[camera] = path;
 }
 
 /// 停掉 [camera] 上这一条录像：同一条录像只叫停一次，再叫拿到的是同一个 Future（OPT-10 第四批
@@ -327,6 +331,12 @@ Future<void> _releaseNow(
   try {
     await camera?.dispose();
   } catch (_) {}
+  // 这一条没停成（停录报错、超时、一直没回来）：摄像头放掉以后按路径删掉，不留半截文件占着空间
+  // （录到一半满了又切走时，几百 MB 的半截文件会一直占着）。停成了的文件已经有了着落，不动。
+  if (camera != null && _stopDone[camera] != true) {
+    final path = _takeFiles[camera];
+    if (path != null) deleteRecording(path);
+  }
 }
 
 /// 删掉临时录像。用同步删除：文件不大，而且测试的假时钟里异步文件操作不会完成。
@@ -396,7 +406,19 @@ class _RecordPageState extends State<RecordPage>
         _spaceBlocked = blocked;
       });
     }
+    // 有空间提示时每 2 秒再看一次（产品经理验收 2477ae9）：点"重录"后新的一页好了就查，旧对比页
+    // 要等转场放完才删旧文件，快的手机会读到删之前的数；用户没离开这一页腾出空间也能自己恢复。
+    if (text == null) {
+      _spaceTimer?.cancel();
+      _spaceTimer = null;
+    } else {
+      _spaceTimer ??= Timer.periodic(const Duration(seconds: 2), (_) {
+        if (mounted && _stage == _Stage.ready) unawaited(_checkSpace());
+      });
+    }
   }
+
+  Timer? _spaceTimer;
 
   static const String noSpaceRecording = '手机空间满了，这条没能存下来。清出一些空间，再点"重试"。';
 
@@ -619,6 +641,7 @@ class _RecordPageState extends State<RecordPage>
     _watch?.cancel();
     _stopPrepareWatch();
     _optionsTimer?.cancel();
+    _spaceTimer?.cancel();
     _ticker.dispose();
     _engine?.dispose();
     _engine = null;
@@ -1241,10 +1264,10 @@ class _RecordPageState extends State<RecordPage>
       _log.sessionAt = _clock.elapsed;
       _log.cameraStart = _clock.elapsed;
       _sourceStartedAt = null;
-      _resetStop(camera); // 新的一条录像，还没叫停过
       // 录像从开始录的那一刻起就写在 App 自己的目录里（BUG-11 2.1）：清缓存可能正好发生在录的时候。
       final path = await RecordFiles.newRecordingPath();
       if (!current()) return;
+      _resetStop(camera, path); // 新的一条录像，还没叫停过
       RecordFiles.nextRecordingPath = path;
       _takePath = path;
       final starting = camera.startVideoRecording();
@@ -1891,7 +1914,10 @@ class _RecordPageState extends State<RecordPage>
     } on TimeoutException {
       _recordingStarted = false;
       _logTake('save-timeout');
-      _failAndRelease('保存录像超时了，这条没能保存。请点"重试"重新准备。');
+      _failAndRelease(
+        '保存录像超时了，这条没能保存。请点"重试"重新准备。',
+        deletePath: _takePath,
+      );
     } catch (e) {
       // 停录报错：和超时一样放掉摄像头、写中文、给"重试"，英文只进日志（第四批验收）。
       _recordingStarted = false;

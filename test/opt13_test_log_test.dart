@@ -1,4 +1,5 @@
 // OPT-13：看得到版本号，测试记录一点就能复制出来（UT-01～UT-08）。
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dance_coach/beat/start_latency.dart';
@@ -481,6 +482,70 @@ void main() {
     }
     await t.setOutput(AudioOutput.speaker);
     expect(log.lines.where((l) => l.contains('系统报的蓝牙延迟')).length, 1);
+  });
+
+  test('按真的字节数算 64KB：录制、出错、校准、启动各留满也不丢（原来每个字按 3 字节算）', () {
+    final log = TestLog.reset();
+    final pad = 'x' * 250;
+    log.add(TestLog.launch, '0.4.1-test.2（2006） 第一次启动');
+    for (var i = 0; i < 40; i++) {
+      log.add(TestLog.take, 'record take n=$i $pad');
+      log.add(TestLog.error, 'error n=$i $pad');
+    }
+    for (var i = 0; i < 19; i++) {
+      log.add(TestLog.calibrate, 'calib n=$i $pad');
+    }
+    // 真的约 25KB；按每个字 3 字节算约 75KB，原来会把最早的启动、校准丢掉。
+    final bytes = log.lines.fold<int>(
+      0,
+      (n, l) => n + utf8.encode(l).length + 1,
+    );
+    expect(bytes, lessThan(TestLog.maxBytes));
+    expect(log.lines.first, contains('第一次启动'));
+    expect(log.lines.where((l) => l.contains(' 录制 ')).length, 40);
+  });
+
+  test('手动调网格：上一行也是手动的就盖掉，识别结果还在', () {
+    final log = TestLog.reset();
+    log.add(TestLog.detect, 'DanceCoach beat detect: 识别结果 120 BPM');
+    bool manual(String l) =>
+        l.contains('DanceCoach grid') && l.contains('auto=manual');
+    for (var i = 0; i < 20; i++) {
+      log.addOrReplace(
+        TestLog.detect,
+        'DanceCoach grid: bpm=${120 + i} auto=manual',
+        replaces: manual,
+      );
+    }
+    final text = log.report(header: '头');
+    expect(text, contains('识别结果 120 BPM'));
+    expect('auto=manual'.allMatches(text).length, 1);
+    expect(text, contains('bpm=139'));
+  });
+
+  testWidgets('系统报的蓝牙延迟差不到 20ms 不再写', (tester) async {
+    var value = 3001;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      _native,
+      (call) async => call.method == 'outputLatency' ? value : null,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        _native,
+        null,
+      ),
+    );
+    final log = TestLog.reset();
+    final t = StartLatencyTracker.instance;
+    for (final v in [3001, 3002, 3015, 3040]) {
+      value = v;
+      await t.setOutput(AudioOutput.speaker);
+      await t.setOutput('bluetooth:耳机');
+    }
+    await t.setOutput(AudioOutput.speaker);
+    final lines = log.lines.where((l) => l.contains('系统报的蓝牙延迟')).toList();
+    expect(lines.length, 2, reason: '$lines');
+    expect(lines.last, contains('3040ms'));
   });
 
   test('跨年不排反：照记下来的顺序取"声音和识别"', () {

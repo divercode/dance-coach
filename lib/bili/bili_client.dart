@@ -21,6 +21,14 @@ class BiliException implements Exception {
   String toString() => message;
 }
 
+/// 写下载的文件出错（多半是空间满了）：换备用地址也没用（BUG-11 2.6）。
+class BiliWriteError implements Exception {
+  BiliWriteError(this.cause);
+  final Object cause;
+  @override
+  String toString() => '$cause';
+}
+
 class BiliPage {
   const BiliPage({
     required this.cid,
@@ -506,6 +514,9 @@ class BiliClient {
       try {
         await _downloadUrl(url, file, onProgress: onProgress, cancel: cancel);
         return;
+      } on BiliWriteError catch (e) {
+        // 写文件出错（多半是空间满了）换地址也没用，原样报出去（BUG-11 2.6）。
+        throw e.cause;
       } catch (e) {
         if (cancel?.isCancelled ?? false) throw BiliException('已取消');
         lastError = e;
@@ -550,6 +561,15 @@ class BiliClient {
       });
     }
 
+    // 写一出错（空间满了）就停：原来没人听写的错，照样把整个文件收完才报错，再换下一个地址
+    // 从头来，流量白跑好几倍（产品经理验收 2477ae9）。
+    Object? writeError;
+    sink.done.catchError((Object e) {
+      writeError ??= e;
+      sub.cancel();
+      stall?.cancel();
+      if (!done.isCompleted) done.completeError(BiliWriteError(e));
+    });
     armStall();
     sub = res.listen(
       (chunk) {
@@ -571,8 +591,13 @@ class BiliClient {
     } finally {
       removeCancel?.call();
       stall?.cancel();
-      await sink.close();
+      try {
+        await sink.close();
+      } catch (e) {
+        writeError ??= e;
+      }
     }
+    if (writeError case final e?) throw BiliWriteError(e);
     if (total > 0 && received < total) {
       throw BiliException('下载不完整（$received / $total）');
     }

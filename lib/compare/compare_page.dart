@@ -94,6 +94,9 @@ class _ComparePageState extends State<ComparePage> {
   /// 编码器支持 1080×1920；不支持或合成失败过就用 720×1280。
   bool _fullHd = true;
 
+  /// 打开时查到的：这台手机能不能编 1080×1920。"重试"时恢复成它。
+  bool _canFullHd = true;
+
   // ------------------------------------------------------------ 合成状态
 
   bool _composing = false;
@@ -216,9 +219,10 @@ class _ComparePageState extends State<ComparePage> {
           _inheritedOffset = saved;
         }
       }
+      _canFullHd = results[0] as bool;
       setState(() {
         _timing = timing;
-        _fullHd = results[0] as bool;
+        _fullHd = _canFullHd;
         _labels = results[1] as bool;
       });
       await _compose();
@@ -264,9 +268,11 @@ class _ComparePageState extends State<ComparePage> {
         await _export(timing, out, _fullHd, gen);
       } on StackExportCancelled {
         rethrow;
-      } catch (_) {
-        // 有的手机声称支持 1080×1920 却编不出来，降到 720×1280 再试一次。
+      } catch (e) {
+        // 有的手机声称支持 1080×1920 却编不出来，降到 720×1280 再试一次。空间满了不降：降了以后
+        // 只有重新打开才改回来，腾出空间再合成也是 720p（产品经理验收 2477ae9）。
         if (!_fullHd || !mounted || gen != _generation) rethrow;
+        if (await RecordFiles.isNoSpace(e)) rethrow;
         _fullHd = false;
         if (mounted) setState(() => _progress = 0);
         await _export(timing, out, false, gen);
@@ -455,7 +461,8 @@ class _ComparePageState extends State<ComparePage> {
   static String _reason(Object e) {
     final msg = e.toString().replaceFirst('Exception: ', '');
     if (msg.contains('HDR')) {
-      return '原视频是 HDR（高动态范围）格式，这台手机合成不了。$msg';
+      // 英文原因不接在后面（已经进了测试记录）。
+      return '原视频是 HDR（高动态范围）格式，这台手机合成不了。可以点"保存我的录像"。';
     }
     if (msg.contains('录像太短')) return '录像太短，请重录。';
     return msg;
@@ -545,7 +552,10 @@ class _ComparePageState extends State<ComparePage> {
   }
 
   void _retry() {
-    setState(() => _error = null);
+    setState(() {
+      _error = null;
+      _fullHd = _canFullHd; // 上一次降到 720p 的，重试时恢复成原来查到的能力
+    });
     if (_timing == null) {
       _init();
     } else {

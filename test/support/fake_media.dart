@@ -197,6 +197,8 @@ class FakeCamera extends CameraPlatform {
     startCalledAt = clock.now();
     // 和 RecordingCameraX 一样，写到录制页说的地方（BUG-11 2.1）。
     _outPath = RecordFiles.nextRecordingPath;
+    // 真的 CameraX 一开始录就往这个文件里写（停不下来的，文件也已经有了）。
+    if (_outPath case final p?) File(p).writeAsBytesSync([0]);
     if (hangStart) await Completer<void>().future;
     await Future<void>.delayed(firstFrameDelay);
     frame0 = clock.now();

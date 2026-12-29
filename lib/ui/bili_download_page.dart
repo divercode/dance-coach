@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -106,6 +107,12 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
     if (await RecordFiles.isNoSpace(e)) {
       TestLog.instance.add(TestLog.error, 'B 站：空间满了：$e');
       return '手机空间不够，没下完。清出一些空间再点一次';
+    }
+    // 连不上网、超时、连接断了：写中文，英文进测试记录（产品经理验收 2477ae9：没网时写的是
+    // "SocketException: Failed host lookup…"）。
+    if (biliNetworkError(e)) {
+      TestLog.instance.add(TestLog.error, 'B 站：网络：$e');
+      return '连不上网络，检查一下再点一次';
     }
     return '$e';
   }
@@ -727,4 +734,27 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
     final s = d.inSeconds % 60;
     return '$m:${s.toString().padLeft(2, '0')}';
   }
+}
+
+/// 是不是连不上网、超时、连接断了（下载页写"连不上网络，检查一下再点一次"）。
+bool biliNetworkError(Object e) {
+  if (e is SocketException ||
+      e is HandshakeException ||
+      e is HttpException ||
+      e is TimeoutException) {
+    return true;
+  }
+  final m = '$e';
+  return const [
+    'SocketException',
+    'Failed host lookup',
+    'HandshakeException',
+    'HttpException',
+    'TimeoutException',
+    'Connection closed',
+    'Connection reset',
+    'Connection refused',
+    'Connection timed out',
+    'Network is unreachable',
+  ].any(m.contains);
 }

@@ -39,7 +39,10 @@ Future<void> main() async {
     return platformError?.call(error, stack) ?? false;
   };
   // BUG-11 2.1：录像写进 App 自己的目录，不放缓存；打开时清掉上次没来得及删的。
-  if (CameraPlatform.instance is AndroidCameraCameraX) {
+  if (CameraPlatform.instance case final AndroidCameraCameraX old) {
+    // 旧对象的录制事件队列从来没人读，每一帧的事件都攒在里面，到关 App 才放：先掐掉。
+    // ignore: invalid_use_of_visible_for_testing_member
+    unawaited(old.videoRecordingEventStreamQueue.cancel(immediate: true));
     CameraPlatform.instance = RecordingCameraX();
   }
   await RecordFiles.clearLeftovers();

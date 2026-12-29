@@ -319,6 +319,9 @@ void main() {
         () => find.text('没能生成对比视频').evaluate().isNotEmpty,
       );
       expect(find.textContaining('原视频是 HDR（高动态范围）格式'), findsOneWidget);
+      // 英文原因不接在后面（产品经理验收 2477ae9）。
+      expect(find.textContaining('ERROR_CODE'), findsNothing);
+      expect(find.textContaining('可以点"保存我的录像"'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     });
   });

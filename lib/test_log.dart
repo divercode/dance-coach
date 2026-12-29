@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/widgets.dart';
@@ -115,6 +116,19 @@ class TestLog with WidgetsBindingObserver {
     if (_ready) _schedule();
   }
 
+  /// 记一行；最后一行要是 [replaces] 认的那种，就盖掉它（手动调 BPM、位置时每点一下记一行
+  /// "DanceCoach grid"，点 20 下会把识别结果挤出复制的内容）。
+  void addOrReplace(
+    String kind,
+    String line, {
+    required bool Function(String last) replaces,
+  }) {
+    if (_lines.isNotEmpty && replaces(_lines.last)) {
+      _bytes -= _size(_lines.removeLast());
+    }
+    add(kind, line);
+  }
+
   /// 没接住的错误：留第一行和前 5 层属于本 App 的调用（OPT-13 2.3）。
   void addError(Object error, StackTrace? stack, {String where = '没接住'}) {
     final first = error.toString().split('\n').first;
@@ -176,7 +190,9 @@ class TestLog with WidgetsBindingObserver {
     _dirty = true;
   }
 
-  static int _size(String l) => l.length * 3 + 1; // UTF-8 里中文 3 个字节，按最多算
+  /// 真的字节数（产品经理验收 2477ae9：原来每个字按 3 字节算，实际 23KB 就当成超过 64KB，
+  /// 把校准、启动一起丢了）。
+  static int _size(String l) => utf8.encode(l).length + 1;
 
   void _schedule() {
     _timer ??= Timer(flushDelay, () {

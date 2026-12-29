@@ -1,7 +1,26 @@
+import 'dart:io';
+
 import 'package:dance_coach/bili/bili_client.dart';
+import 'package:dance_coach/ui/bili_download_page.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  downloadWriteErrorTests();
+
+  test('连不上网、超时、连接断了：下载页写中文', () {
+    expect(
+      biliNetworkError(
+        const SocketException("Failed host lookup: 'api.bilibili.com'"),
+      ),
+      isTrue,
+    );
+    expect(
+      biliNetworkError(BiliException('下载失败：HttpException: Connection closed')),
+      isTrue,
+    );
+    expect(biliNetworkError(BiliException('这个视频正在下载')), isFalse);
+  });
+
   group('从文字里找视频', () {
     test('普通链接', () {
       expect(
@@ -40,5 +59,50 @@ void main() {
           12);
       expect(BiliClient.findPart('BV17x411w7KC'), isNull);
     });
+  });
+}
+
+// BUG-11 2.6（产品经理验收 2477ae9）：写文件出错（空间满了）就当场停，不把整个文件收完、
+// 也不换备用地址从头再来。用一个本地的服务器慢慢给数据；写的地方是一个目录，一写就报错。
+void downloadWriteErrorTests() {
+  test('写不进去就当场停，不换备用地址', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    var requests = 0;
+    server.listen((req) async {
+      requests++;
+      req.response.headers.contentLength = 4 * 1024 * 1024;
+      try {
+        for (var i = 0; i < 64; i++) {
+          req.response.add(List.filled(64 * 1024, 0));
+          await req.response.flush();
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+        }
+        await req.response.close();
+      } catch (_) {}
+    });
+    addTearDown(() => server.close(force: true));
+    final dir = Directory.systemTemp.createTempSync('bili_write_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final url = 'http://127.0.0.1:${server.port}/v.m4s';
+    final stream = BiliStream(
+      urls: [url, '$url?backup=1', '$url?backup=2'],
+      id: 80,
+      codecId: 7,
+      codecs: 'avc1',
+      width: 1920,
+      height: 1080,
+      bandwidth: 1000,
+    );
+    final sw = Stopwatch()..start();
+    Object? error;
+    try {
+      // 写到一个目录上：一打开就报错（和空间满了一样是写文件的错）。
+      await BiliClient().download(stream, File(dir.path));
+    } catch (e) {
+      error = e;
+    }
+    expect(error, isA<FileSystemException>(), reason: '$error');
+    expect(requests, 1, reason: '写文件的错不换地址');
+    expect(sw.elapsed, lessThan(const Duration(seconds: 2)), reason: '当场停');
   });
 }

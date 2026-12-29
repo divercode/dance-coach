@@ -178,6 +178,22 @@ void main() {
       await finishUp(tester);
     });
 
+    testWidgets('没存成的录像文件当场删掉：保存时停录一直不回、开始录就报错（产品经理验收 2477ae9）', (
+      tester,
+    ) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      await tester.pumpWidget(page());
+      await tapStart(tester);
+      await pumpUntil(tester, () => find.text('提前结束').evaluate().isNotEmpty);
+      f.camera.stopDelay = const Duration(hours: 1);
+      await pumpUntil(tester, () => shows('保存录像超时了'));
+      await tester.pump(sec(10)); // 摄像头放掉
+      expect((await recDir()).listSync(), isEmpty, reason: '超时没存成的文件删了');
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(hours: 1));
+    });
+
     test('UT-04 打开 App 时清掉上次留下的录像、对比视频、没下完的临时文件，不碰别的', () async {
       final base = Directory.systemTemp.createTempSync('bug11_');
       addTearDown(() => base.deleteSync(recursive: true));
@@ -272,6 +288,22 @@ void main() {
       await finishUp(tester);
     });
 
+    testWidgets('有空间提示时每 2 秒再看一次：不离开这一页腾出空间也自己恢复', (tester) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      f.native.freeBytes = 60 * mb;
+      await tester.pumpWidget(page(seconds: 15));
+      await waitReady(tester);
+      await tester.pump();
+      expect(startEnabled(tester), isFalse);
+      f.native.freeBytes = 5 * 1024 * mb; // 旧对比页这时才删完旧文件
+      await tester.pump(sec(2));
+      await tester.pump();
+      expect(shows('手机空间'), isFalse);
+      expect(startEnabled(tester), isTrue);
+      await finishUp(tester);
+    });
+
     test('UT-07 3 分钟的整首、0.5×：按实际放 6 分钟算', () {
       final full = RecordPageSpace.needed(
         from: Duration.zero,
@@ -361,6 +393,24 @@ void main() {
         ..freeBytes = 5 * 1024 * mb;
       await tester.tap(find.text('重试'));
       await pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      await finishUp(tester);
+    });
+
+    testWidgets('合成时空间满了：不降到 720p 再试；腾出空间点"重试"还是 1080', (tester) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      await tester.pumpWidget(page());
+      await tapStart(tester);
+      await pumpUntil(tester, () => find.text('提前结束').evaluate().isNotEmpty);
+      f.native.exportError =
+          'ERROR_CODE_MUXING_FAILED ← No space left on device';
+      await pumpUntil(tester, () => shows('手机空间不够，没能生成对比视频'));
+      expect(f.native.exports, hasLength(1), reason: '满了不降到 720p 再试一次');
+      expect(f.native.exports.single['width'], 1080);
+      f.native.exportError = null;
+      await tester.tap(find.text('重试'));
+      await pumpUntil(tester, () => f.native.exports.length >= 2);
+      expect(f.native.exports.last['width'], 1080);
       await finishUp(tester);
     });
 

@@ -1484,7 +1484,14 @@ class _PlayerScreenState extends State<PlayerScreen>
                 '${(g.downbeat.inMicroseconds / 1000).toStringAsFixed(1)} '
                 'perBar=${g.beatsPerBar} auto=${_beat.autoConfidence ?? 'manual'}';
       debugPrint(line);
-      TestLog.instance.add(TestLog.detect, line);
+      // 上一行也是手动调的网格就盖掉它（点 20 下不会把识别结果挤出去）。
+      bool manual(String l) =>
+          l.contains('DanceCoach grid') && l.contains('auto=manual');
+      if (manual(line)) {
+        TestLog.instance.addOrReplace(TestLog.detect, line, replaces: manual);
+      } else {
+        TestLog.instance.add(TestLog.detect, line);
+      }
     }
     if (engine != null) {
       // 分解练习、按拍倒计时都按网格走；网格变了引擎自己会从头开始（FEAT-03）。
