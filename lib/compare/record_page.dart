@@ -304,6 +304,9 @@ class _RecordPageState extends State<RecordPage>
   /// 重新准备好以后要提示的（摄像头太久没录上，AC-5）。
   String? _pendingNotice;
 
+  /// 摄像头太久没录上、正在重新打开：转圈下面写"摄像头还没准备好，正在重新打开…"。
+  bool _reopening = false;
+
   /// 录制页的"报数"开关（2.2）：没有节拍网格时没有这个开关，也不报数。
   late bool _voice =
       _canVoice && (widget.voice ?? (widget.metronome?.enabled ?? false));
@@ -329,8 +332,16 @@ class _RecordPageState extends State<RecordPage>
   MetronomeSettings get _metroSettings =>
       widget.metronome!.copyWith(enabled: true);
 
-  /// 这一条报数用的声音提前量（毫秒），点"开始"时按练习页现在用的发声方式现取。
+  /// 这一条报数用的声音提前量（毫秒），按练习页现在用的发声方式现取：点"开始"、开始数拍时各取
+  /// 一次，录的时候每帧再取（走位时连上、断开蓝牙也对，第三批验收第 3 条）。
   int _voiceLeadMs = 0;
+
+  void _readVoiceLead() {
+    _voiceLeadMs = StartLatencyTracker.instance.leadFor(
+      _metroSettings,
+      widget.click!.engine,
+    );
+  }
 
   /// 停掉还没响的报数（不释放声音，2.2），关掉这一条打开的发声通道（第二批验收第 1 条：
   /// 兼容发声时一直开着会空写静音）。[deactivate] 为 false：`dispose` 里不关，点"重录"时
@@ -559,6 +570,7 @@ class _RecordPageState extends State<RecordPage>
           _notice = _pendingNotice;
           _pendingNotice = null;
         }
+        _reopening = false;
       });
     } on CameraException catch (e) {
       if (!stale()) {
@@ -753,6 +765,7 @@ class _RecordPageState extends State<RecordPage>
   void _driveMetronome(PracticeEngine e, Duration wall) {
     final metro = _metro;
     if (metro == null) return;
+    _readVoiceLead();
     final s = _metroSettings;
     final planned = e.plannedStart;
     if (planned != null) {
@@ -837,10 +850,7 @@ class _RecordPageState extends State<RecordPage>
     // 报数（2.2）：按练习页现在用的发声方式取提前量；打开发声通道（练习页切回前台时会把它
     // 关掉，2.6）；原视频按"音乐音量"压低，报数关着时原音量。
     if (_voiceOn) {
-      _voiceLeadMs = StartLatencyTracker.instance.leadFor(
-        _metroSettings,
-        widget.click!.engine,
-      );
+      _readVoiceLead();
       widget.click!.setActive(true);
     }
     video
@@ -990,6 +1000,8 @@ class _RecordPageState extends State<RecordPage>
   void _cameraTooSlow() {
     _logTake('camera-slow');
     _pendingNotice = '摄像头还没准备好，已经重新打开了，请再点一次"开始"';
+    // 转圈下面当场写一句，人从远处走回来不会以为卡死了（第三批验收第 2 条）。
+    _reopening = true;
     _suspend();
     _suspended = false;
     _prepare();
@@ -1000,6 +1012,9 @@ class _RecordPageState extends State<RecordPage>
   Future<void> _beginCount(int attempt) async {
     final engine = _engine;
     if (engine == null || !mounted || attempt != _attempt) return;
+    // 走位这十来秒里可能连上、断开了蓝牙：数拍前再取一次提前量（第三批验收第 3 条）。
+    _leadMs = widget.soundLead?.call() ?? 0;
+    if (_voiceOn) _readVoiceLead();
     setState(() => _stage = _Stage.countdown);
     if (!_ticker.isActive) _ticker.start();
     await engine.togglePlay();
@@ -1328,6 +1343,9 @@ class _RecordPageState extends State<RecordPage>
     _release(_camera, _video, _cameraBusy);
     _camera = null;
     _video = null;
+    // 等"开始录制"的事已经交给释放链了：这一页不用再等它（不然这时按返回再进来，离开时
+    // 又白等一轮 [recordStopTimeout]，第三批验收第 2 条）。
+    _cameraBusy = Future<void>.value();
     _recordingStarted = false;
     if (mounted) setState(() => _stage = _Stage.preparing);
   }
@@ -1477,6 +1495,8 @@ class _RecordPageState extends State<RecordPage>
                         children: [
                           Positioned.fill(child: _sourceView(video)),
                           if (_counting) Positioned.fill(child: _countPanel()),
+                          if (_stage == _Stage.ready)
+                            Positioned.fill(child: _readyOptions()),
                         ],
                       ),
                     ),
@@ -1485,7 +1505,22 @@ class _RecordPageState extends State<RecordPage>
                   ],
                 ),
               if (_stage == _Stage.preparing)
-                const Center(child: CircularProgressIndicator()),
+                Center(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const CircularProgressIndicator(),
+                      if (_reopening)
+                        const Padding(
+                          padding: EdgeInsets.only(top: 16),
+                          child: Text(
+                            '摄像头还没准备好，正在重新打开…',
+                            style: TextStyle(color: Colors.white, fontSize: 18),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               if (_stage == _Stage.failed) _failedView(),
               _topBar(),
               if (ready && !_counting) _bottomBar(skin),
@@ -1510,17 +1545,22 @@ class _RecordPageState extends State<RecordPage>
       _Stage.countdown => (_countText(), '准备'),
       _ => ('', '正在打开录像…'),
     };
-    return Column(
+    // 底色铺满整个上半屏，按钮那一条也盖上（竖视频不会露出一条亮的，第三批验收第 6 条）；
+    // 字让开顶上的标题栏和底下的按钮。
+    return Stack(
       children: [
-        Expanded(
+        Positioned.fill(
           child: CountdownOverlay(
             number: number,
             caption: caption,
             clearTop: 52,
+            clearBottom: 64,
           ),
         ),
-        Padding(
-          padding: const EdgeInsets.only(bottom: 8),
+        Positioned(
+          left: 0,
+          right: 0,
+          bottom: 8,
           child: Wrap(
             spacing: 12,
             alignment: WrapAlignment.center,
@@ -1638,36 +1678,17 @@ class _RecordPageState extends State<RecordPage>
     );
   }
 
-  Widget _bottomBar(Skin skin) {
-    final (
-      String label,
-      IconData icon,
-      VoidCallback? onPressed,
-    ) = switch (_stage) {
-      _Stage.ready => ('开始', Icons.fiber_manual_record, _start),
-      _Stage.walkIn ||
-      _Stage.opening ||
-      _Stage.countdown => ('取消', Icons.close, _cancelCountdown),
-      _Stage.recording => ('提前结束', Icons.stop, () => _finish(early: true)),
-      _ => (_voiding ? '正在停止…' : '正在保存录像…', Icons.hourglass_top, null),
-    };
-    final hint = _stage != _Stage.ready
-        ? null
-        : _notice ??
-              '把手机立在前面，退到能拍到全身的地方。'
-                  '${_walkInSec > 0 ? '点"开始"后有 $_walkInSec 秒走到镜头前，' : ''}'
-                  '数完拍从 ${formatTime(_startPoint)} 播到 ${formatTime(widget.b)}'
-                  '（${formatSpeed(widget.speed)}），同时录下你，到 B 点自动停。'
-                  '${_voice && _canVoice ? '报数不会录进去，成品用的是原视频的声音。' : ''}';
-    return Positioned(
-      left: 16,
-      right: 16,
-      bottom: 16,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          // 走位时间（2.3）：点"开始"后先留这么久走到镜头前，会记住。
-          if (_stage == _Stage.ready)
+  /// 还没点"开始"时的"走位""报数"两行：放在上半屏原视频那边的底部，不挡预览（第三批验收第 5 条）。
+  Widget _readyOptions() {
+    return Align(
+      alignment: Alignment.bottomCenter,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            // 走位时间（2.3）：点"开始"后先留这么久走到镜头前，会记住。
+
             Container(
               margin: const EdgeInsets.only(bottom: 8),
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
@@ -1697,60 +1718,92 @@ class _RecordPageState extends State<RecordPage>
                 ),
               ),
             ),
-          // 录制页的"报数"开关（2.2）：进来时和练习页一样，可以关、也可以开；没有网格时不显示。
-          // 点"报数"两个字也能切换，读屏念"报数，开关"（第二批验收第 3 条）；声音没载入成功时
-          // 开关变灰、写练习页那句提示（第 2 条）。
-          if (_stage == _Stage.ready && _canVoice)
-            ListenableBuilder(
-              listenable: widget.click!,
-              builder: (context, _) {
-                final failed = _voiceFailed;
-                void toggle(bool v) => setState(() => _voice = v);
-                return Container(
-                  margin: const EdgeInsets.only(bottom: 8),
-                  padding: const EdgeInsets.only(left: 14, right: 4),
-                  decoration: BoxDecoration(
-                    color: Colors.black.withValues(alpha: 0.6),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      MergeSemantics(
-                        child: GestureDetector(
-                          behavior: HitTestBehavior.opaque,
-                          onTap: failed ? null : () => toggle(!_voice),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Text(
-                                '报数',
-                                style: TextStyle(
-                                  color: failed ? Colors.white54 : Colors.white,
+            // 录制页的"报数"开关（2.2）：进来时和练习页一样，可以关、也可以开；没有网格时不显示。
+            // 点"报数"两个字也能切换，读屏念"报数，开关"（第二批验收第 3 条）；声音没载入成功时
+            // 开关变灰、写练习页那句提示（第 2 条）。
+            if (_canVoice)
+              ListenableBuilder(
+                listenable: widget.click!,
+                builder: (context, _) {
+                  final failed = _voiceFailed;
+                  void toggle(bool v) => setState(() => _voice = v);
+                  return Container(
+                    margin: const EdgeInsets.only(bottom: 8),
+                    padding: const EdgeInsets.only(left: 14, right: 4),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.6),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        MergeSemantics(
+                          child: GestureDetector(
+                            behavior: HitTestBehavior.opaque,
+                            onTap: failed ? null : () => toggle(!_voice),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Text(
+                                  '报数',
+                                  style: TextStyle(
+                                    color: failed
+                                        ? Colors.white54
+                                        : Colors.white,
+                                  ),
                                 ),
-                              ),
-                              Switch(
-                                key: const ValueKey('record-voice'),
-                                value: _voice && !failed,
-                                onChanged: failed ? null : toggle,
-                              ),
-                            ],
+                                Switch(
+                                  key: const ValueKey('record-voice'),
+                                  value: _voice && !failed,
+                                  onChanged: failed ? null : toggle,
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
-                      if (failed)
-                        const Padding(
-                          padding: EdgeInsets.only(right: 10, bottom: 8),
-                          child: Text(
-                            ClickSound.failedMessage,
-                            style: TextStyle(color: Colors.white70),
+                        if (failed)
+                          const Padding(
+                            padding: EdgeInsets.only(right: 10, bottom: 8),
+                            child: Text(
+                              ClickSound.failedMessage,
+                              style: TextStyle(color: Colors.white70),
+                            ),
                           ),
-                        ),
-                    ],
-                  ),
-                );
-              },
-            ),
+                      ],
+                    ),
+                  );
+                },
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _bottomBar(Skin skin) {
+    final (
+      String label,
+      IconData icon,
+      VoidCallback? onPressed,
+    ) = switch (_stage) {
+      // 走位、打开录像、数拍时这一条收起来，"取消"在上半屏（[_countPanel]）。
+      _Stage.ready => ('开始', Icons.fiber_manual_record, _start),
+      _Stage.recording => ('提前结束', Icons.stop, () => _finish(early: true)),
+      _ => (_voiding ? '正在停止…' : '正在保存录像…', Icons.hourglass_top, null),
+    };
+    final hint = _stage != _Stage.ready
+        ? null
+        : _notice ??
+              // 两行以内，不挡预览（第三批验收第 5 条）。
+              '站远点，拍到全身。从 ${formatTime(_startPoint)} 播到 '
+                  '${formatTime(widget.b)}（${formatSpeed(widget.speed)}）。';
+    return Positioned(
+      left: 16,
+      right: 16,
+      bottom: 16,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
           if (hint != null)
             Container(
               margin: const EdgeInsets.only(bottom: 12),

@@ -173,26 +173,35 @@ void paintHeart(Canvas canvas, Offset c, double r, Paint paint) {
 
 // ================================================================ 倒计时
 
-/// 居中摆放；居中会碰到顶上 [clearTop] 高的提示条时往下让，还放不下就缩小。
+/// 居中摆放；居中会碰到顶上 [clearTop] 高的提示条、底下 [clearBottom] 高的按钮时让开，还放不下
+/// 就缩小。
 class _BelowNotice extends SingleChildLayoutDelegate {
-  const _BelowNotice(this.clearTop);
+  const _BelowNotice(this.clearTop, [this.clearBottom = 0]);
 
   final double clearTop;
+  final double clearBottom;
 
   @override
   BoxConstraints getConstraintsForChild(BoxConstraints box) =>
       BoxConstraints.loose(
-        Size(box.maxWidth, math.max(0, box.maxHeight - clearTop)),
+        Size(box.maxWidth, math.max(0, box.maxHeight - clearTop - clearBottom)),
       );
 
   @override
   Offset getPositionForChild(Size size, Size child) => Offset(
     (size.width - child.width) / 2,
-    math.max((size.height - child.height) / 2, clearTop),
+    math.max(
+      math.min(
+        (size.height - child.height) / 2,
+        size.height - clearBottom - child.height,
+      ),
+      clearTop,
+    ),
   );
 
   @override
-  bool shouldRelayout(_BelowNotice old) => old.clearTop != clearTop;
+  bool shouldRelayout(_BelowNotice old) =>
+      old.clearTop != clearTop || old.clearBottom != clearBottom;
 }
 
 /// 盖在视频上的大数字：倒计时和休息共用。
@@ -202,6 +211,7 @@ class CountdownOverlay extends StatelessWidget {
     required this.number,
     required this.caption,
     this.clearTop = 0,
+    this.clearBottom = 0,
   });
 
   final String number;
@@ -209,6 +219,9 @@ class CountdownOverlay extends StatelessWidget {
 
   /// 顶上这么高被提示条占着，字要让开；没有提示时是 0。
   final double clearTop;
+
+  /// 底下这么高放着按钮（录制页走位、数拍时），字要让开；底色照样铺满。
+  final double clearBottom;
 
   @override
   Widget build(BuildContext context) {
@@ -224,7 +237,7 @@ class CountdownOverlay extends StatelessWidget {
   }
 
   Widget _centered(Widget words) => CustomSingleChildLayout(
-    delegate: _BelowNotice(clearTop),
+    delegate: _BelowNotice(clearTop, clearBottom),
     child: FittedBox(fit: BoxFit.scaleDown, child: words),
   );
 

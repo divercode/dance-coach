@@ -39,6 +39,7 @@ Widget page({
   PracticeConfig config = beats4,
   BeatGrid? grid = const BeatGrid(bpm: 120),
   int lead = 0,
+  int Function()? leadFn,
   Skin skin = Skin.classic,
 }) => MaterialApp(
   home: SkinScope(
@@ -52,7 +53,7 @@ Widget page({
       config: config,
       bpm: grid?.bpm,
       grid: grid,
-      soundLead: () => lead,
+      soundLead: leadFn ?? () => lead,
     ),
   ),
 );
@@ -356,20 +357,24 @@ void main() {
       }
     }
 
-    for (final at in [1000, 8000]) {
+    // 第 7.5 秒：摄像头已经在录、响过 1 声提示音，后面还有 2 声。
+    for (final at in [1000, 7500]) {
       testWidgets('走位第 ${at}ms 点"取消"：回到可以开始，没有多余的录像，再录能录完', (tester) async {
         final f = installFakes(tester, walkInSec: 10);
         await tester.pumpWidget(page());
         final t0 = await tapStart(tester);
         await pumpTo(tester, t0, ms(at));
-        await tester.tap(find.text('取消'));
-        await tester.pump(sec(1));
-        expect(find.text('开始'), findsOneWidget);
-        await expectClean(f);
         final cues = fakeCues.length;
-        await tester.pump(sec(3));
+        expect(cues, at > 7000 ? 1 : 0);
+        await tester.tap(find.text('取消'));
+        await tester.pump(ms(20));
+        expect(find.text('开始'), findsOneWidget);
+        // 一帧一帧走过本来该响后面几声、该数拍的时刻（第三批验收第 7 条：原来从取消后 1 秒
+        // 才开始数，该响的已经算进去了）。
+        await pumpTo(tester, t0, sec(13));
         expect(fakeCues, hasLength(cues), reason: '取消后提示音不响');
         expect(fakeTicks, isEmpty);
+        await expectClean(f);
         await tapStart(tester);
         await pumpUntil(tester, () => f.native.exports.isNotEmpty);
         expect(f.native.exports.first['sourceStartMs'], 10000);
@@ -475,6 +480,101 @@ void main() {
       expect(fakeTicks, isEmpty);
       await tapStart(tester);
       await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await finishUp(tester);
+    });
+  });
+
+  group('第三批验收的修改（产品经理验收 2c9081a）', () {
+    testWidgets('第 2 条：摄像头 5 秒没录上，当场写"正在重新打开"；这时按返回再进来，不再白等一轮', (tester) async {
+      final f = installFakes(tester, walkInSec: 0);
+      f.camera.hangStart = true;
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(navigatorKey: nav, home: const Text('练习页')),
+      );
+      Widget record() => const RecordPage(
+        videoPath: 'source.mp4',
+        a: Duration(seconds: 10),
+        b: Duration(seconds: 12),
+        speed: 1,
+        mirrored: false,
+        config: beats4,
+        bpm: 120,
+        grid: BeatGrid(bpm: 120),
+      );
+      nav.currentState!.push(MaterialPageRoute<void>(builder: (_) => record()));
+      final t0 = await tapStart(tester);
+      await pumpTo(tester, t0, ms(5050));
+      expect(find.text('摄像头还没准备好，正在重新打开…'), findsOneWidget);
+      // 马上按返回、再进来：旧的摄像头放掉要等"开始录制"最多 10 秒，只等这一轮。
+      nav.currentState!.maybePop();
+      await tester.pump(sec(1));
+      f.camera.hangStart = false;
+      nav.currentState!.push(MaterialPageRoute<void>(builder: (_) => record()));
+      await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      final ready = msBetween(t0, tester.binding.clock.now());
+      expect(ready, lessThan(5000 + 10000 + 2000), reason: '准备好在第 $ready 毫秒');
+      expect(find.text('摄像头还没准备好，正在重新打开…'), findsNothing);
+      await finishUp(tester);
+    });
+
+    testWidgets('第 3 条：走位时连上蓝牙（提前量 0 → 200ms），这一条的滴答声按新的提前', (tester) async {
+      final f = installFakes(tester, walkInSec: 10);
+      seedRecordLatency(120);
+      var lead = 0;
+      await tester.pumpWidget(page(leadFn: () => lead));
+      final t0 = await tapStart(tester);
+      await pumpTo(tester, t0, sec(5));
+      lead = 200;
+      final src = f.video.source!;
+      await pumpUntil(tester, () => src.startedAt != null);
+      final heard = fakeTicks.last.at.add(ms(200));
+      final one = src.startedAt!; // A 在拍子上，起播点就是第一拍
+      expect(
+        (one.difference(heard).inMilliseconds - 500).abs(),
+        lessThanOrEqualTo(30),
+      );
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await finishUp(tester);
+    });
+
+    for (final size in const [Size(360, 640), Size(411, 914)]) {
+      testWidgets('第 5 条：还没点"开始"时，走位一行在上半屏，说明不超过两行（${size.width.toInt()} 宽）', (
+        tester,
+      ) async {
+        tester.view
+          ..devicePixelRatio = 1
+          ..physicalSize = size;
+        addTearDown(tester.view.reset);
+        installFakes(tester, walkInSec: 10);
+        await tester.pumpWidget(page());
+        await waitReady(tester);
+        final preview = tester.getRect(find.byType(CameraPreview));
+        for (final s in [0, 5, 10, 20]) {
+          final r = tester.getRect(find.byKey(ValueKey('record-walk-$s')));
+          expect(r.overlaps(preview), isFalse, reason: '走位 $s 秒 $r');
+        }
+        final hint = find.textContaining('站远点');
+        final style = tester.widget<Text>(hint).style;
+        final line = (style?.fontSize ?? 14) * (style?.height ?? 1.4);
+        expect(tester.getSize(hint).height, lessThanOrEqualTo(line * 2 + 1));
+        expect(tester.takeException(), isNull);
+        await finishUp(tester);
+      });
+    }
+
+    testWidgets('第 6 条：走位、数拍时上半屏的底色连按钮那一条也盖上', (tester) async {
+      installFakes(tester, walkInSec: 10);
+      await tester.pumpWidget(page());
+      final t0 = await tapStart(tester);
+      await pumpTo(tester, t0, sec(1));
+      final overlay = tester.getRect(find.byType(CountdownOverlay));
+      final cancel = tester.getRect(
+        find.byKey(const ValueKey('record-cancel')),
+      );
+      final number = tester.getRect(find.text('9'));
+      expect(overlay.bottom, greaterThanOrEqualTo(cancel.bottom));
+      expect(number.overlaps(cancel), isFalse, reason: '大字让开按钮');
       await finishUp(tester);
     });
   });

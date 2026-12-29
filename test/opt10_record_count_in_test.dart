@@ -573,17 +573,21 @@ void main() {
   });
 
   group('UT-07 / AC-6 提前录像以后成品对得上，从 A 点开始', () {
-    for (final (leadIn, speed, a) in [
-      (0.0, 1.0, 10.0),
-      (2.0, 1.0, 10.0),
-      (2.0, 0.5, 10.0),
-      (0.0, 1.5, 10.0),
-      (2.0, 1.5, 10.0),
+    // 走位 10 秒的：录像比数拍早约 3 秒开始，计时要从真正开始录算（第三批验收第 7 条）。
+    for (final (leadIn, speed, a, walk) in [
+      (0.0, 1.0, 10.0, 0),
+      (2.0, 1.0, 10.0, 0),
+      (2.0, 0.5, 10.0, 0),
+      (0.0, 1.5, 10.0, 0),
+      (2.0, 1.5, 10.0, 0),
       // A 前面不够长：从 0:00 开始。
-      (2.0, 1.0, 1.0),
+      (2.0, 1.0, 1.0, 0),
+      (0.0, 1.0, 10.0, 10),
+      (2.0, 0.5, 10.0, 10),
+      (2.0, 1.5, 10.0, 10),
     ]) {
-      testWidgets('提前进入 ${leadIn}s、$speed×、A=${a}s', (tester) async {
-        final f = installFakes(tester);
+      testWidgets('提前进入 ${leadIn}s、$speed×、A=${a}s、走位 $walk 秒', (tester) async {
+        final f = installFakes(tester, walkInSec: walk);
         f.camera.firstFrameDelay = ms(700);
         seedRecordLatency(120);
         final aa = sec(a);
@@ -920,7 +924,7 @@ void main() {
       seedRecordLatency(120);
       await tester.pumpWidget(page(config: beats4.copyWith(leadInSeconds: 2)));
       await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
-      expect(find.textContaining('数完拍从 0:08'), findsOneWidget);
+      expect(find.textContaining('从 0:08'), findsOneWidget);
       await finishUp(tester);
     });
 

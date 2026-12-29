@@ -330,6 +330,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 播放页在最上面，没有被面板、对话框、别的页面盖着。
   bool _onTop = true;
 
+  /// 被盖着时识别完、要问"替换原来的吗"的：回到最上面再问。
+  VoidCallback? _askWhenOnTop;
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -340,6 +343,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     if (onTop) {
       // 现在正在重建，提示要等这一帧画完再出。
       WidgetsBinding.instance.addPostFrameCallback((_) {
+        final ask = _askWhenOnTop;
+        _askWhenOnTop = null;
+        ask?.call();
         _maybePromptCalibrate();
         _maybeRemoteHint();
       });
@@ -1735,6 +1741,22 @@ class _PlayerScreenState extends State<PlayerScreen>
         // 识别期间用户自己设好了网格：不覆盖（RG-01）。
         _beat.setDetected(outcome);
         await _flushSave();
+        return;
+      }
+      // 练习页被盖着（例如在录制页上）：等回到练习页再问，不弹在别的页面上面（OPT-10 第三批
+      // 验收：弹在录制页上、没去点它，录到 B 点以后返回会卡在"正在保存录像…"）。
+      if (!_onTop) {
+        _askWhenOnTop = () {
+          if (mounted && key == _videoKey) {
+            _applyDetect(
+              key,
+              outcome,
+              grid,
+              oneUnsure: oneUnsure,
+              manual: manual,
+            );
+          }
+        };
         return;
       }
       // 修订 V6：旧版本只存了 BPM 的网格，识别出来先问再替换。

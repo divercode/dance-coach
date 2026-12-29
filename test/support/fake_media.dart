@@ -127,8 +127,10 @@ class FakeCamera extends CameraPlatform {
       () => _init.add(
         CameraInitializedEvent(
           cameraId,
-          1080,
-          1920,
+          // 和真的摄像头一样报横着的 1280×720（第三批验收第 7 条：报 1080×1920 时预览在
+          // 测试里矮一大截，按钮压在预览上也查不出来）。
+          1280,
+          720,
           ExposureMode.auto,
           false,
           FocusMode.auto,
