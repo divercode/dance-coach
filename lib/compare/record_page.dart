@@ -1298,6 +1298,16 @@ class _RecordPageState extends State<RecordPage>
   Future<void> _beginCount(int attempt) async {
     final engine = _engine;
     if (engine == null || !mounted || attempt != _attempt) return;
+    // 走位、打开录像时原视频已经报错了：不白数一遍拍子再等 2 秒，当场作废、重新打开
+    // （产品经理验收 259ea48 记的不急的一条）。
+    if (_video?.value.hasError ?? false) {
+      await _voidRecording(
+        sourceErrorNotice,
+        reason: 'source-error-void',
+        reopenAfter: true,
+      );
+      return;
+    }
     // 走位这十来秒里可能连上、断开了蓝牙：数拍前再取一次提前量（第三批验收第 3 条）。
     _leadMs = widget.soundLead?.call() ?? 0;
     if (_voiceOn) _readVoiceLead();
@@ -2118,69 +2128,73 @@ class _RecordPageState extends State<RecordPage>
       top: 4,
       left: 4,
       right: 12,
-      child: Row(
-        children: [
-          IconButton(
-            icon: const Icon(Icons.arrow_back),
-            color: Colors.white,
-            tooltip: '返回',
-            onPressed: recording || _stage == _Stage.finishing
-                ? null
-                : () => Navigator.of(context).maybePop(),
-          ),
-          // 字号很大、屏幕又窄时放不下就省略，不溢出（第四批验收）。
-          const Flexible(
-            child: Text(
-              '录制对比',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: 18,
-                fontWeight: FontWeight.w700,
+      // 标题占剩下的地方（放不下才省略），"录制中"那块靠右、不参加分配，最宽六成（产品经理验收
+      // 259ea48：原来标题和它按 1 : 3 分，411 宽的手机上标题被截成"录制…"）。字号很大、屏幕窄时
+      // 宁可标题短，别截"录制中 0:01.9"。
+      child: LayoutBuilder(
+        builder: (context, box) => Row(
+          children: [
+            IconButton(
+              icon: const Icon(Icons.arrow_back),
+              color: Colors.white,
+              tooltip: '返回',
+              onPressed: recording || _stage == _Stage.finishing
+                  ? null
+                  : () => Navigator.of(context).maybePop(),
+            ),
+            const Expanded(
+              child: Text(
+                '录制对比',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Colors.white,
+                  fontSize: 18,
+                  fontWeight: FontWeight.w700,
+                ),
               ),
             ),
-          ),
-          const Spacer(),
-          if (recording)
-            Flexible(
-              flex: 3,
-              child: DecoratedBox(
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.6),
-                  borderRadius: BorderRadius.circular(999),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 6,
+            if (recording)
+              ConstrainedBox(
+                key: const ValueKey('record-badge'),
+                constraints: BoxConstraints(maxWidth: box.maxWidth * 0.6),
+                child: DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: Colors.black.withValues(alpha: 0.6),
+                    borderRadius: BorderRadius.circular(999),
                   ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Icon(
-                        Icons.circle,
-                        color: Colors.redAccent,
-                        size: 12,
-                      ),
-                      const SizedBox(width: 6),
-                      Flexible(
-                        child: Text(
-                          '录制中 ${formatTime(_recordedFromA)}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontFeatures: [FontFeature.tabularFigures()],
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 12,
+                      vertical: 6,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const Icon(
+                          Icons.circle,
+                          color: Colors.redAccent,
+                          size: 12,
+                        ),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(
+                            '录制中 ${formatTime(_recordedFromA)}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontFeatures: [FontFeature.tabularFigures()],
+                            ),
                           ),
                         ),
-                      ),
-                    ],
+                      ],
+                    ),
                   ),
                 ),
               ),
-            ),
-        ],
+          ],
+        ),
       ),
     );
   }

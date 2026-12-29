@@ -9,6 +9,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'support/player_harness.dart';
+
 const _native = MethodChannel('dance_coach/native');
 
 /// 原生端报的版本号；[fail] 时报错。
@@ -374,6 +376,90 @@ void main() {
     expect(text, contains('第 0 个错'), reason: '先丢字数最多的录制，短的出错还在');
   });
 
+  test('每种自己有上限：循环练很久，录制、校准、出错、启动都还在（产品经理验收 259ea48）', () {
+    final log = TestLog.reset();
+    log.add(TestLog.launch, '0.4.1-test.2（2006）');
+    log.add(TestLog.take, 'record take 第一条');
+    log.add(TestLog.calibrate, '自动校准 lead=86ms');
+    log.add(TestLog.error, '一个错');
+    for (var i = 0; i < 2000; i++) {
+      log.add(
+        TestLog.latency,
+        '练习 kind=seek measured=${100 + i % 50}ms estimate=100ms next=101ms output=speaker',
+      );
+    }
+    final seeks = log.lines.where((l) => l.contains('kind=seek')).length;
+    expect(seeks, TestLog.caps[TestLog.latency]);
+    for (final s in ['record take 第一条', 'lead=86ms', '一个错', '0.4.1-test.2']) {
+      expect(log.lines.any((l) => l.contains(s)), isTrue, reason: s);
+    }
+    for (var i = 0; i < 100; i++) {
+      log.add(TestLog.take, 'record take 第 $i 条');
+    }
+    expect(
+      log.lines.where((l) => l.contains(' ${TestLog.take} ')).length,
+      TestLog.caps[TestLog.take],
+    );
+  });
+
+  test('起播只汇总最近一次换了版本以后的；校准取最近 12 行；路径里有两个扩展名也洗干净', () {
+    final log = TestLog.reset();
+    log.add(TestLog.launch, '0.4.1-test.1（2005）');
+    log.add(
+      TestLog.latency,
+      '练习 kind=seek measured=999ms next=999ms output=speaker',
+    );
+    log.add(TestLog.launch, '0.4.1-test.2（2006）');
+    log.add(
+      TestLog.latency,
+      '练习 kind=seek measured=88ms next=88ms output=speaker',
+    );
+    log.add(TestLog.launch, '0.4.1-test.2（2006）'); // 同一个版本又打开一次：不算换
+    log.add(
+      TestLog.latency,
+      '练习 kind=seek measured=90ms next=89ms output=speaker',
+    );
+    for (var i = 0; i < 14; i++) {
+      log.add(TestLog.calibrate, '校准第 $i 行');
+    }
+    log.add(
+      TestLog.error,
+      '打不开：/data/user/0/x/files/bilibili/猫猫跳舞.mp4 副歌教学（小明） '
+      '[1080P 高清] BV1xx411c7mD.mp4.part 写不进去',
+    );
+    final text = log.report(header: '头');
+    expect(text, contains('跳回（外放）：88 90 ms，现在估计 89'));
+    expect(text, isNot(contains('999')));
+    expect(text, contains('校准第 13 行'));
+    expect(text, contains('校准第 2 行'));
+    expect(text, isNot(contains('校准第 1 行')));
+    for (final bad in ['副歌', '小明', '1080P', 'BV1']) {
+      expect(text, isNot(contains(bad)), reason: bad);
+    }
+    expect(text, contains('<文件> 写不进去'));
+  });
+
+  testWidgets('连着蓝牙时"系统报的蓝牙延迟"和上次一样就不再写', (tester) async {
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      _native,
+      (call) async => call.method == 'outputLatency' ? 173 : null,
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        _native,
+        null,
+      ),
+    );
+    final log = TestLog.reset();
+    final t = StartLatencyTracker.instance;
+    for (var i = 0; i < 3; i++) {
+      await t.setOutput(AudioOutput.speaker);
+      await t.setOutput('bluetooth:耳机');
+    }
+    await t.setOutput(AudioOutput.speaker);
+    expect(log.lines.where((l) => l.contains('系统报的蓝牙延迟')).length, 1);
+  });
+
   test('跨年不排反：照记下来的顺序取"声音和识别"', () {
     var now = DateTime(2026, 12, 31, 23, 59, 58);
     final log = TestLog.reset(now: () => now);
@@ -409,6 +495,19 @@ void main() {
     for (var i = 3; i <= 5; i++) {
       expect(text, contains('启动 0.4.1-test.$i'));
     }
+  });
+
+  testWidgets('首页（没有打开视频）最下面也有版本号和"复制测试记录"', (tester) async {
+    final p = await pumpPlayer(tester, withVideo: false);
+    await p.settle();
+    await tester.scrollUntilVisible(
+      find.byType(TestRecordRow),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.byType(TestRecordRow), findsOneWidget);
+    expect(find.text('复制测试记录'), findsOneWidget);
+    await p.advance(const Duration(seconds: 2));
   });
 
   group('UT-08 / AC-7 360×640、字放大 1.3 倍、四套皮肤', () {

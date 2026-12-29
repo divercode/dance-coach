@@ -47,6 +47,7 @@ dependencies:
   # BUG-11：录像写进 App 自己的目录（继承它，补上 videoOutputPath），不放缓存。
   camera_android_camerax: ^0.7.6
   camera_platform_interface: ^2.15.1
+  async: ^2.13.1
 
 dev_dependencies:
   flutter_test:

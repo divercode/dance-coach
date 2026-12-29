@@ -10,6 +10,7 @@ import 'package:dance_coach/beat/start_latency.dart';
 import 'package:dance_coach/compare/record_page.dart';
 import 'package:dance_coach/models.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'support/fake_media.dart';
@@ -420,6 +421,38 @@ void main() {
         await finishUp(tester);
       });
     }
+  });
+
+  // 产品经理验收 259ea48 必须改的第 3 条：411 宽时标题被截成"录制…"，"录制中"也没靠右。
+  testWidgets('录制时标题不被截，"录制中"靠右', (tester) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(411, 914);
+    addTearDown(tester.view.reset);
+    installFakes(tester);
+    seedRecordLatency(120);
+    await tester.pumpWidget(page());
+    await tapStart(tester);
+    await pumpUntil(tester, () => find.text('提前结束').evaluate().isNotEmpty);
+    await tester.pump(ms(200));
+    final title = tester.renderObject<RenderParagraph>(find.text('录制对比'));
+    expect(title.didExceedMaxLines, isFalse, reason: '标题没被省略');
+    final badge = tester.getRect(find.byKey(const ValueKey('record-badge')));
+    expect(badge.right, greaterThan(411 - 12 - 2), reason: '"录制中"靠右');
+    await finishUp(tester);
+  });
+
+  testWidgets('走位时原视频已经报错：走位完了不数拍，当场重新打开', (tester) async {
+    final f = installFakes(tester, walkInSec: 5);
+    seedRecordLatency(120);
+    await tester.pumpWidget(page());
+    await tapStart(tester);
+    await tester.pump(sec(1));
+    f.video.failSource();
+    await pumpUntil(tester, () => shows('原视频刚才停掉了'));
+    expect(fakeTicks, isEmpty, reason: '没有白数一遍拍子');
+    await waitReady(tester);
+    await finishUp(tester);
   });
 
   testWidgets('第 6 条：取消以后 0.5 秒内点"走位"不算数，过了再点才改', (tester) async {

@@ -1,4 +1,7 @@
+import 'dart:async';
 import 'dart:io';
+
+import 'package:async/async.dart';
 
 import 'package:camera_android_camerax/camera_android_camerax.dart';
 import 'package:camera_platform_interface/camera_platform_interface.dart';
@@ -88,15 +91,31 @@ class RecordingCameraX extends AndroidCameraCameraX {
   RecordingCameraX();
 
   @override
-  Future<void> startVideoCapturing(VideoCaptureOptions options) =>
-      super.startVideoCapturing(
-        VideoCaptureOptions(
-          options.cameraId,
-          streamCallback: options.streamCallback,
-          streamOptions: options.streamOptions,
-          enablePersistentRecording: options.enablePersistentRecording,
-          videoOutputPath:
-              options.videoOutputPath ?? RecordFiles.nextRecordingPath,
-        ),
+  Future<void> startVideoCapturing(VideoCaptureOptions options) {
+    // 先掐断上一条还在等结束信号（Finalize）的停录，再开始新的一条（产品经理验收 259ea48）：
+    // 插件等结束信号的循环每次都重新读这个字段，下一条开始时换了新队列、旧的 `cancel()` 又要等
+    // 到事件才结束，于是一条永远等不到结束信号的停录会跟到新队列上，抢走下一条的 Finalize，
+    // 之后每一条都"保存录像超时"，录好的还被当成晚到的删掉。`immediate: true` 让旧的那次
+    // 马上报错结束。
+    // ignore: invalid_use_of_visible_for_testing_member
+    if (recording == null) {
+      // ignore: invalid_use_of_visible_for_testing_member
+      final old = videoRecordingEventStreamQueue;
+      // ignore: invalid_use_of_visible_for_testing_member
+      videoRecordingEventStreamQueue = StreamQueue(
+        AndroidCameraCameraX.videoRecordingEventStreamController.stream,
       );
+      unawaited(old.cancel(immediate: true));
+    }
+    return super.startVideoCapturing(
+      VideoCaptureOptions(
+        options.cameraId,
+        streamCallback: options.streamCallback,
+        streamOptions: options.streamOptions,
+        enablePersistentRecording: options.enablePersistentRecording,
+        videoOutputPath:
+            options.videoOutputPath ?? RecordFiles.nextRecordingPath,
+      ),
+    );
+  }
 }

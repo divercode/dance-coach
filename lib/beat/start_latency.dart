@@ -404,6 +404,9 @@ class StartLatencyTracker extends ChangeNotifier {
     } catch (_) {}
   }
 
+  /// 测试记录里上次写的"系统报的蓝牙延迟"（OPT-13）。
+  String? _loggedSystemLatency;
+
   /// 输出方式变了（原生端插拔耳机、连上蓝牙时也会推过来，OPT-07 3.2）。[raw] 是输出键，
   /// 或原生端给的设备列表（OPT-08 2.3，用 [parseOutput] 判断）。
   /// 在蓝牙上时顺便问一下系统报的输出延迟（OPT-08 2.5 的顺序）。
@@ -428,10 +431,12 @@ class StartLatencyTracker extends ChangeNotifier {
         final r = await _ch.invokeMethod<Object?>('outputLatency');
         v = pickSystemLatency(r);
         debugPrint('system output latency $r -> ${v ?? '默认'}');
-        TestLog.instance.add(
-          TestLog.sound,
-          '系统报的蓝牙延迟 ${v == null ? '没有' : '${v}ms'}',
-        );
+        // 和上次写的一样就不写（每次开始、暂停都会问一次，产品经理验收 259ea48）。
+        final line = '系统报的蓝牙延迟 ${v == null ? '没有' : '${v}ms'}';
+        if (line != _loggedSystemLatency) {
+          _loggedSystemLatency = line;
+          TestLog.instance.add(TestLog.sound, line);
+        }
       } catch (_) {}
       if (v != _bluetoothDefaultMs) {
         _bluetoothDefaultMs = v;

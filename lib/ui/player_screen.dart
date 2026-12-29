@@ -2904,6 +2904,10 @@ class _PlayerScreenState extends State<PlayerScreen>
               ),
               const SizedBox(height: 10),
               const SkinPicker(),
+              // 打不开视频、第一次下载就失败时，"练习设置"够不着：首页最下面也放版本号和
+              // "复制测试记录"（OPT-13，产品经理验收 259ea48）。
+              const SizedBox(height: 32),
+              TestRecordRow(testInfo: _testInfo),
             ],
           ),
         ),

@@ -101,9 +101,11 @@ class _BiliDownloadPageState extends State<BiliDownloadPage> {
   }
 
   void _setError(String? e) {
+    // 已经离开了（解析时按了返回）：不记，那是连接被掐断的假错（产品经理验收 259ea48）。
+    if (!mounted) return;
     // 测试记录里链接、路径会洗掉（OPT-13）；只记出错的那句，不记输入的分享文字。
     if (e != null) TestLog.instance.add(TestLog.error, 'B 站：$e');
-    if (mounted) setState(() => _error = e);
+    setState(() => _error = e);
   }
 
   Future<void> _parse() async {

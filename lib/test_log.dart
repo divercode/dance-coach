@@ -127,9 +127,49 @@ class TestLog with WidgetsBindingObserver {
     add(TestLog.error, '$where：$first${frames.isEmpty ? '' : ' @ $frames'}');
   }
 
+  /// 每种自己的上限（产品经理验收 259ea48：原来满了不分种类丢最旧的，正常循环练十几分钟，
+  /// 每跳回一次记的"起播"就把录制、校准、出错、启动全挤掉了）。起播按"哪种 + 哪种输出"分开算。
+  static const Map<String, int> caps = {
+    latency: 15,
+    take: 40,
+    error: 40,
+    calibrate: 20,
+    launch: 20,
+    sound: 30,
+    detect: 30,
+  };
+
+  /// 这一行算哪一组（[caps] 的种类；起播再加上哪种、哪种输出）。
+  static String groupOf(String line) {
+    final parts = line.split(' ');
+    if (parts.length < 3) return '';
+    final kind = parts[2];
+    if (kind != latency) return kind;
+    final mark = _kinds.keys.firstWhere(line.contains, orElse: () => '');
+    final out = RegExp(r'output=(\S+)').firstMatch(line)?.group(1) ?? '';
+    return '$kind|$mark|$out';
+  }
+
   void _push(String line) {
     _lines.add(line);
     _bytes += _size(line);
+    final group = groupOf(line);
+    final cap = caps[group.split('|').first];
+    if (cap != null) {
+      var count = 0;
+      for (final l in _lines) {
+        if (groupOf(l) == group) count++;
+      }
+      // 这一组超了：丢这一组最旧的。
+      for (var i = 0; count > cap && i < _lines.length;) {
+        if (groupOf(_lines[i]) == group) {
+          _bytes -= _size(_lines.removeAt(i));
+          count--;
+        } else {
+          i++;
+        }
+      }
+    }
     while (_bytes > maxBytes && _lines.length > 1) {
       _bytes -= _size(_lines.removeAt(0));
     }
@@ -184,7 +224,8 @@ class TestLog with WidgetsBindingObserver {
     final logs = <String, List<String>>{
       '启动（最近 3 次）': recent(launch, 3),
       '录制（最近 20 条）': recent(take, 20),
-      '校准（最近 5 次）': recent(calibrate, 5),
+      // 一次校准加"用这个值"占两行，取最近 12 行（约 5 次）。
+      '校准（最近 5 次）': recent(calibrate, 12),
       '出错（最近 20 条）': recent(error, 20),
       // 照记下来的顺序取，不排序（时间没写年份，跨年会排反）。
       '声音和识别': _last(
@@ -247,7 +288,23 @@ class TestLog with WidgetsBindingObserver {
 
   /// 起播每种、每种输出一行：`跳回（外放）：88 90 87* 91 ms，现在估计 89`（最近 10 次）。
   List<String> latencySummary() {
-    final all = recent(latency, 100000);
+    // 只汇总最近一次"换了版本"的启动之后的（不把上一个包、前几天的数混在一起）。
+    var from = 0;
+    String? lastVersion;
+    for (var i = 0; i < _lines.length; i++) {
+      final l = _lines[i];
+      if (!l.contains(' $launch ')) continue;
+      final v = l.substring(l.indexOf(' $launch ') + launch.length + 2);
+      if (v != lastVersion) {
+        from = i;
+        lastVersion = v;
+      }
+    }
+    final mark = ' $latency ';
+    final all = [
+      for (final l in _lines.skip(from))
+        if (l.contains(mark)) l,
+    ];
     final out = <String>[];
     for (final MapEntry(key: mark, value: name) in _kinds.entries) {
       final byOutput = <String, List<String>>{};
@@ -284,7 +341,7 @@ class TestLog with WidgetsBindingObserver {
   /// 和标点都算进去）、链接、BV 号、av 号。`package:dance_coach/...:行号` 这种调用栈不动。
   static String sanitize(String s) => s
       .replaceAll(
-        RegExp('$_roots[^\\n]*?\\.$_exts(?![0-9A-Za-z])', caseSensitive: false),
+        RegExp('$_roots[^\\n]*\\.$_exts(?![0-9A-Za-z])', caseSensitive: false),
         '<文件>',
       )
       .replaceAll(RegExp('$_roots[^\\n]*'), '<文件>')
