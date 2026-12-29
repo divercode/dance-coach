@@ -1914,10 +1914,7 @@ class _RecordPageState extends State<RecordPage>
     } on TimeoutException {
       _recordingStarted = false;
       _logTake('save-timeout');
-      _failAndRelease(
-        '保存录像超时了，这条没能保存。请点"重试"重新准备。',
-        deletePath: _takePath,
-      );
+      _failAndRelease('保存录像超时了，这条没能保存。请点"重试"重新准备。', deletePath: _takePath);
     } catch (e) {
       // 停录报错：和超时一样放掉摄像头、写中文、给"重试"，英文只进日志（第四批验收）。
       _recordingStarted = false;
@@ -1985,84 +1982,88 @@ class _RecordPageState extends State<RecordPage>
           _reserve();
         }
       },
-      child: Scaffold(
-        backgroundColor: Colors.black,
-        body: SafeArea(
-          child: Stack(
-            children: [
-              if (ready)
-                Column(
-                  children: [
-                    // 走位、正在打开录像、数拍时，数字和按钮都放在上半屏原视频这边，
-                    // 预览上什么都不压、也不变暗（2.3、AC-3）。
-                    Expanded(
-                      child: Stack(
-                        children: [
-                          Positioned.fill(child: _sourceView(video)),
-                          if (_counting) Positioned.fill(child: _countPanel()),
-                          if (_stage == _Stage.ready)
-                            Positioned.fill(
-                              child: IgnorePointer(
-                                ignoring: _optionsBlocked,
-                                child: _readyOptions(),
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Expanded(child: _cameraView(camera)),
-                  ],
-                ),
-              if (_stage == _Stage.preparing)
-                Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: darkNavBarStyle, // 黑底，底部三个键用浅色（OPT-14 2.3）
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: SafeArea(
+            child: Stack(
+              children: [
+                if (ready)
+                  Column(
                     children: [
-                      const CircularProgressIndicator(),
-                      if (_reopening ?? _waitingOldText case final text?)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 16),
-                          child: Text(
-                            text,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 18,
-                            ),
-                          ),
+                      // 走位、正在打开录像、数拍时，数字和按钮都放在上半屏原视频这边，
+                      // 预览上什么都不压、也不变暗（2.3、AC-3）。
+                      Expanded(
+                        child: Stack(
+                          children: [
+                            Positioned.fill(child: _sourceView(video)),
+                            if (_counting)
+                              Positioned.fill(child: _countPanel()),
+                            if (_stage == _Stage.ready)
+                              Positioned.fill(
+                                child: IgnorePointer(
+                                  ignoring: _optionsBlocked,
+                                  child: _readyOptions(),
+                                ),
+                              ),
+                          ],
                         ),
+                      ),
+                      const SizedBox(height: 2),
+                      Expanded(child: _cameraView(camera)),
                     ],
                   ),
-                ),
-              if (_stage == _Stage.failed) _failedView(),
-              // 标题栏底下垫一层渐变的暗色：竖屏、很亮的原视频上白字也看得清（第四批验收）。
-              const Positioned(
-                top: 0,
-                left: 0,
-                right: 0,
-                height: 64,
-                child: IgnorePointer(
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        begin: Alignment.topCenter,
-                        end: Alignment.bottomCenter,
-                        // 先保持 60% 到标题字的下沿再变淡：纯白视频上白字也有 5.7 : 1（OPT-14）。
-                        colors: [
-                          Color(0x99000000),
-                          Color(0x99000000),
-                          Color(0x00000000),
-                        ],
-                        stops: [0, 0.6, 1],
+                if (_stage == _Stage.preparing)
+                  Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        const CircularProgressIndicator(),
+                        if (_reopening ?? _waitingOldText case final text?)
+                          Padding(
+                            padding: const EdgeInsets.only(top: 16),
+                            child: Text(
+                              text,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: 18,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                if (_stage == _Stage.failed) _failedView(),
+                // 标题栏底下垫一层渐变的暗色：竖屏、很亮的原视频上白字也看得清（第四批验收）。
+                const Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: 64,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          // 先保持 60% 到标题字的下沿再变淡：纯白视频上白字也有 5.7 : 1（OPT-14）。
+                          colors: [
+                            Color(0x99000000),
+                            Color(0x99000000),
+                            Color(0x00000000),
+                          ],
+                          stops: [0, 0.6, 1],
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
-              _topBar(),
-              if (ready && !_counting) _bottomBar(skin),
-            ],
+                _topBar(),
+                if (ready && !_counting) _bottomBar(skin),
+              ],
+            ),
           ),
         ),
       ),

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:video_player/video_player.dart';
 
@@ -8,6 +9,7 @@ import '../beat/start_latency.dart';
 import '../models.dart';
 import '../native_bridge.dart';
 import '../skin/skin.dart';
+import '../skin/skin_widgets.dart';
 import '../store.dart';
 import '../test_log.dart';
 import 'compare_math.dart';
@@ -630,39 +632,42 @@ class _ComparePageState extends State<ComparePage> {
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) _leave();
       },
-      child: Scaffold(
-        appBar: AppBar(title: const Text('对比')),
-        body: Column(
-          children: [
-            // 这一条为什么短：一直写着，直到离开（OPT-10 2.4），不用只闪几秒的提示条。
-            if (widget.notice case final n?) _noticeBanner(n),
-            Expanded(
-              child: _error != null
-                  ? _failedView(_error!)
-                  : LayoutBuilder(
-                      builder: (context, box) => Column(
-                        children: [
-                          Expanded(
-                            child: player == null
-                                ? _firstComposeView()
-                                : _videoView(player),
-                          ),
-                          // 字号很大、小屏又有横条时控件区放不下："保存到相册"会整个跑到屏幕
-                          // 外面（OPT-10 第四批验收）。最多占六成，放不下就能滚动。
-                          if (player != null)
-                            ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxHeight: box.maxHeight * 0.6,
-                              ),
-                              child: SingleChildScrollView(
-                                child: _controls(player),
-                              ),
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: darkNavBarStyle, // 底部三个键用浅色（OPT-14 2.3）
+        child: Scaffold(
+          appBar: AppBar(title: const Text('对比')),
+          body: Column(
+            children: [
+              // 这一条为什么短：一直写着，直到离开（OPT-10 2.4），不用只闪几秒的提示条。
+              if (widget.notice case final n?) _noticeBanner(n),
+              Expanded(
+                child: _error != null
+                    ? _failedView(_error!)
+                    : LayoutBuilder(
+                        builder: (context, box) => Column(
+                          children: [
+                            Expanded(
+                              child: player == null
+                                  ? _firstComposeView()
+                                  : _videoView(player),
                             ),
-                        ],
+                            // 字号很大、小屏又有横条时控件区放不下："保存到相册"会整个跑到屏幕
+                            // 外面（OPT-10 第四批验收）。最多占六成，放不下就能滚动。
+                            if (player != null)
+                              ConstrainedBox(
+                                constraints: BoxConstraints(
+                                  maxHeight: box.maxHeight * 0.6,
+                                ),
+                                child: SingleChildScrollView(
+                                  child: _controls(player),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
-                    ),
-            ),
-          ],
+              ),
+            ],
+          ),
         ),
       ),
     );

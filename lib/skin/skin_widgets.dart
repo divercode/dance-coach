@@ -2,6 +2,7 @@
 
 import 'dart:math' as math;
 
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'skin.dart';
@@ -273,52 +274,77 @@ class CountdownOverlay extends StatelessWidget {
   }
 
   Widget _stage(Skin skin) {
+    // 浅色画面上也看得清（OPT-14 2.1）：数字和小字后面先垫一层够深的底（中间深、四个角淡，
+    // 人还看得出原画面），字的一圈描深色的边，粉色的光单独画在最底下（不跟着渐变染色，也不会
+    // 被方框切出斜的边）。渐变、霓虹、斜体都保留。
+    final ink = skin.background;
+    TextStyle numberStyle([Paint? foreground]) => TextStyle(
+      fontFamily: skin.displayFont,
+      fontFamilyFallback: skin.displayFallback,
+      fontSize: 190,
+      height: 1.0,
+      foreground: foreground,
+    );
+    TextStyle captionStyle([Paint? foreground]) => TextStyle(
+      fontFamily: skin.displayFont,
+      fontFamilyFallback: skin.displayFallback,
+      fontSize: 30,
+      letterSpacing: 4,
+      color: foreground == null ? skin.secondary : null,
+      foreground: foreground,
+    );
+    Paint outline(double width) => Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = width
+      ..strokeJoin = StrokeJoin.round
+      ..color = ink;
+    Paint glow(Color color, double blur) => Paint()
+      ..color = color.withValues(alpha: 0.85)
+      ..maskFilter = MaskFilter.blur(BlurStyle.normal, blur);
     return DecoratedBox(
       decoration: BoxDecoration(
         gradient: RadialGradient(
           colors: [
-            skin.primary.withValues(alpha: 0.35),
-            skin.background.withValues(alpha: 0.85),
+            ink.withValues(alpha: 0.92),
+            ink.withValues(alpha: 0.86),
+            ink.withValues(alpha: 0.5),
           ],
-          radius: 0.8,
+          stops: const [0, 0.55, 1],
+          radius: 0.9,
         ),
       ),
       child: _centered(
         Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Text(
-              caption,
-              style: TextStyle(
-                fontFamily: skin.displayFont,
-                fontFamilyFallback: skin.displayFallback,
-                fontSize: 30,
-                letterSpacing: 4,
-                color: skin.secondary,
-                shadows: [Shadow(color: skin.secondary, blurRadius: 16)],
-              ),
+            Stack(
+              alignment: Alignment.center,
+              children: [
+                _layer(caption, captionStyle(glow(skin.secondary, 12))),
+                _layer(caption, captionStyle(outline(8))),
+                Text(caption, style: captionStyle()),
+              ],
             ),
             Transform(
               alignment: Alignment.center,
               transform: Matrix4.skewX(-0.18),
-              child: ShaderMask(
-                blendMode: BlendMode.srcIn,
-                shaderCallback: (r) => LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [skin.primary, Colors.white, skin.secondary],
-                  stops: const [0.1, 0.5, 0.9],
-                ).createShader(r),
-                child: Text(
-                  number,
-                  style: TextStyle(
-                    fontFamily: skin.displayFont,
-                    fontFamilyFallback: skin.displayFallback,
-                    fontSize: 190,
-                    height: 1.0,
-                    shadows: [Shadow(color: skin.primary, blurRadius: 30)],
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  // 光：只画一圈模糊的粉色，在描边外面。
+                  _layer(number, numberStyle(glow(skin.primary, 26))),
+                  _layer(number, numberStyle(outline(22))),
+                  ShaderMask(
+                    blendMode: BlendMode.srcIn,
+                    shaderCallback: (r) => LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [skin.primary, Colors.white, skin.secondary],
+                      stops: const [0.1, 0.5, 0.9],
+                    ).createShader(r),
+                    child: Text(number, style: numberStyle()),
                   ),
-                ),
+                ],
               ),
             ),
           ],
@@ -326,6 +352,18 @@ class CountdownOverlay extends StatelessWidget {
       ),
     );
   }
+
+  /// 字底下的一层（光、描边）：只是画出来，读屏不念、也不算一段文字。
+  /// 字号跟着系统放大（和上面的 Text 一样大，才对得齐）。
+  static Widget _layer(String text, TextStyle style) => ExcludeSemantics(
+    child: Builder(
+      builder: (context) => RichText(
+        textAlign: TextAlign.center,
+        textScaler: MediaQuery.textScalerOf(context),
+        text: TextSpan(text: text, style: style),
+      ),
+    ),
+  );
 
   Widget _manga(Skin skin) {
     return ColoredBox(
@@ -402,7 +440,8 @@ class CountdownOverlay extends StatelessWidget {
                   fontFamily: skin.displayFont,
                   fontFamilyFallback: skin.displayFallback,
                   fontSize: 22,
-                  color: skin.primary,
+                  // 白底上原来的粉只有 2.6 : 1，换深一点的玫红（OPT-14 2.1）。
+                  color: _candyDeep,
                 ),
               ),
             ),
@@ -483,6 +522,10 @@ class _BurstPainter extends CustomPainter {
 }
 
 /// 糖果风倒计时：粉色圆 + 白圈 + 周围小星星。
+/// 软萌糖果大数字用的深一点的粉、紫（OPT-14 2.1：白字在上面要看得清）。
+const Color _candyDeep = Color(0xFFC2387A);
+const Color _candyDeepPurple = Color(0xFF7B5CE0);
+
 class _CandyRingPainter extends CustomPainter {
   _CandyRingPainter(this.skin);
   final Skin skin;
@@ -502,10 +545,11 @@ class _CandyRingPainter extends CustomPainter {
       c,
       r,
       Paint()
-        ..shader = LinearGradient(
+        // 粉、紫加深一点，白色数字到处都有 4.5 : 1 以上（原来最浅的地方 2.7 : 1，OPT-14 2.1）。
+        ..shader = const LinearGradient(
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
-          colors: [skin.primary, skin.secondary],
+          colors: [_candyDeep, _candyDeepPurple],
         ).createShader(Rect.fromCircle(center: c, radius: r)),
     );
     canvas.drawCircle(
@@ -1100,3 +1144,26 @@ class _FixedSkin extends SkinController {
   static _FixedSkin of(Skin skin) =>
       _cache.putIfAbsent(skin.id, () => _FixedSkin(skin));
 }
+
+/// 底部导航栏跟着皮肤走（OPT-14 2.3）：深色皮肤深底浅图标，浅色皮肤（漫画、糖果）浅底深图标。
+/// 不要系统自己垫的那条灰色（Android 15 起三键导航时按窗口底色垫一层半透明的条，图标却按深色
+/// 界面画成白的，浅色系统主题下几乎看不见）。Android 14 及以下照旧由系统画。
+SystemUiOverlayStyle navBarStyle(Skin skin) {
+  final dark = skin.brightness == Brightness.dark;
+  return SystemUiOverlayStyle(
+    systemNavigationBarColor: skin.background,
+    systemNavigationBarDividerColor: Colors.transparent,
+    systemNavigationBarIconBrightness: dark
+        ? Brightness.light
+        : Brightness.dark,
+    systemNavigationBarContrastEnforced: false,
+  );
+}
+
+/// 录制页、对比页、全屏：黑底浅图标。
+const SystemUiOverlayStyle darkNavBarStyle = SystemUiOverlayStyle(
+  systemNavigationBarColor: Colors.black,
+  systemNavigationBarDividerColor: Colors.transparent,
+  systemNavigationBarIconBrightness: Brightness.light,
+  systemNavigationBarContrastEnforced: false,
+);

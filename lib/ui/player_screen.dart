@@ -2804,11 +2804,15 @@ class _PlayerScreenState extends State<PlayerScreen>
         onPopInvokedWithResult: (didPop, _) {
           if (!didPop) _exitFullscreen();
         },
-        child: Scaffold(
-          backgroundColor: Colors.black,
-          body: ListenableBuilder(
-            listenable: Listenable.merge([engine, _beat]),
-            builder: (context, _) => _fullscreenView(engine, controller),
+        // 全屏是黑底：底部三个键（划出来的时候）用浅色（OPT-14 2.3）。
+        child: AnnotatedRegion<SystemUiOverlayStyle>(
+          value: darkNavBarStyle,
+          child: Scaffold(
+            backgroundColor: Colors.black,
+            body: ListenableBuilder(
+              listenable: Listenable.merge([engine, _beat]),
+              builder: (context, _) => _fullscreenView(engine, controller),
+            ),
           ),
         ),
       );
@@ -3553,28 +3557,87 @@ class _PlayerScreenState extends State<PlayerScreen>
             ),
           )
         else
+          // 四个档位平分剩下的宽度，都看得见、点得到，不用滑（OPT-14 2.4：原来大多数手机上
+          // "1.0"在屏幕外面）。选中的用底色区分，不画勾，选哪个别的都不挪；放不下时字缩小。
           Expanded(
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              child: Row(
-                children: [
-                  for (final preset in const [0.5, 0.75, 0.9, 1.0])
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: ChoiceChip(
-                        label: Text(
-                          preset.toStringAsFixed(preset == 1.0 ? 1 : 2),
-                        ),
-                        selected: (speed - preset).abs() < 0.001,
-                        onSelected: (_) => engine.setSpeed(preset),
-                        visualDensity: VisualDensity.compact,
-                      ),
+            child: Row(
+              children: [
+                for (final (preset, label) in const [
+                  (0.5, '0.5'),
+                  (0.75, '0.75'),
+                  (0.9, '0.9'),
+                  (1.0, '1.0'),
+                ])
+                  Expanded(
+                    child: _speedPreset(
+                      engine,
+                      label,
+                      preset,
+                      selected: (speed - preset).abs() < 0.001,
                     ),
-                ],
-              ),
+                  ),
+              ],
             ),
           ),
       ],
+    );
+  }
+
+  /// 一个速度档位：能点的高度 48（和原来的 ChoiceChip 一样），看得见的一块 36 高。
+  Widget _speedPreset(
+    PracticeEngine engine,
+    String label,
+    double preset, {
+    required bool selected,
+  }) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return Semantics(
+      key: ValueKey('speed-$label'),
+      button: true,
+      selected: selected,
+      label: '$label倍速',
+      excludeSemantics: true,
+      child: Padding(
+        padding: const EdgeInsets.only(left: 4),
+        child: InkWell(
+          onTap: () => engine.setSpeed(preset),
+          borderRadius: BorderRadius.circular(10),
+          child: SizedBox(
+            height: 48,
+            child: Center(
+              child: Container(
+                height: 36,
+                width: double.infinity,
+                alignment: Alignment.center,
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                decoration: BoxDecoration(
+                  color: selected
+                      ? scheme.primaryContainer
+                      : scheme.surfaceContainerHighest,
+                  borderRadius: BorderRadius.circular(10),
+                  border: Border.all(
+                    color: selected ? scheme.primary : scheme.outlineVariant,
+                  ),
+                ),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    label,
+                    maxLines: 1,
+                    style: theme.textTheme.labelLarge?.copyWith(
+                      fontWeight: selected ? FontWeight.w800 : FontWeight.w500,
+                      color: selected
+                          ? scheme.onPrimaryContainer
+                          : scheme.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 

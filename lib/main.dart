@@ -9,6 +9,7 @@ import 'package:material_ui/material_ui.dart';
 import 'compare/record_files.dart';
 import 'native_bridge.dart';
 import 'skin/skin.dart';
+import 'skin/skin_widgets.dart';
 import 'test_log.dart';
 import 'ui/player_screen.dart';
 
@@ -66,6 +67,11 @@ class DanceCoachApp extends StatelessWidget {
           title: '舞蹈跟练',
           debugShowCheckedModeBanner: false,
           theme: skin.toTheme(),
+          // 底部导航栏跟着皮肤走（OPT-14 2.3）；录制页、对比页自己再盖一层黑的。
+          builder: (context, child) => AnnotatedRegion<SystemUiOverlayStyle>(
+            value: navBarStyle(skin),
+            child: child!,
+          ),
           home: const PlayerScreen(),
         ),
       ),

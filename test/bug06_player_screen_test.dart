@@ -599,13 +599,14 @@ void main() {
         ),
       );
       expect(find.text('渐进加速中 1.0×→0.75×，每 3 遍减 0.05×'), findsOneWidget);
-      expect(find.byType(ChoiceChip), findsNothing);
+      // 档位是 OPT-14 改成的四个平分的方块（不再是 ChoiceChip）。
+      expect(find.byKey(const ValueKey('speed-1.0')), findsNothing);
       await p.engine.updateConfig(
         p.engine.config.copyWith(trainerEnabled: false),
       );
       await tester.pump();
       expect(find.textContaining('渐进加速中'), findsNothing);
-      expect(find.byType(ChoiceChip), findsWidgets);
+      expect(find.byKey(const ValueKey('speed-1.0')), findsOneWidget);
     });
 
     testWidgets('全屏时点慢一点、快一点：速度不变，提示原因', (tester) async {
