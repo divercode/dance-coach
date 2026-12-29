@@ -1267,9 +1267,15 @@ class _PlayerScreenState extends State<PlayerScreen>
       engine.latencySettled = (k) =>
           _latency.settled(k, a: engine.nextStartPoint);
       engine.onStartLatency = (k, d) =>
-          _latency.record(k, d, a: engine.measuredStart);
+          _latency.record(
+            k,
+            d,
+            a: engine.measuredStart,
+            speed: engine.currentSpeed,
+          );
       // 停着跳到一段起点用了多久，当这一段第一次跳回的估计（BUG-08 2.4）。
-      engine.onSeekProbe = (d, a) => _latency.recordProbe(d, a: a);
+      engine.onSeekProbe = (d, a) =>
+          _latency.recordProbe(d, a: a, speed: engine.currentSpeed);
       engine.needSeekProbe = _latency.needsSeekProbe;
       if (saved != null) {
         await engine.restore(

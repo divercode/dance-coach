@@ -510,7 +510,7 @@ class StartLatencyTracker extends ChangeNotifier {
   }
 
   /// 记一次"停着跳到这一段起点、到跳好"用的时间（BUG-08 2.4），写一行日志。没有视频时不记。
-  void recordProbe(Duration took, {required Duration a}) {
+  void recordProbe(Duration took, {required Duration a, double? speed}) {
     final seg = _segment(a);
     if (seg == null) return;
     final ms = (took.inMicroseconds / 1000).round();
@@ -521,7 +521,8 @@ class StartLatencyTracker extends ChangeNotifier {
     );
     TestLog.instance.add(
       TestLog.latency,
-      '练习 probe seek-ready=${ms}ms output=${AudioOutput.kindOf(_output)}'
+      '练习 probe${speed == null ? '' : ' speed=${speed.toStringAsFixed(2)}'}'
+      ' seek-ready=${ms}ms output=${AudioOutput.kindOf(_output)}'
       '${ok ? '' : ' (不计入)'}',
     );
     save?.call(_model);
@@ -531,7 +532,9 @@ class StartLatencyTracker extends ChangeNotifier {
   /// 记一次实测，写一行日志：`start latency kind=… measured=…ms estimate=…ms`。
   /// estimate 是这次起播用的估计值，next 是记上这次之后的估计值；跳回还写上属于哪一段
   /// （BUG-03 AC-7，真机上收集分布用）。
-  void record(StartKind kind, Duration measured, {Duration? a}) {
+  /// [speed]：当时的速度，只写进测试记录（OPT-13：跳回的延迟 1× 和 0.55× 差得多，要看真机的
+  /// 数字再决定分不分开记，先只记）。
+  void record(StartKind kind, Duration measured, {Duration? a, double? speed}) {
     final seg = kind == StartKind.seek ? _segment(a) : null;
     int est() => _model.estimateMs(_output, kind, video: _video, segment: seg);
     final used = est();
@@ -550,7 +553,9 @@ class StartLatencyTracker extends ChangeNotifier {
     );
     TestLog.instance.add(
       TestLog.latency,
-      '练习 kind=${kind.name} measured=${ms}ms estimate=${used}ms '
+      '练习 kind=${kind.name}'
+      '${speed == null ? '' : ' speed=${speed.toStringAsFixed(2)}'}'
+      ' measured=${ms}ms estimate=${used}ms '
       'next=${est()}ms output=${AudioOutput.kindOf(_output)}'
       '${ok ? '' : ' (不计入)'}',
     );

@@ -548,6 +548,18 @@ void main() {
     expect(lines.last, contains('3040ms'));
   });
 
+  test('起播那几行写上当时的速度（BUG-12 顺带）', () {
+    final log = TestLog.reset();
+    StartLatencyTracker.instance.record(
+      StartKind.seek,
+      const Duration(milliseconds: 125),
+      speed: 0.55,
+    );
+    final line = log.recent(TestLog.latency, 1).single;
+    expect(line, contains('kind=seek speed=0.55 measured=125ms'));
+    expect(log.latencySummary().join(), contains('125'));
+  });
+
   test('跨年不排反：照记下来的顺序取"声音和识别"', () {
     var now = DateTime(2026, 12, 31, 23, 59, 58);
     final log = TestLog.reset(now: () => now);
