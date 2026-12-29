@@ -378,8 +378,11 @@ void main() {
         final t0 = await tapStart(tester);
         await pumpTo(tester, t0, ms(at));
         await tester.tap(find.byTooltip('返回'));
-        await tester.pump(sec(12));
+        // 退场动画、停录、释放都做完（一下走 12 秒的话，释放链后面的几步排不上）。
+        await tester.pump(sec(1));
         expect(find.text('进入'), findsOneWidget);
+        await pumpUntil(tester, () => !f.camera.recording);
+        await tester.pump(sec(1));
         await expectClean(f);
         expect(fakeTicks, isEmpty);
         await finishUp(tester);

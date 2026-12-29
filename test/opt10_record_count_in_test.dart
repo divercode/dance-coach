@@ -920,7 +920,7 @@ void main() {
       seedRecordLatency(120);
       await tester.pumpWidget(page(config: beats4.copyWith(leadInSeconds: 2)));
       await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
-      expect(find.textContaining('倒计时后从 0:08'), findsOneWidget);
+      expect(find.textContaining('数完拍从 0:08'), findsOneWidget);
       await finishUp(tester);
     });
 
