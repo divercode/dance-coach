@@ -43,7 +43,8 @@ class PendingDetectSlot {
 
   /// 引擎状态变了时调用，取出现在可以应用的结果；不能用时返回 null：
   /// - 结果不是当前视频 [videoKey] 的：丢掉（U2，不能存成别的视频的网格）；
-  /// - 还在练挂起时的那一遍（[practicing] 且第 [loop] 遍没变）：继续挂着。
+  /// - 还在练挂起时的那一遍（[practicing] 且第 [loop] 遍没变）：继续挂着。播放中重新设了点、
+  ///   遍数记成 0 的（OPT-11 2.1 第 5 条）也还在这一遍，等回到起点算第 1 遍时再用。
   PendingDetect? take({
     required String? videoKey,
     required bool practicing,
@@ -55,7 +56,7 @@ class PendingDetectSlot {
       _held = null;
       return null;
     }
-    if (practicing && loop == p.loop) return null;
+    if (practicing && (loop == p.loop || loop == 0)) return null;
     _held = null;
     return p;
   }
