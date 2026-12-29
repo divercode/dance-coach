@@ -765,19 +765,12 @@ class _PlayerScreenState extends State<PlayerScreen>
       _toast(kNoMoreRoomText);
       return;
     }
-    _jump(() => engine.seek(target), practicing: _willPractice, from: target);
-    if (engine.phase != PracticePhase.playing) return;
-    // 跳过去的第一拍马上就到，等视频走起来再排就晚了。
-    _metro.prime(
-      grid: _beat.grid,
-      settings: _beat.settings,
+    // 播放中：引擎先停、跳好，再像点播放一样排第一拍、接着放（BUG-08 2.2）。以前用跳回 A 点的
+    // 估计直接排第一拍，要去的地方离关键帧远近不同，"一"差 0.1～0.2 秒。
+    _jump(
+      () => engine.moveTo(target),
+      practicing: _willPractice,
       from: target,
-      at: now + engine.jumpLead,
-      speed: engine.currentSpeed,
-      serial: engine.startSerial,
-      now: now,
-      soundLeadMs: _leadMs,
-      until: engine.looping ? engine.loopB : null,
     );
   }
 
@@ -1225,8 +1218,13 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 估计值按要跳去的那一段取（分解练习换步时是下一步），实测记进刚跳到的这一段。
       engine.startLatency = (k) =>
           _latency.estimate(k, a: engine.nextStartPoint);
+      engine.latencySettled = (k) =>
+          _latency.settled(k, a: engine.nextStartPoint);
       engine.onStartLatency = (k, d) =>
-          _latency.record(k, d, a: engine.startPoint);
+          _latency.record(k, d, a: engine.measuredStart);
+      // 停着跳到一段起点用了多久，当这一段第一次跳回的估计（BUG-08 2.4）。
+      engine.onSeekProbe = (d, a) => _latency.recordProbe(d, a: a);
+      engine.needSeekProbe = _latency.needsSeekProbe;
       if (saved != null) {
         await engine.restore(
           a: saved.a,
@@ -1236,6 +1234,9 @@ class _PlayerScreenState extends State<PlayerScreen>
           bpm: saved.beatGrid?.bpm ?? saved.bpm,
           grid: saved.beatGrid,
         );
+      } else if (engine.config.speed != 1) {
+        // 新视频用的默认速度不是 1×：打开时就让它生效，第一次开始不用再跳（BUG-07 2.6）。
+        await engine.setSpeed(engine.config.speed);
       }
       engine.addListener(_onEngineChanged);
       _metro.reset();
@@ -1325,7 +1326,9 @@ class _PlayerScreenState extends State<PlayerScreen>
     _metro.onFrame(
       grid: _beat.grid,
       settings: _beat.settings,
-      position: engine.positionNow,
+      position: engine.beatPosition,
+      notBefore: engine.beatFloor,
+      startSerial: engine.startSerial,
       speed: engine.currentSpeed,
       playing: engine.phase == PracticePhase.playing && engine.positionSettled,
       // 跳转后还没确认走起来：已排好的那一声照常响（OPT-07 3.1）。

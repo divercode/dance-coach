@@ -23,6 +23,22 @@ abstract class PlayerPort {
   Future<void> setSpeed(double speed);
 }
 
+/// 播放器在这次起播时额外跳转过（BUG-07：停着改的速度没来得及生效，开始播时才让它生效）。
+/// 这次量到的起播延迟包含了跳转和解码，不记进估计值。
+abstract interface class StartSeekHint {
+  bool get startSeeked;
+}
+
+/// 播放器能告诉引擎"跳转跳好没有"（BUG-08）：跳转后要从前一个关键帧解码到目标，没跳好时发
+/// 播放命令，视频要等解码完才走，第一拍就对不上。
+abstract interface class SeekAwarePort {
+  /// 上一次跳转以后还没跳好（还在解码）。
+  bool get seekBusy;
+
+  /// 等上一次跳转跳好，最多 [timeout]；返回有没有跳好（没在跳时马上返回 true）。
+  Future<bool> untilSeekDone(Duration timeout);
+}
+
 enum PracticePhase { idle, countdown, playing, paused, resting, finished }
 
 /// 练习状态机：AB 循环、重复次数、休息、倒计时、渐进加速。
@@ -155,6 +171,8 @@ class PracticeEngine extends ChangeNotifier {
   // 播放位置：平台通道查询有开销，平时按速度推算，每隔一会儿或接近终点时再精确查。
   Duration _syncPos = Duration.zero;
   Duration _syncAt = Duration.zero;
+  // 上次精确查询的时刻（[_syncAt] 是推算的起点，BUG-09 2.2 以后不一定是查询的时刻）。
+  Duration _queryAt = Duration.zero;
   bool _needSync = true;
   static const Duration _syncEvery = Duration(milliseconds: 250);
 
@@ -171,10 +189,100 @@ class PracticeEngine extends ChangeNotifier {
 
   /// [at]：发出播放 / 跳转命令的时刻，不传就是现在。
   void _beginSettle(Duration target, {StartKind? kind, Duration? at}) {
+    _commitMeasure(); // 上一次还在看（BUG-09 2.1）：被这一次打断了
+    _anchored = false;
     _settling = true;
     _settleTarget = target;
     _settleSince = at ?? _now;
     _settleKind = kind;
+    _sampleOk = true;
+    // 这次用的估计（BUG-09，产品经理复查第 1 条）：跳回按要跳去的这一段取。之后再查，分解练习
+    // 每步最后一遍时 [nextStartPoint] 已经是下一步了。
+    _settleEst = kind == null
+        ? Duration.zero
+        : kind == StartKind.seek
+        ? _latencyAt(kind, target)
+        : _latency(kind);
+  }
+
+  Duration _settleEst = Duration.zero;
+
+  /// 临时把 [nextStartPoint] 换成 [_latencyPoint]，按那一段取估计。
+  Duration? _latencyPoint;
+  Duration _latencyAt(StartKind kind, Duration a) {
+    final old = _latencyPoint;
+    _latencyPoint = a;
+    try {
+      return _latency(kind);
+    } finally {
+      _latencyPoint = old;
+    }
+  }
+
+  // BUG-09 2.1：确认走起来以后先不记，接着看到 [_measureFor]：离确认 [_measureAfter] 以后每次精确
+  // 查位置都重算一次"用了多久"，记最后一次的。播放器刚走起来的头一会儿报的位置偏前，确认那一刻
+  // 量出来偏小（模拟器上 180～200ms，站稳以后是 230～265ms）。
+  static const Duration _measureAfter = Duration(milliseconds: 200);
+  static const Duration _measureFor = Duration(seconds: 1);
+  StartKind? _measKind;
+  Duration _measCmd = Duration.zero;
+  Duration _measTarget = Duration.zero;
+  Duration _measAt = Duration.zero;
+  Duration _measPoint = Duration.zero;
+  double _measSpeed = 1;
+  Duration? _measLast;
+  Duration _measEst = Duration.zero; // 发命令时用的估计
+  final List<(Duration, Duration)> _measHist = []; // （时刻，量到的）
+  static const Duration _measureGap = Duration(milliseconds: 100);
+  static const Duration _measureEvery = Duration(milliseconds: 100);
+  static const Duration _maxOverEstimate = Duration(milliseconds: 90);
+  Duration? _measNow; // 最近一次量到的（含确认那一刻的）
+  bool _replanOnce = false; // 刚交出样本：排好的跳回再重算一次
+
+  /// 刚交给 [onStartLatency] 的那一次是哪一段的起点（量完时可能已经换了段，BUG-09 2.1）。
+  Duration get measuredStart => _measPoint;
+
+  /// 量完（看满 1 秒，或被跳转、暂停后的下一次起播、改速度打断）：有 0.2 秒以后的值就记最后一次的。
+  void _commitMeasure() {
+    final kind = _measKind;
+    var m = _measLast;
+    final now = _measNow;
+    _measKind = null;
+    _measLast = null;
+    _measNow = null;
+    // 跳回没站稳就被打断，但这次用的估计比"确认那一刻量到的 + 90ms"（[_measCap]）还大：量到的只会
+    // 偏小、偏不了这么多，估计肯定大了，记下来让它改过来。不然段短、估计又大很多时，每圈刚走起来
+    // 就又跳回，一直量不到站稳的，估计永远改不过来（复查 M7、第三版 2.7 第 3 条）。起播不这样做：
+    // 没有样本时一走起来就点暂停，会把起播记成 0。
+    if (m == null &&
+        now != null &&
+        kind == StartKind.seek &&
+        _measEst > _measCap + const Duration(milliseconds: 2)) {
+      m = now;
+    }
+    _anchored = false;
+    if (kind != null && m != null) onStartLatency?.call(kind, m);
+  }
+
+  /// 推算位置、判断估计肯定大了用的上限：确认那一刻量到的 + 90ms（慢放按速度放大）。
+  Duration get _measCap =>
+      _measHist.first.$2 +
+      (_measSpeed < 1 ? _maxOverEstimate * (1 / _measSpeed) : _maxOverEstimate);
+
+  /// 马上要用估计值了：已经有 0.2 秒以后的值就先记下；还没有就接着看（不算打断）。
+  void _commitIfMeasured() {
+    if (_measLast != null) _commitMeasure();
+  }
+
+  /// 这次起播量到的延迟能不能记（BUG-07 2.6：播放器开始播时兜底跳转过就不记）。
+  bool _sampleOk = true;
+
+  /// 发完播放命令以后调用。
+  void _afterPlayCommand() {
+    final p = player;
+    if (p is StartSeekHint && (p as StartSeekHint).startSeeked) {
+      _sampleOk = false;
+    }
   }
 
   // ---------------------------------------------------------------- 起播延迟（OPT-05）
@@ -183,12 +291,37 @@ class PracticeEngine extends ChangeNotifier {
   /// 从停着开始播时提前这么久发播放命令；AB 直接跳回时第一拍往后挪这么久（E2）。
   Duration Function(StartKind kind)? startLatency;
 
+  /// 这种起播（跳回按 [nextStartPoint] 那一段）的估计已经有 3 个以上样本（BUG-09）。不设时当作没有。
+  bool Function(StartKind kind)? latencySettled;
+
   /// 每次起播、AB 直接跳回后量到的起播延迟：确认时刻 − 已走距离 ÷ 速度 − 发命令时刻（E5）。
   void Function(StartKind kind, Duration measured)? onStartLatency;
 
+  /// 停着跳到这一段起点（[a]）、到跳好用了多久（BUG-08 2.4：这一段第一次跳回的估计）。
+  /// 刚打开视频时那一跳不算（播放器还在起步）。
+  void Function(Duration took, Duration a)? onSeekProbe;
+
+  /// 这一段（起点 [a]）还没有跳回的估计（没有真正的跳回样本、也没停着量过）。
+  bool Function(Duration a)? needSeekProbe;
+
+  /// 开始前最多等跳转跳好这么久，还没好就照常开始、这次不记起播延迟（BUG-08 2.1）。
+  static const Duration maxSeekWait = Duration(seconds: 2);
+
   Duration _latency(StartKind kind) {
-    final d = startLatency?.call(kind) ?? Duration.zero;
-    if (d < Duration.zero) return Duration.zero;
+    var d = startLatency?.call(kind) ?? Duration.zero;
+    // 这一次还在看（BUG-09 2.1）：量到的只会偏小，估计比它还小就肯定小了，先用量到的。
+    final m = _measNow;
+    // 这一段已经有 3 个以上样本时只信估计（复查第 7 条，和 [StartLatencyModel] 记样本的离群规则
+    // 一致）：短段里偶尔一次跳回特别慢，不能马上拿它提前下一次跳回。样本不够时（还是默认值、
+    // 别的段的）取大的。
+    if (m != null &&
+        _measKind == kind &&
+        (kind != StartKind.seek || nextStartPoint == _measPoint) &&
+        m > d &&
+        !(latencySettled?.call(kind) ?? false)) {
+      d = m;
+    }
+    if (d < Duration.zero && kind != StartKind.cont) return Duration.zero;
     const max = Duration(milliseconds: StartLatencyModel.maxMs);
     return d > max ? max : d;
   }
@@ -200,14 +333,20 @@ class PracticeEngine extends ChangeNotifier {
   /// 让视频正好在预定时刻真正走起来。倒计时、休息照常走完，到时刻再进入播放。
   Future<void> _maybeLaunch(Duration playAt) async {
     if (_launched) return;
+    _commitIfMeasured();
     final lat = _latency(StartKind.resume);
     if (lat <= Duration.zero || _now < playAt - lat) return;
     _launched = true;
+    final p = player;
+    // 倒计时、休息结束时播放器还没跳好：这次量到的里面有解码时间，不记（BUG-08 2.3）。
+    final busy = p is SeekAwarePort && (p as SeekAwarePort).seekBusy;
     _beginSettle(
       _settling ? _settleTarget : position.value,
       kind: StartKind.resume,
     );
     await player.play();
+    _afterPlayCommand();
+    if (busy) _sampleOk = false;
   }
 
   // 离 B 点这么近时每帧精确查位置。至少比跳回延迟长一点，跳回延迟接近 1 秒时也来得及按时刻
@@ -255,6 +394,8 @@ class PracticeEngine extends ChangeNotifier {
   /// 到 B 点以后要跳去的起点：分解练习换到下一步时是下一步的起点，否则是这一步的。
   /// 跳回延迟按这一段取（BUG-03 2.2）：提前发跳转命令、排第一拍用的都是要跳去的那一段的延迟。
   Duration get nextStartPoint {
+    final at = _latencyPoint;
+    if (at != null) return at;
     final n = _peekLoopEnd();
     return n != null && n.restart ? n.from : startPoint;
   }
@@ -292,8 +433,7 @@ class PracticeEngine extends ChangeNotifier {
   /// "一"当成下一遍的（OPT-07 的回归 Q1）。不设时当作已经响了。
   bool Function(int serial)? firstBeatPending;
 
-  bool get _firstBeatPending =>
-      firstBeatPending?.call(_startSerial) ?? false;
+  bool get _firstBeatPending => firstBeatPending?.call(_startSerial) ?? false;
 
   /// 这一遍到 B 点能不能提前发跳转命令：这一段（真实时间）要比跳回延迟长一点（OPT-08 2.1、J3），
   /// 否则提前的时刻落在 A 点之前。不能时到 B 点再跳，A 点第一拍往后挪跳回延迟（OPT-05 的做法）。
@@ -308,7 +448,7 @@ class PracticeEngine extends ChangeNotifier {
     // 所以发跳转命令的时刻要在第一拍之后，否则跳转晚发、"一"每隔一遍晚几十毫秒（OPT-08 Y1）。
     final g = _grid;
     if (g != null) {
-      final first = g.beatTime(g.beatIndexAt(startPoint).ceil());
+      final first = g.beatTime((g.beatIndexAt(startPoint) - 1e-4).ceil());
       final offset = Duration(
         microseconds: ((first - startPoint).inMicroseconds / _currentSpeed)
             .round(),
@@ -410,7 +550,7 @@ class PracticeEngine extends ChangeNotifier {
         final n = _peekLoopEnd();
         if (n == null || !n.restart || !n.direct) return null;
         final left = Duration(
-          microseconds: ((loopB - positionNow).inMicroseconds / _currentSpeed)
+          microseconds: ((loopB - beatPosition).inMicroseconds / _currentSpeed)
               .round(),
         );
         // 跳转命令提前"跳回延迟"发出，A 点正好在视频本该到 B 点的时刻走起来（OPT-07 3.1），
@@ -462,8 +602,45 @@ class PracticeEngine extends ChangeNotifier {
     }
   }
 
-  Future<void> _serialMove(Future<void> Function() fn) =>
-      _serial(() => _relocate(fn));
+  // ---------------------------------------------------------------- 哪些命令能让正在等的开始作废（BUG-08）
+
+  /// 会决定"放不放、从哪里放"的命令（播放键、⟲、换段、上一步 / 下一步、退 / 进、停止、
+  /// 逐帧、载入段落）一点下去就加一。正在等跳好的开始发现编号变了，就作废、不出声。
+  /// 改速度、改设置、拖时间轴、开关循环、改 A/B 不算：照常开始，再做它们。
+  int _startEpoch = 0;
+
+  /// 正在执行的这个命令点下去时的编号。
+  int _runEpoch = 0;
+
+  /// 正在等跳好：来了会作废它的命令就马上不等了。
+  Completer<void>? _waitCancel;
+
+  /// 有一次开始因为后来点的命令作废了（还停在"播放中"、视频没放）。
+  bool _abortedStart = false;
+
+  Future<void> _serialStart(Future<void> Function() fn) {
+    final mine = ++_startEpoch;
+    final cancel = _waitCancel;
+    _waitCancel = null;
+    if (cancel != null && !cancel.isCompleted) cancel.complete();
+    return _serial(() async {
+      _runEpoch = mine;
+      await fn();
+      // 让前面那次开始作废的命令自己却什么都没做就返回了（例如已经在自由播放时又叫
+      // playFree、已经是第一步还点上一步）：不能停在"播放中"却不放，重新开始那一次
+      // （第一次验收第 10 条）。
+      if (_abortedStart &&
+          !_disposed &&
+          mine == _startEpoch &&
+          _phase == PracticePhase.playing) {
+        await _play(fresh: true);
+        _notify();
+      }
+    });
+  }
+
+  Future<void> _serialMoveStart(Future<void> Function() fn) =>
+      _serialStart(() => _relocate(fn));
 
   // ---------------------------------------------------------------- 提前跳回（OPT-07 3.1）
 
@@ -485,6 +662,7 @@ class PracticeEngine extends ChangeNotifier {
   /// [pos] 是刚查到的精确位置。离"该发跳转命令"的时刻不到 [_planAhead] 时，用计时器按时刻发，
   /// 不等下一帧查位置（去掉最多一帧的发现延迟）。
   void _maybeScheduleJump(Duration pos) {
+    _replanJump(pos);
     if (_jumpArrive != null || _settling || _currentSpeed <= 0) return;
     // 这一遍开头的"一"还没响时不排（OPT-08 2.1）；段太短时不提前跳（J3）。
     if (_firstBeatPending || !_canJumpEarly) return;
@@ -493,14 +671,47 @@ class PracticeEngine extends ChangeNotifier {
     final untilB = Duration(
       microseconds: ((loopB - pos).inMicroseconds / _currentSpeed).round(),
     );
-    final fireIn = untilB - jumpLead;
-    if (fireIn > _planAhead) return;
+    if (untilB - jumpLead > _planAhead) return;
     _jumpArrive = _now + untilB;
     _jumpB = loopB;
+    _armJump(_jumpArrive! - jumpLead);
+  }
+
+  /// 按时刻发跳转命令的计时器，在 [at] 发。
+  Duration _jumpFireAt = Duration.zero;
+  void _armJump(Duration at) {
+    _jumpTimer?.cancel();
+    _jumpFireAt = at;
+    final fireIn = at - _now;
     _jumpTimer = Timer(fireIn.isNegative ? Duration.zero : fireIn, () {
       _jumpTimer = null;
       _serial(_earlyJump);
     });
+  }
+
+  /// 段短时刚走起来就排好了下一次跳回，那时这一次还在量（BUG-09 2.1）：
+  /// - 位置还是按估计推算的，估计偏大（第一次起播用默认 100ms）时算出的到 B 点时刻偏晚；
+  /// - 量到的偏小，之后变大（估计不小于它），跳转命令要早发。
+  /// 跳转命令还没发时，按 [pos]（刚查到的精确位置）重算到 B 点的时刻和发命令的时刻。到 B 点的时刻
+  /// 变了，节拍器提前排的第一拍跟着改（[plannedStart]）。
+  void _replanJump(Duration pos) {
+    final arrive = _jumpArrive;
+    final once = _replanOnce;
+    _replanOnce = false;
+    if (arrive == null || _jumpTimer == null || (_measKind == null && !once)) {
+      return;
+    }
+    if (_jumpFireAt <= _now || _currentSpeed <= 0 || loopB != _jumpB) return;
+    // 正在量的是起播：第一次跳回的估计里要加起播的（BUG-09 2.3），有 0.2 秒以后的就先记下。
+    if (_measKind == StartKind.resume) _commitIfMeasured();
+    final untilB = Duration(
+      microseconds: ((loopB - pos).inMicroseconds / _currentSpeed).round(),
+    );
+    final next = _now + untilB;
+    const tol = Duration(milliseconds: 2);
+    if ((next - arrive).abs() > tol) _jumpArrive = next;
+    final at = _jumpArrive! - jumpLead;
+    if ((at - _jumpFireAt).abs() > tol) _armJump(at);
   }
 
   Future<void> _earlyJump() async {
@@ -517,7 +728,7 @@ class PracticeEngine extends ChangeNotifier {
     if (n == null || !n.restart || !n.direct) return;
     // 这期间用户拖动、改速度了：按现在的位置推算到 B 点的时刻对不上，就不提前跳了（到 B 点照常跳）。
     final expectB =
-        positionNow +
+        beatPosition +
         Duration(
           microseconds: ((arrive - _now).inMicroseconds * _currentSpeed)
               .round(),
@@ -567,13 +778,16 @@ class PracticeEngine extends ChangeNotifier {
   /// 播放中的位置：离终点远时用推算值，定期或接近终点时向播放器精确查询。
   /// 返回 (位置, 是否精确)。
   Future<(Duration, bool)> _playingPosition(Duration end) async {
-    if (!_needSync && _now - _syncAt < _syncEvery) {
+    // 走起来的头 1 秒里每 0.1 秒查一次（BUG-09 2.1：要分得出量到的还在不在变大）。
+    final every = _measKind != null ? _measureEvery : _syncEvery;
+    if (!_needSync && _now - _queryAt < every) {
       final guess = _estimate;
       if (guess < end - _nearEnd) return (guess, false);
     }
-    final pos = await player.position();
+    var pos = await player.position();
     _syncPos = pos;
     _syncAt = _now;
+    _queryAt = _now;
     _needSync = false;
     if (_settling) {
       final since = _now - _settleSince;
@@ -588,20 +802,89 @@ class PracticeEngine extends ChangeNotifier {
         _settling = false;
         final kind = _settleKind;
         _settleKind = null;
-        if (ok && kind != null && _currentSpeed > 0) {
-          final measured =
-              since -
-              Duration(
-                microseconds: (moved.inMicroseconds / _currentSpeed).round(),
-              );
-          onStartLatency?.call(kind, measured);
+        if (ok && kind != null && _currentSpeed > 0 && _sampleOk) {
+          // 先不记，接着看（BUG-09 2.1）。
+          _measKind = kind;
+          _measCmd = _settleSince;
+          _measTarget = _settleTarget;
+          _measAt = _now;
+          _measPoint = startPoint;
+          _measSpeed = _currentSpeed;
+          _measEst = _settleEst;
+          _measLast = null;
+          _measHist.clear();
         }
       } else {
         _needSync = true; // 还没走起来：下一帧接着查
       }
     }
+    if (_measKind != null) pos = _measureAt(pos);
     return (pos, true);
   }
+
+  /// 走起来的头 1 秒里每次精确查询：重算"用了多久"（0.2 秒以后的才留着），并且不用播放器报的
+  /// 偏前的位置，按"发命令的时刻 + 估计"推算（BUG-09 2.2，不早于起点）。返回这一帧用的位置。
+  Duration _measureAt(Duration pos) {
+    final since = _now - _measAt;
+    if (_currentSpeed != _measSpeed ||
+        since > _measureFor + const Duration(milliseconds: 250)) {
+      _commitMeasure();
+      return pos;
+    }
+    final m =
+        (_now - _measCmd) -
+        Duration(
+          microseconds: ((pos - _measTarget).inMicroseconds / _measSpeed)
+              .round(),
+        );
+    // 报的位置只会偏前不会偏后，量到的只会偏小。量到的还在变大（报的还在往回改）时不算准：
+    // 和至少 [_measureGap] 以前的那次比（离 B 点近时每帧都查，隔一帧差不出来；慢慢改对的
+    // 0.1 秒也要改 9ms）。头 0.2 秒都算还在改（产品经理复查 0676569 的问题 2）。
+    _measHist.add((_now, m));
+    ({Duration at, Duration m})? ref;
+    for (final (at, v) in _measHist) {
+      if (_now - at >= _measureGap) ref = (at: at, m: v);
+    }
+    final settling =
+        since < _measureAfter || ref == null || m > ref.m + _measureTol;
+    // 只记站稳了的（BUG-09 2.1）：被打断时还在变大的不记，估计照旧（段短、报的位置一直没改对
+    // 时，记了只会越记越小）。满 1 秒时有站稳的交站稳的，一个都没有才用这一次（第三版 2.7 第 4 条：
+    // 60 帧时下一次查询已经过了 1 秒，以前直接丢掉；也不能用它盖掉站稳的，中间卡一下会被记进去）。
+    // 交出去以后直接返回，不再按估计推算（2.7 第 8 条），排好的跳回按新样本再重算一次。
+    if (since >= _measureAfter && !settling) _measLast = m;
+    _measNow = m;
+    if (since >= _measureFor) {
+      _measLast ??= m;
+      _commitMeasure();
+      _replanOnce = true;
+      return pos;
+    }
+    _anchored = false;
+    if (!settling) return pos;
+    // 用发命令时的估计，最多比确认那一刻量到的大 [_maxOverEstimate]（估计比真的大很多时，例如
+    // 播着设新的 A、B，用的是别的段的，"二""三"跟着晚、甚至漏念；产品经理复查第 3 条）。
+    var est = _measEst;
+    // 偏前的是视频里的一段，慢放时折成的时间更长：封顶也跟着放大。
+    final cap = _measCap;
+    if (est > cap) est = cap;
+    if (est <= m) return pos;
+    _syncPos = _measTarget;
+    _syncAt = _measCmd + est;
+    _anchored = true;
+    return _estimate;
+  }
+
+  /// 正在按"发命令的时刻 + 估计"推算位置（BUG-09 2.2）。
+  bool _anchored = false;
+
+  /// 两次量到的差这么多以内算"没变"（位置只报到毫秒，一帧的时刻也有误差）。慢慢改对的
+  /// 0.1 秒改 9ms，比它大。
+  static const Duration _measureTol = Duration(milliseconds: 4);
+
+  /// 按估计推算、估计的走起来时刻还没到时，推算的位置在起点之前。算时刻（排跳转、排拍子）要用
+  /// 这个不截的位置，不然少算了"还要等多久"（产品经理复查 0676569：短段每圈变短、"二"早）；
+  /// 显示的位置不早于起点。
+  Duration _shown(Duration p) => _anchored && p < _syncPos ? _syncPos : p;
 
   void _markSeek(Duration pos, {StartKind? kind, Duration? at}) {
     position.value = pos;
@@ -629,7 +912,8 @@ class PracticeEngine extends ChangeNotifier {
     final end = free ? player.duration - _endGuard : loopB;
     final (pos, exact) = await _playingPosition(end);
     if (_phase != PracticePhase.playing) return;
-    position.value = pos > player.duration ? player.duration : pos;
+    final shown = _shown(pos);
+    position.value = shown > player.duration ? player.duration : shown;
     // 循环练习中关掉循环、已经播过 B 点：这次练习到此为止，算自由播放。
     // 之后再打开循环或另选一段，遍数从头算（BUG-06 2.1）。
     if (!_freeRun && !practiceMode && _b != null && pos >= _b!) _freeRun = true;
@@ -753,15 +1037,56 @@ class PracticeEngine extends ChangeNotifier {
     _notify();
   }
 
+  /// 播放中点的暂停，之后没跳过、没改速度：再播是接着放（第三版 2.6）。暂停以后拖动、退 / 进、
+  /// ⟲、换段、逐帧都会跳转，再播时还没确认走起来（[_settling]），就不算；改速度在 [_applySpeed]
+  /// 里清掉。
+  bool _warm = false;
+
   /// [fresh]：用户点播放（不是倒计时、休息结束）。这时界面来不及提前安排第一拍，
   /// 先问 [preRoll] 要等多久再开始播（OPT-03 3.1）；视频要过"起播延迟"才真正走起来（OPT-05）。
   Future<void> _play({bool fresh = false}) async {
+    // 先跳好再开始（BUG-08 2.1）：刚跳过（⟲、换段、退 / 进、自由播放从头、停着改了速度……）
+    // 就等播放器解码到目标，再排第一拍、发播放命令。没跳过的不等。
+    var ready = true;
+    _abortedStart = false;
+    final p = player;
+    if (fresh && p is SeekAwarePort && (p as SeekAwarePort).seekBusy) {
+      final mine = _runEpoch;
+      if (mine != _startEpoch) return; // 还没开始等就已经被后来点的取代了
+      // 点了开始就当场算"播放中"：按钮马上变成暂停，这时再点播放键就是停下。等的时候位置还
+      // 没确认（[positionSettled] 是 false），节拍器不按位置念，第一拍只由 [preRoll] 排一次
+      // （第一次验收第 9 条：暂停改速度马上继续，第一拍的字念了两遍）。
+      _beginSettle(_settling ? _settleTarget : position.value);
+      if (_phase != PracticePhase.playing) {
+        _phase = PracticePhase.playing;
+        _notify();
+      }
+      final cancel = Completer<void>();
+      _waitCancel = cancel;
+      ready = await Future.any<bool>([
+        (p as SeekAwarePort).untilSeekDone(maxSeekWait),
+        cancel.future.then((_) => false),
+      ]);
+      if (identical(_waitCancel, cancel)) _waitCancel = null;
+      if (_disposed) return;
+      // 等的时候又点了会决定"放不放、从哪放"的（2.1 第 4 条）：这次作废，不发播放命令、
+      // 不出声；后面那个命令按它的意思处理（停下、再跳……）。
+      if (mine != _startEpoch) {
+        _abortedStart = true;
+        return;
+      }
+    }
+    final kind = _warm && !_settling ? StartKind.cont : StartKind.resume;
+    _warm = false;
     final serial = ++_startSerial;
     final pre = preRoll;
+    Duration? queried;
     if (fresh && pre != null) {
       // 刚跳转过时播放器可能还报旧位置（OPT-04 3.5），用跳转的目标。
-      final from = _settling ? _settleTarget : await player.position();
-      final d = pre(from, _currentSpeed, serial, _latency(StartKind.resume));
+      final from = _settling
+          ? _settleTarget
+          : (queried = await player.position());
+      final d = pre(from, _currentSpeed, serial, _latency(kind));
       if (d > Duration.zero) await Future<void>.delayed(d);
       if (_disposed) return;
     }
@@ -772,17 +1097,78 @@ class PracticeEngine extends ChangeNotifier {
       _launched = false;
     } else {
       // 每次起播都从发命令这一刻重新确认、量起播延迟（OPT-05）。
-      _beginSettle(
-        _settling ? _settleTarget : position.value,
-        kind: StartKind.resume,
-      );
+      // 倒计时、休息结束时播放器还没跳好（起播估计是 0 时不会提前起播），量到的不记（2.3）。
+      final busy = p is SeekAwarePort && (p as SeekAwarePort).seekBusy;
+      // 从真正停下的位置算（复查第 2 条）：暂停命令要几十毫秒才做完，最后一帧的 [position]
+      // 比真正停下的早，量到的起播会偏小这么多。
+      var from = _settleTarget;
+      if (!_settling) {
+        from = queried ?? await player.position();
+        position.value = from;
+      }
+      _beginSettle(from, kind: kind);
       await player.play();
+      _afterPlayCommand();
+      if (busy) _sampleOk = false;
+      // 等了 [maxSeekWait] 还没跳好：照常开始，这次量到的不记（2.1 第 3 条）。
+      if (!ready) _sampleOk = false;
     }
     _notify();
   }
 
+  /// 停着跳到这一段的起点，顺便量从发命令到跳好用了多久（BUG-08 2.4）。
+  ///
+  /// 本来就停在这一毫秒：播放器其实没跳（真插件的 isBuffering 会闪一下 1～3ms），不量，
+  /// 不然会记成"跳好只要 3ms"（第一次验收）。返回是不是真的跳了；没跳又要倒计时 / 休息时，
+  /// 由 [_probeWhileWaiting] 趁倒计时跳到旁边再跳回来量一次。
+  Future<bool> _seekToStart(Duration start) async {
+    final before = await player.position();
+    await player.seekTo(start);
+    final cmd = _now;
+    final still = before.inMilliseconds == start.inMilliseconds;
+    if (!still) _watchProbe(cmd, start, forProbe: false);
+    return !still;
+  }
+
+  /// 倒计时 / 休息已经开始了、刚才其实没跳（本来就停在起点），这一段又还没有跳回的估计：
+  /// 趁倒计时跳到旁边再跳回来，真的量一次（第一次验收第 8 条）。要在提前发播放命令之前量完。
+  /// 不倒计时的不为了量去跳（会拖慢开始）。
+  Future<void> _probeWhileWaiting(Duration start, bool moved) async {
+    if (moved || onSeekProbe == null || player is! SeekAwarePort) return;
+    if (!(needSeekProbe?.call(start) ?? false)) return;
+    final aside = start + const Duration(milliseconds: 50) > player.duration
+        ? start - const Duration(milliseconds: 50)
+        : start + const Duration(milliseconds: 50);
+    await player.seekTo(aside < Duration.zero ? Duration.zero : aside);
+    await player.seekTo(start);
+    final cmd = _now;
+    _watchProbe(cmd, start, forProbe: true);
+  }
+
+  void _watchProbe(Duration cmd, Duration start, {required bool forProbe}) {
+    final probe = onSeekProbe;
+    final p = player;
+    if (probe == null || p is! SeekAwarePort) return;
+    final port = p as SeekAwarePort;
+    if (!port.seekBusy) return;
+    final epoch = _startEpoch;
+    port.untilSeekDone(maxSeekWait).then((ok) {
+      if (!ok || _disposed) return;
+      // 专门为量而跳的：已经提前起播了、或者用户又点了别的，就不算。
+      if (forProbe && (_launched || epoch != _startEpoch)) return;
+      probe(_now - cmd, start);
+    });
+  }
+
   Future<void> _applySpeed(double s) async {
     final snapped = snapSpeed(s);
+    // 走起来的头 1 秒里改速度：之后量的不算，有 0.2 秒以后的就记打断前那次（BUG-09 2.1）。
+    if (snapped != _currentSpeed) {
+      _commitMeasure();
+      // 发了跳回 / 播放命令、还没走起来时改速度：量到的按新速度算不对，不记（复查第 4 条）。
+      if (_settling) _sampleOk = false;
+      if (_phase != PracticePhase.playing) _warm = false;
+    }
     _currentSpeed = snapped;
     _needSync = true;
     await player.setSpeed(snapped);
@@ -802,11 +1188,12 @@ class PracticeEngine extends ChangeNotifier {
     await player.pause();
     await _applyLoopSpeed();
     final start = startPoint;
-    await player.seekTo(start);
+    final moved = await _seekToStart(start);
     _markSeek(start);
     _ignoreEndUntil = Duration.zero;
     if (_countdownActiveFor(1)) {
       _beginCountdown();
+      await _probeWhileWaiting(start, moved);
     } else {
       await _play(fresh: true);
     }
@@ -826,6 +1213,7 @@ class PracticeEngine extends ChangeNotifier {
 
   Future<void> _onLoopEnd() async {
     _cancelJump();
+    _commitIfMeasured(); // 段短时还没看满 1 秒：先记下，这一次跳回就用上（BUG-09 2.1）
     if (drilling) {
       await _onDrillLoopEnd();
       return;
@@ -886,10 +1274,13 @@ class PracticeEngine extends ChangeNotifier {
     final needCountdown = _countdownActiveFor(_loopIndex);
 
     if (_config.restSeconds > 0 || needCountdown) {
-      await player.pause();
-      await _applyLoopSpeed();
-      await player.seekTo(start);
-      _markSeek(start);
+      var moved = false;
+      await _relocate(() async {
+        await player.pause();
+        await _applyLoopSpeed();
+        moved = await _seekToStart(start);
+        _markSeek(start);
+      });
       if (_config.restSeconds > 0) {
         _phase = PracticePhase.resting;
         _launched = false;
@@ -899,6 +1290,7 @@ class PracticeEngine extends ChangeNotifier {
       } else {
         _beginCountdown();
       }
+      await _probeWhileWaiting(start, moved);
       return;
     }
 
@@ -957,11 +1349,17 @@ class PracticeEngine extends ChangeNotifier {
   // ---------------------------------------------------------------- 用户动作
 
   /// 主播放键：未开始时开始，播放中暂停，暂停时继续，倒计时或休息中取消。
-  Future<void> togglePlay() => _serial(() async {
+  Future<void> togglePlay() => _serialStart(() async {
     switch (_phase) {
       case PracticePhase.playing:
         _cancelJump();
+        _commitMeasure(); // 走起来的头 1 秒里暂停（BUG-09 2.1）
+        final moving = !_settling;
         await player.pause();
+        _warm = moving;
+        // 真正停在哪：暂停命令做完以后再查一次（第三版 2.6 第 3 条：暂停 → 改速度 → 马上继续时
+        // 用的还是暂停前最后一帧的位置）。播着点的暂停，再播算"接着播"（[StartKind.cont]）。
+        if (moving) position.value = await player.position();
         _phase = PracticePhase.paused;
       case PracticePhase.paused:
         await _play(fresh: true);
@@ -987,7 +1385,7 @@ class PracticeEngine extends ChangeNotifier {
   /// 连着点时，排着队的只做最后一次（FEAT-07 4.6）。
   Future<void> restart() {
     final mine = ++_restarts;
-    return _serialMove(() async {
+    return _serialMoveStart(() async {
       if (mine != _restarts) return;
       _dropPlanned();
       _resetDrill();
@@ -1013,7 +1411,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 倒计时、休息中重新等当前这一遍（FEAT-07 2.1 的"退"）：回到这一遍的起点，从头倒计时（从头休息）。
   /// 第几遍、分解练习第几步都不变。别的状态什么都不做。
-  Future<void> rewait() => _serial(() async {
+  Future<void> rewait() => _serialStart(() async {
     final waiting = _phase;
     if (waiting != PracticePhase.countdown &&
         waiting != PracticePhase.resting) {
@@ -1041,7 +1439,7 @@ class PracticeEngine extends ChangeNotifier {
   });
 
   /// 从当前位置直接播放，不倒计时、不循环（跟拍设置节拍时用）。
-  Future<void> playFree() => _serial(() async {
+  Future<void> playFree() => _serialStart(() async {
     if (_phase == PracticePhase.playing && _freeRun) return;
     if (_phase == PracticePhase.countdown || _phase == PracticePhase.resting) {
       await _cancelToIdle();
@@ -1056,18 +1454,59 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 此刻的视频位置：播放中按上次精确位置和速度推算（比逐帧更新的 [position] 更及时）。
   Duration get positionNow {
-    if (_phase != PracticePhase.playing) return position.value;
-    if (_settling) return _settleTarget;
-    if (_needSync) return position.value;
-    final p = _estimate;
+    final p = _shown(beatPosition);
     if (p < Duration.zero) return Duration.zero;
     return p > player.duration ? player.duration : p;
   }
 
-  Future<void> stop() => _serial(() async {
+  /// 算时刻用的位置（节拍器、排跳回）：刚走起来按估计推算时可能在起点之前，不截（BUG-09 2.2）。
+  /// 这时起点之前的拍子不念，见 [beatFloor]。
+  Duration get beatPosition {
+    if (_phase != PracticePhase.playing) return position.value;
+    if (_settling) return _settleTarget;
+    if (_needSync) return position.value;
+    return _estimate;
+  }
+
+  /// [beatPosition] 在起点之前时，起点（之前的拍子视频不会放到，不念）；平时 null。
+  Duration? get beatFloor =>
+      _phase == PracticePhase.playing && _anchored ? _syncPos : null;
+
+  Future<void> stop() => _serialStart(() async {
     await _cancelToIdle();
     _notify();
   });
+
+  /// 播放中退 / 进一个八拍（BUG-08 2.2）：先停、跳好、排好第一拍，再接着放；页面一直是
+  /// "播放中"。没在播放时和 [seek] 一样。遍数、分解练习第几步、渐进加速的速度都不变。
+  Future<void> moveTo(Duration target) {
+    if (_phase != PracticePhase.playing) return seek(target);
+    return _serialMoveStart(() async {
+      // 连着点：后面又点了会决定"放不放、从哪放"的（下一下退 / 进是从这一下的目标接着算的），
+      // 这一下就不做了，只有最后一下出声（FEAT-07 4.6）。改速度、点暂停以外的设置不算。
+      if (_runEpoch != _startEpoch) return;
+      _cancelJump();
+      final t = _clamp(target);
+      // 等命令的时候这一遍刚好播完，开始倒计时、休息了：这一遍已经算完，和倒计时里点"进"一样
+      // 不动，照常从起点开始下一遍（不然下一遍从中间开始，BUG-09 2.7 第 10 条）。
+      if (_phase == PracticePhase.countdown ||
+          _phase == PracticePhase.resting) {
+        return;
+      }
+      if (_phase != PracticePhase.playing) {
+        await player.seekTo(t);
+        _markSeek(t);
+        _notify();
+        return;
+      }
+      await player.pause();
+      await player.seekTo(t);
+      _markSeek(t);
+      _ignoreEndUntil = Duration.zero;
+      await _play(fresh: true);
+      _notify();
+    });
+  }
 
   Future<void> seek(Duration target) => _serial(() async {
     _cancelJump();
@@ -1083,8 +1522,9 @@ class PracticeEngine extends ChangeNotifier {
   });
 
   /// 逐帧前进（+1）或后退（-1）；会先暂停。
-  Future<void> stepFrame(int direction) => _serial(() async {
+  Future<void> stepFrame(int direction) => _serialStart(() async {
     if (_phase == PracticePhase.playing) {
+      _commitMeasure();
       await player.pause();
       _phase = PracticePhase.paused;
     } else if (_phase == PracticePhase.countdown ||
@@ -1234,7 +1674,7 @@ class PracticeEngine extends ChangeNotifier {
   });
 
   /// 载入一个保存的段落并停在它的起点。
-  Future<void> loadSegment(Segment s) => _serial(() async {
+  Future<void> loadSegment(Segment s) => _serialStart(() async {
     await _cancelToIdle();
     _a = _clamp(s.a);
     _b = _clamp(s.b);
@@ -1245,7 +1685,7 @@ class PracticeEngine extends ChangeNotifier {
     _resetDrill();
     await _applySpeed(_config.speed);
     final start = startPoint;
-    await player.seekTo(start);
+    await _seekToStart(start);
     _markSeek(start);
     _notify();
   });
@@ -1294,7 +1734,7 @@ class PracticeEngine extends ChangeNotifier {
 
   /// 分解练习跳到上一步（−1）或下一步（+1）。正在练时直接开始那一步（按设置倒计时），
   /// 没在练时停在那一步的开头。在最后一步点"下一步"等于练完。
-  Future<void> jumpStep(int delta) => _serialMove(() async {
+  Future<void> jumpStep(int delta) => _serialMoveStart(() async {
     final plan = drillPlan;
     if (plan.isEmpty) return;
     final running =

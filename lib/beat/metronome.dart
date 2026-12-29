@@ -662,13 +662,26 @@ class MetronomeDriver {
   final List<(int, Duration)> _startAts = [];
   static const Duration _recentFor = Duration(milliseconds: 400);
 
+  /// 刚念过的那一拍是给第几次开始（[onFrame] 的 startSerial）排的（BUG-09 第三版 2.7 第 1、2 条）：
+  /// 这一次开始已经念过的照样不再念，上一次的不算；提前排好的"一"也要是这一次的才算排好了。
+  int? _recentOwner;
+
   /// 记下刚念过第 [index] 拍。[serial] 是它所属的那次开始（第一拍和跟着排的几拍）：它们常常在那次
   /// 开始的计划时刻之前就念出来了（声音提前量、字的起点），要记成"那次开始之后"的，否则计划时刻
-  /// 一过就不算刚念过，跳转后又念一遍（合并 v0.4.0 时发现，FEAT-07"1"只念一次）。
-  void _remember(BeatGrid grid, int index, {int? serial}) {
+  /// 一过就不算刚念过，跳转后又念一遍（合并 v0.4.0 时发现，FEAT-07"1"只念一次）。[owner]：给第几次
+  /// 开始排的。[said]：真正念的时刻，排的时候就算好（现在 + 还要等多久）。不用上一帧的时刻：暂停
+  /// 再继续以后第一帧还没来，上一帧是暂停之前的，"刚念过"会被当成很久以前（BUG-09 2.7 第 9 条）。
+  void _remember(
+    BeatGrid grid,
+    int index, {
+    int? serial,
+    int? owner,
+    required Duration said,
+  }) {
+    _recentOwner = owner ?? serial;
     _recentIndex = index;
     _recentGrid = grid;
-    _recentWall = _lastWall;
+    _recentWall = said;
     var start = _startsFired;
     if (serial != null) {
       Duration? own;
@@ -902,7 +915,12 @@ class MetronomeDriver {
       // 记下念过了，后面不再念一次。分解练习换到下一步时起点就是上一步的 B，位置是连着的，
       // 不会当成跳转，要在这里接上。
       if (_lastFired == beat.index - 1) _lastFired = beat.index;
-      _remember(grid, beat.index, serial: serial);
+      _remember(
+        grid,
+        beat.index,
+        serial: serial,
+        said: now + (delay.isNegative ? Duration.zero : delay),
+      );
       _firedSerial = serial;
       play(level, volume, beat.number);
     });
@@ -937,7 +955,12 @@ class MetronomeDriver {
         Timer(d.isNegative ? Duration.zero : d, () {
           final last = _lastFired;
           if (last == null || k > last) _lastFired = k;
-          _remember(grid, k, serial: serial);
+          _remember(
+            grid,
+            k,
+            serial: serial,
+            said: now + (d.isNegative ? Duration.zero : d),
+          );
           play(lv, volume, b.number);
         }),
       ));
@@ -954,6 +977,8 @@ class MetronomeDriver {
     required double speed,
     required bool playing,
     required Duration wall,
+    Duration? notBefore,
+    int? startSerial,
     int? soundLeadMs,
     Duration? cutAt,
     bool holding = false,
@@ -1011,17 +1036,29 @@ class MetronomeDriver {
       // 按视频真实位置算（不加声音提前量）：还没播到的拍子都要念，否则提前量大于 0 时
       // 正好从拍子上开始会把这一拍当成过去了（测试评审 R1）。
       var init = grid.beatIndexAt(position - _catchUp * speed).ceil() - 1;
+      // 刚走起来、位置按估计推算还在起点之前（BUG-09 2.2）：起点之前的拍子视频不会放到，不念。
+      if (notBefore != null) {
+        final f =
+            grid
+                .beatIndexAt(notBefore - const Duration(milliseconds: 1))
+                .ceil() -
+            1;
+        if (f > init) init = f;
+      }
       // 开始播放后的第一拍已经提前安排了，不再安排一次。
       // 跟着第一拍提前排好的几拍也算（OPT-08）。
       final pi = _followLast ?? _primeIndex;
       if (pi != null && pi > init && pi - init <= 4) init = pi;
       // 刚念过的拍子不再念（OPT-04 3.5）：推算位置被真实位置校正、差得多被当成跳转时，
       // 位置会往回退一点，不记着就会把刚念过的那一拍再念一次。
-      final ri = _recentIndex;
+      // 有 [notBefore] 时是刚从起点走起来（BUG-09 2.2，比计划时刻早确认），上一遍念过的不算。
+      final mine = startSerial != null && _recentOwner == startSerial;
+      final ri = notBefore == null || mine ? _recentIndex : null;
       if (ri != null &&
           _recentGrid == grid &&
-          _recentStart == _startsFired &&
-          wall - _recentWall < _recentFor &&
+          ((notBefore != null && mine) ||
+              (_recentStart == _startsFired &&
+                  wall - _recentWall < _recentFor)) &&
           ri > init &&
           ri - init <= 2) {
         init = ri;
@@ -1043,7 +1080,13 @@ class MetronomeDriver {
     // 跳转命令发出后不再安排时也不丢拍（OPT-08 J1）。
     var next = _lastFired! + 1;
     while (true) {
-      if (_pending.containsKey(next)) {
+      // 提前排好、正在等的那一拍（[prime]）也算排好了（BUG-09：分解练习换步时下一步起点就是
+      // 这一步的 B，位置连着不算跳转；先确认走起来时，不能再排一个，"一"会同时响两声）。
+      if (_pending.containsKey(next) ||
+          (_primeTimer != null &&
+              !_primeFired &&
+              next == _primeIndex &&
+              (startSerial == null || startSerial == _primeSerial))) {
         if (cutAt == null) return;
         next++;
         continue;
@@ -1083,7 +1126,12 @@ class MetronomeDriver {
         _pending.remove(idx);
         final last = _lastFired;
         if (last == null || idx > last) _lastFired = idx;
-        _remember(grid, idx);
+        _remember(
+          grid,
+          idx,
+          owner: startSerial,
+          said: wall + (delay.isNegative ? Duration.zero : delay),
+        );
         play(level, volume, number);
       });
       if (cutAt == null) return;

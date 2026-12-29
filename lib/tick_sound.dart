@@ -6,16 +6,23 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:path_provider/path_provider.dart';
 
 /// 倒计时的滴答声。声音在启动时用正弦波合成，不需要音频素材文件。
+///
+/// 每一声都要先 `stop` 再 `resume`（BUG-10）：低延迟方式（安卓的 SoundPool）从来不报"放完了"，
+/// 插件就一直当它还在放，之后的播放命令全被丢掉（audioplayers_android 5.3.0 `WrappedPlayer.play`
+/// 开头的 `if (!playing && !released)`），直到 stop / pause / release。原来每次 `play` 不 stop，
+/// 两个播放器各自一辈子只响一次：每次倒计时只有头一次的第一声和最后一声。
 class TickSound {
-  /// positionUpdater 要去掉，而且要在第一次 play 之前（BUG-06 2.12）：播放器默认每一帧都去问
-  /// 一次播到哪了，每 play 一次多挂一条，要等播完或 stop 才停。低延迟方式不报播完，这里也不
-  /// 调 stop，倒计时每响一声主线程就更忙一点，停下来也不降。滴答声用不到播放位置。
-  /// 用到时才建（BUG-04 测试里的子类不碰 audioplayers）；建的时候就去掉，仍在第一次 play 之前。
+  /// positionUpdater 要去掉，而且要在第一次播之前（BUG-06 2.12）：播放器默认每一帧都去问一次
+  /// 播到哪了，每播一次多挂一条。滴答声用不到播放位置。
+  /// 用到时才建（BUG-04 测试里的子类不碰 audioplayers）；建的时候就去掉，仍在第一次播之前。
   late final AudioPlayer _low = AudioPlayer()..positionUpdater = null;
   late final AudioPlayer _high = AudioPlayer()..positionUpdater = null;
   String? _lowPath;
   String? _highPath;
   bool _ready = false;
+
+  /// 每个播放器上一声的"stop 再 resume"：下一声排在它后面，不交叉。
+  final Map<AudioPlayer, Future<void>> _busy = {};
 
   Future<void> init() async {
     try {
@@ -34,6 +41,11 @@ class TickSound {
         await p.setPlayerMode(PlayerMode.lowLatency);
         await p.setReleaseMode(ReleaseMode.stop);
       }
+      // 声音先装好：第一声也不会因为现装而晚（BUG-10）。装不上、一直不回"准备好了"的，
+      // 最多等 3 秒，当作声音不可用（下面的 catch）。
+      const limit = Duration(seconds: 3);
+      await _low.setSourceDeviceFile(_lowPath!).timeout(limit);
+      await _high.setSourceDeviceFile(_highPath!).timeout(limit);
       _ready = true;
     } catch (_) {
       // 声音不可用时静默降级，倒计时的画面仍然正常。
@@ -45,8 +57,15 @@ class TickSound {
   void tick({required bool last}) {
     if (!_ready) return;
     final player = last ? _high : _low;
-    final path = last ? _highPath! : _lowPath!;
-    player.play(DeviceFileSource(path)).catchError((Object _) {});
+    final before = _busy[player] ?? Future<void>.value();
+    _busy[player] = before.then((_) async {
+      try {
+        // stop 一定要等它做完再 resume：AudioPlayer.stop() 等完创建以后会再看一次想要的状态，
+        // 不等的话 resume 已经把它改成"在放"，这次 stop 就不会发到手机（BUG-10）。
+        await player.stop();
+        await player.resume();
+      } catch (_) {}
+    });
   }
 
   Future<void> dispose() async {

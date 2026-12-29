@@ -83,8 +83,11 @@ void main() {
     test('起播和跳回分开记', () {
       final m = StartLatencyModel();
       m.record(speaker, StartKind.resume, 150);
-      // FEAT-05 3.2：跳回还没有样本时用起播的估计值作种子（原来是默认 100ms）。
-      expect(m.estimateMs(speaker, StartKind.seek), 150);
+      // BUG-08 2.4：跳回还没有样本时不再借用起播的估计值（FEAT-05 3.2 改掉），用默认 100ms。
+      expect(
+        m.estimateMs(speaker, StartKind.seek),
+        StartLatencyModel.defaultMs,
+      );
       m.record(speaker, StartKind.seek, 30);
       expect(m.estimateMs(speaker, StartKind.resume), 150);
       expect(m.estimateMs(speaker, StartKind.seek), 30);
@@ -102,10 +105,21 @@ void main() {
       ]);
       expect(back.estimateMs(bt, StartKind.seek), 220);
       final bad = StartLatencyModel.fromJson({
-        'speaker:resume': [30, 'x', 2500, -5],
+        'speaker:resume3': [30, 'x', 2500, -5],
         'x': 3,
       });
       expect(bad.samples(speaker, StartKind.resume), [30]);
+      // BUG-08 2.3：升级前的起播样本（`speaker:resume`）混着跳转的时间，读进来就丢掉；
+      // BUG-09 2.4：`resume2` 是走起来那一刻量的，偏小，也丢掉。
+      final old = StartLatencyModel.fromJson({
+        'speaker:resume': [240, 250, 230],
+        'speaker:resume2': [10, 12, 9],
+      });
+      expect(old.count(speaker, StartKind.resume), 0);
+      expect(
+        old.estimateMs(speaker, StartKind.resume),
+        StartLatencyModel.defaultMs,
+      );
       expect(
         StartLatencyModel.fromJson('oops').count(speaker, StartKind.resume),
         0,

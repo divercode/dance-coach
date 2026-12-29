@@ -208,8 +208,8 @@ class PlayerHarness {
   /// 当前视频的假播放器。
   HarnessPlayer get player => video.current!;
 
-  /// 假播放器真正播到哪里了。
-  Duration get position => player.position;
+  /// 假播放器真正播到哪里了（不是它报给 App 的，BUG-09 [HarnessVideo.earlyReport]）。
+  Duration get position => player.truePosition;
 
   // ------------------------------------------------------------ 时间
 
@@ -389,7 +389,10 @@ class PlayerHarness {
       },
     );
     // 滴答声（audioplayers）当作用不了：TickSound 会静默降级，不会留下等播放器准备好的计时器。
-    for (final name in ['xyz.luan/audioplayers', 'xyz.luan/audioplayers.global']) {
+    for (final name in [
+      'xyz.luan/audioplayers',
+      'xyz.luan/audioplayers.global',
+    ]) {
       m.setMockMethodCallHandler(MethodChannel(name), (call) async {
         if (call.method == 'create') _mockPlayerEvents(call);
         if (call.method == 'setAudioContext') {
@@ -445,6 +448,35 @@ class HarnessVideo extends VideoPlayerPlatform {
   /// 播放、暂停、跳转的命令过多久才做完，默认马上。真机上要几十毫秒，做完之前报的还是旧位置。
   Duration commandLatency = Duration.zero;
 
+  /// 跳转后要从前一个关键帧解码到目标，过这么久才能接着放（BUG-07 2.6；默认不花时间）。
+  /// 这期间 `isBuffering` 是 true（BUG-08：插件在跳转命令返回时已经报 bufferingStart）。
+  Duration seekDecode = Duration.zero;
+
+  /// 按跳去的位置算解码要多久（BUG-08：落点离前一个关键帧越远越久）；给了时优先用它。
+  Duration Function(Duration target)? seekDecodeFor;
+
+  /// 换速度时，已经按旧速度缓冲好的声音（视频里的时长）还按旧速度放完，真插件约 0.5 秒；
+  /// 跳转会清掉。插件没在播时不把速度发过来（BUG-07 1.3，AC-5）。设成 0 就是"马上生效"。
+  Duration speedBuffer = const Duration(milliseconds: 500);
+
+  /// 播放中跳转：解码完以后还要再过 [playLatency] 才出声（BUG-09 2.3，模拟器上量到的：停着量
+  /// "跳好"210ms，加起播 64ms ≈ 真正跳回 256ms）。默认 false：解码和 [seekLatency] 取长的。
+  bool seekThenStart = false;
+
+  /// 走起来（起播、播放中跳转）以后头 [earlyFor] 报给 App 的位置比真正的偏前这么多（视频里的
+  /// 时长），之后变准（BUG-09 1.2）。偏前的那一段从真正走起来之前就开始报了（它以为声音已经出来了）。
+  /// 默认 0：报的就是真的。
+  Duration earlyReport = Duration.zero;
+
+  /// 偏前持续多久（真实时间）。
+  Duration earlyFor = const Duration(milliseconds: 100);
+
+  /// true：在 [earlyFor] 里慢慢变准；false：到点一下子变准（报的位置停住，等真正的追上来）。
+  bool earlyGradual = false;
+
+  /// 暂停以后，已经交给系统的声音还会放完这么多（真实时间）；报的位置停在暂停那一刻，再播时从放完的地方接着走。
+  Duration pauseDrain = Duration.zero;
+
   Future<void> _command(void Function() run) async {
     if (commandLatency > Duration.zero) {
       await Future<void>.delayed(commandLatency);
@@ -472,7 +504,9 @@ class HarnessVideo extends VideoPlayerPlatform {
   Stream<VideoEvent> videoEventsFor(int playerId) {
     final p = _players[playerId]!;
     late final StreamController<VideoEvent> c;
-    c = StreamController<VideoEvent>(
+    // 同步送出：插件在跳转命令返回时 isBuffering 已经是 true（BUG-08）。
+    c = p._events = StreamController<VideoEvent>(
+      sync: true,
       // 要返回当前 zone 里的 Future：默认的取消结果属于根 zone，假时钟里 await 不到。
       onCancel: () => Future<void>.value(),
       onListen: () => scheduleMicrotask(
@@ -523,57 +557,232 @@ class HarnessVideo extends VideoPlayerPlatform {
 }
 
 /// 一个假播放器：位置按假时钟和速度推算，播到结尾就停在结尾。
+///
+/// 照真插件（BUG-07 1.3）：换速度时已经缓冲的 [HarnessVideo.speedBuffer] 还按旧速度放；
+/// 跳转清掉缓冲，但跳到和当前位置同一毫秒时什么都不做；跳转后要过
+/// [HarnessVideo.seekDecode] 才能接着放。
 class HarnessPlayer {
   HarnessPlayer._(this._v, this.duration, this.size);
 
   final HarnessVideo _v;
   final Duration duration;
   final Size size;
+
+  /// 现在真正按什么速度放（缓冲完以后才换成新的）。
   double speed = 1;
   double volume = 1;
 
-  /// 收到过的跳转，按先后顺序。
+  /// 收到过的跳转，按先后顺序（包括跳到当前位置、其实没动的）。
   final List<Duration> seeks = [];
+
+  /// 收到过的速度，按先后顺序。
+  final List<double> speeds = [];
 
   Duration _base = Duration.zero;
   DateTime? _from; // 从这个时刻起画面在走；null 是停着
 
+  /// 放到 [_switchAt] 以后换成 [_pending] 的速度（之前是缓冲里的旧速度）。
+  double? _pending;
+  Duration _switchAt = Duration.zero;
+
+  /// 跳转以后，这个时刻之前不能走（还在解码）。
+  DateTime? _readyAt;
+
+  /// 发给插件的事件（缓冲开始、结束）。
+  StreamController<VideoEvent>? _events;
+  Timer? _bufferTimer;
+
+  /// 正在解码跳转（插件报的 isBuffering）。
+  bool buffering = false;
+
+  void _setBuffering(bool v) {
+    if (buffering == v) return;
+    buffering = v;
+    final e = _events;
+    if (e == null || e.isClosed) return;
+    e.add(
+      VideoEvent(
+        eventType: v
+            ? VideoEventType.bufferingStart
+            : VideoEventType.bufferingEnd,
+      ),
+    );
+  }
+
   bool get playing => _from != null;
 
-  Duration get position {
+  Duration _media(Duration run) {
+    final p = _pending;
+    if (p == null) return _base + run * speed;
+    final tSwitch = Duration(
+      microseconds: ((_switchAt - _base).inMicroseconds / speed).round(),
+    );
+    if (run <= tSwitch) return _base + run * speed;
+    return _switchAt + (run - tSwitch) * p;
+  }
+
+  /// 真正播到哪里（声音、画面）。
+  Duration get truePosition {
     final from = _from;
     if (from == null) return _base;
     final run = _v.clock.now().difference(from);
     if (run.isNegative) return _base;
-    final p = _base + run * speed;
-    // 真的播放器只报到毫秒。
+    final p = _media(run);
+    // 真的播放器只报到毫秒（报的位置也是这样算的）。
     return p > duration ? duration : Duration(milliseconds: p.inMilliseconds);
+  }
+
+  /// 这一次走起来的时刻、位置（[HarnessVideo.earlyReport] 用）。暂停、跳转后重新算。
+  DateTime? _movedAt;
+  Duration _movedFrom = Duration.zero;
+
+  /// 这一次真正走起来的时刻（假时钟）、从哪里走起来；停着时是 null（BUG-09 的测试量拍子用）。
+  DateTime? get movedAt => _from == null ? null : _movedAt;
+  Duration get movedFrom => _movedFrom;
+
+  /// 报给 App 的位置：走起来以后头一会儿偏前（BUG-09），只报到毫秒。
+  Duration get position {
+    final held = _held;
+    if (held != null) {
+      // 停着、或者发了播放命令还没走起来：报暂停时的；走起来以后报真的，头一会儿不偏前（模拟器上量到的）。
+      final from = _from;
+      if (from == null || _v.clock.now().isBefore(from)) return held;
+      return truePosition;
+    }
+    var p = truePosition;
+    final early = _v.earlyReport;
+    final at = _movedAt;
+    if (early > Duration.zero && at != null && _from != null) {
+      final run = _v.clock.now().difference(at);
+      final lead = Duration(
+        microseconds: (early.inMicroseconds / speed).round(),
+      );
+      final span = _v.earlyFor;
+      if (run >= -lead && run < Duration.zero) {
+        // 还没真正走起来，就报"已经走了"。
+        p = _movedFrom + early + run * speed;
+      } else if (run >= Duration.zero && run < span) {
+        final left = _v.earlyGradual
+            ? Duration(
+                microseconds:
+                    (early.inMicroseconds *
+                            (1 - run.inMicroseconds / span.inMicroseconds))
+                        .round(),
+              )
+            : early;
+        p += left;
+      } else if (run >= span && !_v.earlyGradual) {
+        // 到点变准：报的停住，等真正的追上来。
+        final held = _movedFrom + span * speed + early;
+        if (held > p) p = held;
+      }
+      if (p > duration) p = duration;
+    }
+    return Duration(milliseconds: p.inMilliseconds);
+  }
+
+  /// 走到这一刻：把基点挪到现在（换速度、暂停前用），放过了换速度的地方就换掉。
+  void _rebase() {
+    final from = _from;
+    final now = _v.clock.now();
+    if (from != null && !now.isBefore(from)) {
+      _base = _media(now.difference(from));
+      _from = now;
+    }
+    final p = _pending;
+    if (p != null && _base >= _switchAt) {
+      speed = p;
+      _pending = null;
+    }
   }
 
   void _play() {
     if (_from != null) return;
-    _from = _v.clock.now().add(_v.playLatency);
+    var at = _v.clock.now().add(_v.playLatency);
+    final ready = _readyAt;
+    if (ready != null && ready.isAfter(at)) at = ready;
+    _from = at;
+    _movedAt = at;
+    _movedFrom = _base;
   }
 
+  /// 暂停时报的位置（真正的已经往前多放了 [HarnessVideo.pauseDrain]）；走起来以后就报真的。
+  Duration? _held;
+
   void _pause() {
-    _base = position;
+    final moving = _from != null && !_v.clock.now().isBefore(_from!);
+    _rebase();
     _from = null;
+    _movedAt = null;
+    if (moving && _v.pauseDrain > Duration.zero) {
+      _held = _base;
+      _base += _v.pauseDrain * speed;
+    }
   }
 
   void _seek(Duration to) {
     seeks.add(to);
-    _base = to < Duration.zero
+    final target = to < Duration.zero
         ? Duration.zero
         : (to > duration ? duration : to);
-    if (_from != null) _from = _v.clock.now().add(_v.seekLatency);
+    // 跳到同一毫秒：什么都不做，也不清缓冲（Media3 1.11.1 seekToInternal）；真插件的 isBuffering
+    // 还是会闪一下（1～3ms，BUG-08 第一次验收）。
+    if (_v.speedBuffer > Duration.zero &&
+        target.inMilliseconds == position.inMilliseconds) {
+      // 上一次跳转还在解码：照旧等它解完，这一下什么都不改。没设解码时间的测试不闪（不留计时器）。
+      if (buffering ||
+          (_v.seekDecode <= Duration.zero && _v.seekDecodeFor == null)) {
+        return;
+      }
+      _bufferTimer?.cancel();
+      _setBuffering(true);
+      _bufferTimer = Timer(
+        const Duration(milliseconds: 2),
+        () => _setBuffering(false),
+      );
+      return;
+    }
+    // 跳转清掉缓冲：新速度马上生效。
+    final p = _pending;
+    if (p != null) {
+      speed = p;
+      _pending = null;
+    }
+    _held = null;
+    _base = target;
+    final now = _v.clock.now();
+    final decode = _v.seekDecodeFor?.call(target) ?? _v.seekDecode;
+    _readyAt = now.add(decode);
+    if (_from != null) {
+      final wait = _v.seekThenStart
+          ? decode + _v.playLatency
+          : (decode > _v.seekLatency ? decode : _v.seekLatency);
+      _from = now.add(wait);
+      _movedAt = _from;
+      _movedFrom = target;
+    }
+    // 解码期间报"在缓冲"，跳好报"缓冲完了"（停着也会报）。
+    _bufferTimer?.cancel();
+    if (decode > Duration.zero) {
+      _setBuffering(true);
+      _bufferTimer = Timer(decode, () => _setBuffering(false));
+    } else {
+      _setBuffering(false);
+    }
   }
 
   void _setSpeed(double s) {
-    if (_from != null && !_v.clock.now().isBefore(_from!)) {
-      _base = position;
-      _from = _v.clock.now();
+    speeds.add(s);
+    _rebase();
+    if (s == (_pending ?? speed)) return;
+    if (_v.speedBuffer <= Duration.zero) {
+      speed = s;
+      _pending = null;
+      return;
     }
-    speed = s;
+    // 已经缓冲的一段还按原来的速度放完。
+    _pending = s;
+    _switchAt = _base + _v.speedBuffer;
   }
 }
 
@@ -592,9 +801,7 @@ Future<void> loadAppFonts() async {
     if (found.isEmpty) return;
     final loader = FontLoader(family);
     for (final f in found) {
-      loader.addFont(
-        f.readAsBytes().then((b) => ByteData.sublistView(b)),
-      );
+      loader.addFont(f.readAsBytes().then((b) => ByteData.sublistView(b)));
     }
     await loader.load();
   }
@@ -602,8 +809,7 @@ Future<void> loadAppFonts() async {
   final sdk = _materialFonts();
   if (sdk != null) {
     await load('Roboto', [
-      for (final w in ['regular', 'medium', 'bold'])
-        File('$sdk/roboto-$w.ttf'),
+      for (final w in ['regular', 'medium', 'bold']) File('$sdk/roboto-$w.ttf'),
     ]);
     await load('MaterialIcons', [File('$sdk/materialicons-regular.otf')]);
   }
