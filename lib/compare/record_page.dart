@@ -244,14 +244,11 @@ Future<void> _releaseNow(
         deleteRecording(f.path);
       }
     } catch (_) {}
+    // 播放器放不掉的不用等（2.5）：新的播放器和它不冲突。摄像头要放完，新的才能开。
+    if (video != null) unawaited(video.dispose().catchError((Object _) {}));
     try {
       await camera?.dispose();
-    } catch (_) {
-    } finally {
-      try {
-        await video?.dispose();
-      } catch (_) {}
-    }
+    } catch (_) {}
   }
 }
 
@@ -479,14 +476,22 @@ class _RecordPageState extends State<RecordPage>
     _cancelTicks();
     _stopVoice(deactivate: false);
     _watch?.cancel();
+    _stopPrepareWatch();
     _ticker.dispose();
     _engine?.dispose();
     _engine = null;
     // 没录完就离开：先等"开始录制"返回，再停掉、删掉、释放（放在离开时占好的位置上，
     // 没占过就排进释放链）。
+    // 还在准备（可能卡住了）：建了一半的也在这里放掉，那一次准备回来时不再放（2.5）。
+    final halfCamera = _halfCamera, halfVideo = _halfVideo;
+    if (halfCamera != null || halfVideo != null) {
+      _abandonedSerial = _prepareSerial;
+      _halfCamera = null;
+      _halfVideo = null;
+    }
     _release(
-      _camera,
-      _video,
+      _camera ?? halfCamera,
+      _video ?? halfVideo,
       // 换成 Future<void>：Future<List<void>> 上调 timeout(onTimeout: () {}) 会类型出错。
       Future.wait([_cameraBusy, _prepareTask]).then((_) {}),
       slot: _slot,
@@ -518,9 +523,18 @@ class _RecordPageState extends State<RecordPage>
     try {
       // 这一页上一次准备收完尾（例如切走又很快切回来），再开始。
       await previous;
-      // 上一次（可能是上一个页面）的摄像头放完了再建新的，不然新的会被一起关掉。
-      await _releaseChain;
+      // 上一次（可能是上一个页面）的摄像头放完了再建新的，不然新的会被一起关掉。最多等
+      // [oldCameraLimit]，还没放完就说明（2.5）；这段不算在准备的 10 秒里。
+      try {
+        await _releaseChain.timeout(oldCameraLimit);
+      } on TimeoutException {
+        if (!stale()) {
+          _fail('摄像头还没关掉，请把舞蹈跟练完全关掉再打开', retry: true);
+        }
+        return;
+      }
       if (stale()) return;
+      _watchPrepare(serial);
       final cams = await availableCameras();
       if (stale()) return;
       if (cams.isEmpty) throw Exception('没有找到摄像头');
@@ -533,6 +547,7 @@ class _RecordPageState extends State<RecordPage>
         ResolutionPreset.high,
         enableAudio: false,
       );
+      _halfCamera = camera;
       await camera.initialize();
       if (stale()) return;
       await camera.lockCaptureOrientation(DeviceOrientation.portraitUp);
@@ -544,6 +559,7 @@ class _RecordPageState extends State<RecordPage>
         File(widget.videoPath),
         videoPlayerOptions: VideoPlayerOptions(mixWithOthers: false),
       );
+      _halfVideo = video;
       await video.initialize();
       if (stale()) return;
       // 引擎设速度时马上生效、清掉按 1× 缓冲的声音，再跳到起播点（BUG-04 验收第 1、2 条，
@@ -564,6 +580,9 @@ class _RecordPageState extends State<RecordPage>
       camera = null;
       video = null;
       engine = null;
+      _halfCamera = null;
+      _halfVideo = null;
+      _stopPrepareWatch();
       setState(() {
         _camera = c;
         _video = v;
@@ -601,6 +620,15 @@ class _RecordPageState extends State<RecordPage>
         debugPrint('DanceCoach record prepare failed: $e');
       }
     } finally {
+      if (serial == _watchSerial) _stopPrepareWatch();
+      // 准备超时已经把建了一半的放掉了（[_prepareTooSlow]）：这里不再放第二次。
+      if (serial == _abandonedSerial) {
+        camera = null;
+        video = null;
+      } else if (serial == _prepareSerial) {
+        _halfCamera = null;
+        _halfVideo = null;
+      }
       // 没交给页面的（过期了或出错了）当场放掉、放完这次准备才算做完：离开时占的位置要等
       // 这一步（第三轮验收：摄像头还没打开完就按返回、马上再进，新的会被它晚到的释放关掉）。
       engine?.dispose();
@@ -608,6 +636,54 @@ class _RecordPageState extends State<RecordPage>
         await _releaseNow(camera, video, null);
       }
     }
+  }
+
+  /// 准备（建摄像头、原视频、引擎）最多这么久，App 不在最前面的时间不算（2.5）。
+  static const Duration prepareLimit = Duration(seconds: 10);
+
+  /// 等上一页的摄像头放完最多这么久（2.5）。
+  static const Duration oldCameraLimit = Duration(seconds: 10);
+
+  /// 正在准备、还没交给页面的摄像头和播放器（超时时放掉它们）。
+  CameraController? _halfCamera;
+  VideoPlayerController? _halfVideo;
+
+  Timer? _prepareWatch;
+  int _watchSerial = 0;
+  int _abandonedSerial = 0;
+
+  /// 开始给第 [serial] 次准备计时：只在 App 在最前面时走（第一次用时系统的权限弹窗盖在上面，
+  /// 看弹窗的时间不算）。
+  void _watchPrepare(int serial) {
+    _stopPrepareWatch();
+    _watchSerial = serial;
+    var used = Duration.zero;
+    const step = Duration(milliseconds: 100);
+    _prepareWatch = Timer.periodic(step, (_) {
+      final state = WidgetsBinding.instance.lifecycleState;
+      if (state != null && state != AppLifecycleState.resumed) return;
+      used += step;
+      if (used >= prepareLimit) _prepareTooSlow(serial);
+    });
+  }
+
+  void _stopPrepareWatch() {
+    _prepareWatch?.cancel();
+    _prepareWatch = null;
+  }
+
+  /// 准备超时：当作失败，建了一半的放掉，可以重试（2.5、AC-8）。卡住的那一步回来时什么都不做。
+  void _prepareTooSlow(int serial) {
+    _stopPrepareWatch();
+    if (serial != _prepareSerial || !mounted) return;
+    _abandonedSerial = serial;
+    _prepareSerial++; // 卡住的那一次过期
+    _release(_halfCamera, _halfVideo, null);
+    _halfCamera = null;
+    _halfVideo = null;
+    // 卡住的那一次可能永远不返回：下一次准备不等它。
+    _prepareTask = Future<void>.value();
+    _fail('准备失败，请点"重试"；还不行就退出这一页再进来。', retry: true);
   }
 
   void _fail(String message, {bool retry = false}) {
@@ -1483,7 +1559,14 @@ class _RecordPageState extends State<RecordPage>
     } on TimeoutException {
       _recordingStarted = false;
       _logTake('save-timeout');
-      _fail('保存录像超时了，这条没能保存。请返回后重新录。');
+      // 停录卡住的摄像头多半已经不能用了：放掉，点"重试"重新准备（2.5），不用退出这一页。
+      _engine?.dispose();
+      _engine = null;
+      _release(_camera, _video, _cameraBusy);
+      _camera = null;
+      _video = null;
+      _cameraBusy = Future<void>.value();
+      _fail('保存录像超时了，这条没能保存。请点"重试"重新准备。', retry: true);
     } catch (e) {
       await _abortRecording();
       _fail('结束录制失败：$e');

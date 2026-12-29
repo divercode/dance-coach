@@ -202,4 +202,115 @@ void main() {
       await finishUp(tester);
     });
   });
+
+  group('UT-12 / AC-8 准备不能一直转圈（2.5）', () {
+    Future<void> waitText(WidgetTester tester, String text) => pumpUntil(
+      tester,
+      () => find.textContaining(text).evaluate().isNotEmpty,
+    );
+
+    testWidgets('原视频打开一直不返回：10 秒后"准备失败"，摄像头放掉；换成正常的点"重试"能录完', (tester) async {
+      final f = installFakes(tester);
+      f.video.openNever = true;
+      seedRecordLatency(120);
+      await tester.pumpWidget(page());
+      final t0 = tester.binding.clock.now();
+      await waitText(tester, '准备失败');
+      final at = tester.binding.clock.now().difference(t0).inMilliseconds;
+      expect(at, inInclusiveRange(10000, 10500), reason: '第 $at 毫秒');
+      expect(find.text('重试'), findsOneWidget);
+      await tester.pump(sec(1));
+      expect(f.camera.disposed, greaterThan(0), reason: '建了一半的摄像头放掉了');
+      f.video.openNever = false;
+      await tester.tap(find.text('重试'));
+      await tapStart(tester);
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await finishUp(tester);
+    });
+
+    testWidgets('摄像头初始化一直不返回：10 秒后"准备失败"；点"重试"10 秒内能开始，或者写着"摄像头还没关掉"', (
+      tester,
+    ) async {
+      final f = installFakes(tester);
+      f.camera.initNever = true;
+      await tester.pumpWidget(page());
+      await waitText(tester, '准备失败');
+      f.camera.initNever = false;
+      await tester.tap(find.text('重试'));
+      final t1 = tester.binding.clock.now();
+      await pumpUntil(
+        tester,
+        () =>
+            find.text('开始').evaluate().isNotEmpty ||
+            find.textContaining('摄像头还没关掉').evaluate().isNotEmpty,
+      );
+      final at = tester.binding.clock.now().difference(t1).inMilliseconds;
+      expect(at, lessThanOrEqualTo(10500), reason: '第 $at 毫秒有说明');
+      await finishUp(tester);
+    });
+
+    testWidgets('权限弹窗开着 30 秒（App 不在最前面）再回来：不算超时，接着能录完', (tester) async {
+      final f = installFakes(tester);
+      f.camera.initDelay = sec(31);
+      seedRecordLatency(120);
+      await tester.pumpWidget(page());
+      await tester.pump(ms(100));
+      final binding = tester.binding;
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      for (var i = 0; i < 300; i++) {
+        await tester.pump(ms(100));
+      }
+      binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      expect(find.textContaining('准备失败'), findsNothing);
+      await tapStart(tester);
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await finishUp(tester);
+    });
+
+    testWidgets('上一页的摄像头 12 秒才放完：10 秒时写"摄像头还没关掉"', (tester) async {
+      final f = installFakes(tester);
+      final nav = GlobalKey<NavigatorState>();
+      await tester.pumpWidget(
+        MaterialApp(navigatorKey: nav, home: const Text('练习页')),
+      );
+      // 直接推录制页（和练习页一样），按返回时它会先在释放链上占位。
+      Route<void> route() => MaterialPageRoute<void>(
+        builder: (_) => (page() as MaterialApp).home!,
+      );
+      nav.currentState!.push(route());
+      await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      f.camera.disposeDelay = sec(12);
+      nav.currentState!.maybePop();
+      await tester.pump(sec(1));
+      nav.currentState!.push(route());
+      final t1 = tester.binding.clock.now();
+      await waitText(tester, '摄像头还没关掉');
+      final at = tester.binding.clock.now().difference(t1).inMilliseconds;
+      expect(at, lessThanOrEqualTo(10500), reason: '第 $at 毫秒');
+      expect(find.text('重试'), findsOneWidget);
+      // 旧的放完了，点"重试"能开始。
+      f.camera.disposeDelay = Duration.zero;
+      await tester.pump(sec(3));
+      await tester.tap(find.text('重试'));
+      await pumpUntil(tester, () => find.text('开始').evaluate().isNotEmpty);
+      await finishUp(tester);
+    });
+
+    testWidgets('停录超时：摄像头放掉，点"重试"重新准备，能接着录', (tester) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      f.camera.stopDelay = sec(11);
+      await tester.pumpWidget(page());
+      await tapStart(tester);
+      await waitText(tester, '保存录像超时了');
+      expect(find.text('重试'), findsOneWidget);
+      f.camera.stopDelay = Duration.zero;
+      await tester.pump(sec(12));
+      await tester.tap(find.text('重试'));
+      await tapStart(tester);
+      await pumpUntil(tester, () => f.native.exports.isNotEmpty);
+      await finishUp(tester);
+    });
+  });
 }

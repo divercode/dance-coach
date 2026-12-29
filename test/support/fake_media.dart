@@ -39,6 +39,9 @@ class FakeCamera extends CameraPlatform {
   bool failInit = false;
   Duration initDelay = Duration.zero;
 
+  /// 初始化一直不返回（OPT-10 2.5、AC-8）。
+  bool initNever = false;
+
   /// 释放要多久（真插件关摄像头要一会儿）。
   Duration disposeDelay = Duration.zero;
 
@@ -123,6 +126,7 @@ class FakeCamera extends CameraPlatform {
       );
     }
     if (initDelay > Duration.zero) await Future<void>.delayed(initDelay);
+    if (initNever) return; // 不报"初始化好了"：CameraController.initialize 一直不返回
     scheduleMicrotask(
       () => _init.add(
         CameraInitializedEvent(
@@ -217,6 +221,9 @@ class FakeVideo extends VideoPlayerPlatform {
   /// 路径里有这段文字的文件打不开（验收第 14 条）。
   String? failOpen;
 
+  /// 打开时一直不返回（OPT-10 2.5、AC-8）。
+  bool openNever = false;
+
   /// 刚开播时报的位置差这么多（正数报得靠前），之后每秒最多修正 10%·经过的时间，直到对上：
   /// Media3 1.11.1 的 AudioTrackPositionTracker 先用手机报的声音延迟估位置，拿到准确时间后
   /// 慢慢改过来（MAX_POSITION_SMOOTHING_SPEED_CHANGE_PERCENT = 10，第二轮验收）。
@@ -276,7 +283,9 @@ class FakeVideo extends VideoPlayerPlatform {
       onCancel: () => Future<void>.value(),
       onListen: () => scheduleMicrotask(
         // 打不开：和真的播放器一样，建好以后从事件流报错。
-        () => p.failOpen
+        () => openNever
+            ? null // 一直不报"打开了"：VideoPlayerController.initialize 一直不返回
+            : p.failOpen
             ? c.addError(PlatformException(code: 'open', message: '打不开'))
             : c.add(
                 VideoEvent(
