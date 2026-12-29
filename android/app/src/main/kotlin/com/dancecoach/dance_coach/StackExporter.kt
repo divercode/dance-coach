@@ -338,7 +338,13 @@ class StackExporter(private val context: Context, private val handler: Handler) 
             val dir = File(context.getExternalFilesDir(Environment.DIRECTORY_MOVIES), "舞蹈跟练")
             dir.mkdirs()
             val dst = File(dir, name)
-            src.copyTo(dst, overwrite = true)
+            try {
+                src.copyTo(dst, overwrite = true)
+            } catch (e: Exception) {
+                // 空间满了等原因没拷完：相册里不留半截的（BUG-11 2.3）。
+                dst.delete()
+                throw e
+            }
             MediaScannerConnection.scanFile(context, arrayOf(dst.path), arrayOf("video/mp4"), null)
             return dst.path
         }

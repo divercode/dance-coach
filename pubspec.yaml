@@ -44,13 +44,15 @@ dependencies:
   wakelock_plus: ^1.8.2
   crypto: ^3.0.8
   camera: ^0.12.2
+  # BUG-11：录像写进 App 自己的目录（继承它，补上 videoOutputPath），不放缓存。
+  camera_android_camerax: ^0.7.6
+  camera_platform_interface: ^2.15.1
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   fake_async: any
   clock: any
-  camera_platform_interface: any
   image_picker_platform_interface: any
   integration_test:
     sdk: flutter

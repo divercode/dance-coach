@@ -217,6 +217,15 @@ class MainActivity : FlutterActivity() {
                 // OPT-13：版本号（安装包的 versionName / versionCode，分架构的包已经加了 2000，
                 // 照系统报的给）、手机型号、安卓版本。
                 "appInfo" -> result.success(appInfo())
+                // BUG-11 2.2：App 自己的目录所在的分区还剩多少字节（availableBytes，不用
+                // freeBytes / getAllocatableBytes；FEAT-09 导入时也用它）。
+                "freeBytes" -> result.success(
+                    try {
+                        android.os.StatFs(filesDir.path).availableBytes
+                    } catch (e: Exception) {
+                        null
+                    },
+                )
                 "canEncode" -> {
                     val w = call.argument<Number>("width")?.toInt() ?: 1080
                     val h = call.argument<Number>("height")?.toInt() ?: 1920

@@ -30,6 +30,19 @@ class NativeBridge {
     }
   }
 
+  /// App 自己的目录所在的分区还剩多少字节（BUG-11 2.2）；问不到是 null。
+  static Future<int?> freeBytes() async {
+    try {
+      // 一直不回的当作够用（BUG-11 UT-08），不卡住"开始"。
+      return (await _ch
+              .invokeMethod<num>('freeBytes')
+              .timeout(const Duration(seconds: 1)))
+          ?.toInt();
+    } catch (_) {
+      return null;
+    }
+  }
+
   /// 冷启动时别的 App 分享过来的文字（只能取一次）。
   static Future<String?> takeSharedText() async {
     try {

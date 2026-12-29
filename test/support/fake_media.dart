@@ -7,6 +7,7 @@ import 'dart:io';
 import 'package:camera_platform_interface/camera_platform_interface.dart';
 import 'package:clock/clock.dart';
 import 'package:dance_coach/beat/start_latency.dart';
+import 'package:dance_coach/compare/record_files.dart';
 import 'package:dance_coach/compare/record_page.dart';
 import 'package:dance_coach/tick_sound.dart';
 import 'package:flutter/services.dart';
@@ -18,6 +19,20 @@ import 'package:video_player_platform_interface/video_player_platform_interface.
 String _norm(String p) => p.replaceAll('\\', '/').toLowerCase();
 
 /// 这个测试进程自己的临时目录：并行跑的测试文件、假时钟时间相同时，录像文件不会重名互删。
+/// 假的缓存目录（BUG-11）。
+final Directory fakeCacheDir = Directory.systemTemp.createTempSync(
+  'dance_cache_',
+);
+
+/// 清缓存：把缓存目录里的文件全删掉（系统空间少时每分钟一次）。
+void clearFakeCache() {
+  for (final f in fakeCacheDir.listSync()) {
+    try {
+      f.deleteSync(recursive: true);
+    } catch (_) {}
+  }
+}
+
 final Directory fakeTempDir = Directory.systemTemp.createTempSync(
   'dance_fake_',
 );
@@ -48,12 +63,17 @@ class FakeCamera extends CameraPlatform {
   /// 停录后收尾（写完文件）要多久才返回。
   Duration stopDelay = Duration.zero;
 
-  /// 停录报错（OPT-10 2.5）。
+  /// 停录报错（OPT-10 2.5），报的话是 [stopErrorMessage]。
   bool stopFails = false;
+  String stopErrorMessage = '停录失败';
+
+  /// 开始录制时报这个错（BUG-11 UT-09，例如 error code 3）。
+  String? startError;
 
   /// 同一条录像被叫停了两次的次数（第二次永远不返回）。
   int doubleStops = 0;
   int _stoppedRecording = -1;
+  String? _outPath;
 
   /// 录像的第 0 帧、停录的时刻。
   DateTime? frame0;
@@ -170,8 +190,13 @@ class FakeCamera extends CameraPlatform {
     if (!alive.contains(options.cameraId)) {
       throw PlatformException(code: 'closed', message: '摄像头已经关了');
     }
+    if (startError case final e?) {
+      throw PlatformException(code: 'videoRecordingFailed', message: e);
+    }
     starts++;
     startCalledAt = clock.now();
+    // 和 RecordingCameraX 一样，写到录制页说的地方（BUG-11 2.1）。
+    _outPath = RecordFiles.nextRecordingPath;
     if (hangStart) await Completer<void>().future;
     await Future<void>.delayed(firstFrameDelay);
     frame0 = clock.now();
@@ -191,14 +216,15 @@ class FakeCamera extends CameraPlatform {
     _stoppedRecording = starts;
     if (stopFails) {
       recording = false;
-      throw PlatformException(code: 'stop', message: '停录失败');
+      throw PlatformException(code: 'stop', message: stopErrorMessage);
     }
     final stop = clock.now();
     stoppedAt = stop;
     recording = false;
     await Future<void>.delayed(stopDelay);
     final f = File(
-      '${fakeTempDir.path}/fake_rec_${starts}_${stop.microsecondsSinceEpoch}.mp4',
+      _outPath ??
+          '${fakeTempDir.path}/fake_rec_${starts}_${stop.microsecondsSinceEpoch}.mp4',
     )..writeAsBytesSync([0, 0, 0, 0]);
     fakeFileDurations[_norm(f.absolute.path)] = stop.difference(frame0!);
     files.add(f.path);
@@ -610,6 +636,16 @@ class FakeNative {
   int clickReleases = 0;
   final List<({DateTime at, int sound})> clickPlays = [];
 
+  /// 手机还剩多少字节（BUG-11 2.2）；默认 32 GB。
+  int? freeBytes = 32 * 1024 * 1024 * 1024;
+
+  /// 查剩余空间报错、一直不回（BUG-11 UT-08）。
+  bool freeBytesFails = false;
+  bool freeBytesNever = false;
+
+  /// 存相册报这个错（BUG-11 2.3）。
+  String? saveError;
+
   /// 报数声音载入都失败（OPT-10 第二批验收第 2 条）。
   bool clickLoadFails = false;
 
@@ -698,16 +734,26 @@ class FakeNative {
           _timer?.cancel();
           if (r != null && !r.isCompleted) r.completeError('cancelled');
           return null;
+        case 'freeBytes':
+          if (freeBytesFails) throw PlatformException(code: 'statfs');
+          if (freeBytesNever) await Completer<void>().future;
+          return freeBytes;
         case 'saveToGallery':
           await Future<void>.delayed(saveDelay);
+          if (saveError case final e?) {
+            throw PlatformException(code: 'save', message: e);
+          }
           saved.add((call.arguments as Map)['path'] as String);
           return '相册/舞蹈跟练';
       }
       return null;
     });
+    // 缓存目录单独一个（BUG-11："清缓存"就是把它里面的全删掉）。
     m.setMockMethodCallHandler(
       const MethodChannel('plugins.flutter.io/path_provider'),
-      (call) async => Directory.systemTemp.path,
+      (call) async => call.method == 'getTemporaryDirectory'
+          ? fakeCacheDir.path
+          : Directory.systemTemp.path,
     );
   }
 }
@@ -750,6 +796,10 @@ Clock? _tickClock;
   // 测走位的传 10 之类，传 null 是没存过（用默认的 10 秒）。
   SharedPreferences.setMockInitialValues({'recordWalkInSec': ?walkInSec});
   recordStopwatch = () => clock.stopwatch();
+  // 录像、对比视频放的地方（BUG-11）：每个用例一个新的目录。
+  final base = Directory.systemTemp.createTempSync('dance_rec_');
+  RecordFiles.base = () async => base;
+  RecordFiles.nextRecordingPath = null;
   recordTickSound = SilentTick.new;
   fakeTicks.clear();
   fakeCues.clear();

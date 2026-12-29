@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:path_provider/path_provider.dart';
 
+import '../compare/record_files.dart';
 import '../native_bridge.dart';
 import 'bili_client.dart';
 
@@ -108,7 +109,8 @@ class BiliDownloads {
       '${(await dir()).path}${Platform.pathSeparator}'
       '${fileName(info: info, page: page, quality: play.nameOf(video))}',
     );
-    final tmpDir = await getTemporaryDirectory();
+    // 画面、声音的临时文件也不放缓存（BUG-11 2.1 第 4 条）：下的时候系统可能清缓存。
+    final tmpDir = await RecordFiles.downloadTempDir();
     final vFile = File('${tmpDir.path}${Platform.pathSeparator}$tag.video.m4s');
     final aFile = File('${tmpDir.path}${Platform.pathSeparator}$tag.audio.m4s');
 

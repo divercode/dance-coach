@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:material_ui/material_ui.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 
 import '../beat/start_latency.dart';
@@ -12,6 +11,7 @@ import '../skin/skin.dart';
 import '../store.dart';
 import '../test_log.dart';
 import 'compare_math.dart';
+import 'record_files.dart';
 
 /// 录完后的对比页：先把原视频（A→B 段，上）和自己的录像（下）合成一个视频，
 /// 再播放这一个视频。两路画面在同一个文件里，播放时绝不会一路卡、一路不卡，
@@ -224,7 +224,7 @@ class _ComparePageState extends State<ComparePage> {
       await _compose();
     } catch (e) {
       TestLog.instance.add(TestLog.error, '打不开录像：${_reason(e)}');
-      if (mounted) setState(() => _error = '打不开录像：${_reason(e)}');
+      if (mounted) setState(() => _error = '录像打不开了。请点"重录"再录一条。');
     }
   }
 
@@ -256,9 +256,8 @@ class _ComparePageState extends State<ComparePage> {
       _updateFailed = false;
     });
 
-    final dir = await getTemporaryDirectory();
-    final out =
-        '${dir.path}/compare_${DateTime.now().microsecondsSinceEpoch}.mp4';
+    // 对比视频也不放缓存（BUG-11 2.1）：在对比页上看、改对齐的时候系统可能清缓存。
+    final out = await RecordFiles.newComparePath();
     _tempFiles.add(out);
     try {
       try {
@@ -278,18 +277,19 @@ class _ComparePageState extends State<ComparePage> {
       return;
     } catch (e) {
       _deleteQuietly(out);
-      TestLog.instance.add(TestLog.error, '合成失败：${_reason(e)}');
+      TestLog.instance.add(TestLog.error, '合成失败：$e');
+      final reason = await _composeReason(e);
       if (!mounted || gen != _generation) return;
       setState(() {
         _composing = false;
         if (_player == null) {
-          _error = _reason(e);
+          _error = reason;
         } else {
           // 改了设置后重新合成失败：现在播的是旧设置的视频，不能当成新的存（BUG-04 1.5 c）。
           _updateFailed = true;
         }
       });
-      if (_player != null) _toast('按新设置更新画面失败：${_reason(e)}');
+      if (_player != null) _toast('按新设置更新画面失败：$reason');
       return;
     }
     if (!mounted || gen != _generation) {
@@ -311,7 +311,7 @@ class _ComparePageState extends State<ComparePage> {
         setState(() {
           _composing = false;
           if (_player == null) {
-            _error = '合成的视频打不开：${_reason(e)}';
+            _error = '合成好的视频打不开。请点"重试"；还不行就点"保存我的录像"，录像还在。';
           } else {
             _updateFailed = true;
           }
@@ -432,9 +432,23 @@ class _ComparePageState extends State<ComparePage> {
       _toast(compare ? '已保存到$where' : '录像已保存到$where（开头几秒是准备和数拍）');
       return true;
     } catch (e) {
-      _toast('保存失败：${e.toString().replaceFirst('Exception: ', '')}');
+      // 英文原因进测试记录，页面上写中文（BUG-11 2.3）。
+      TestLog.instance.add(TestLog.error, '存相册失败：$e');
+      final full = await RecordFiles.isNoSpace(e);
+      _toast(full ? '手机空间不够，没存进相册。清出一些空间再点一次，录像还在。' : '没存进相册，请再点一次。录像还在。');
       return false;
     }
+  }
+
+  /// 合成失败时页面上写的（BUG-11 2.3）：空间不够的说清楚、录像还在；HDR、录像太短换成看得懂的话；
+  /// 别的原因写一句中文（英文原因已经进了测试记录）。
+  static Future<String> _composeReason(Object e) async {
+    if (await RecordFiles.isNoSpace(e)) {
+      return '手机空间不够，没能生成对比视频。清出一些空间，再点"重试"，你的录像还在。';
+    }
+    final msg = e.toString();
+    if (msg.contains('HDR') || msg.contains('录像太短')) return _reason(e);
+    return '这台手机合成时出错了。请点"重试"；还不行就点"保存我的录像"，录像还在。';
   }
 
   /// 合成出错的原因，换成看得懂的话。

@@ -11,6 +11,7 @@ import '../beat/beat_grid.dart';
 import '../beat/metronome.dart';
 import '../beat/start_latency.dart';
 import '../models.dart';
+import '../native_bridge.dart';
 import '../practice_engine.dart';
 import '../skin/skin.dart';
 import '../skin/skin_widgets.dart';
@@ -19,6 +20,7 @@ import '../test_log.dart';
 import '../tick_sound.dart';
 import '../video_port.dart';
 import 'compare_page.dart';
+import 'record_files.dart';
 
 /// 录制对比：先让摄像头录上，再数拍（和练习页的倒计时一样），原视频从起播点走起来、正好
 /// 接上第一拍，同时用前置摄像头录下自己，到 B 点自动停，然后进入对比页（OPT-10）。
@@ -347,6 +349,53 @@ class _RecordPageState extends State<RecordPage>
 
   /// 大数字上现在显示的。
   String _shownCount = '';
+
+  /// 这一条录像写在哪（BUG-11）：开始录制失败、空间满了时按它删掉半截文件。
+  String? _takePath;
+
+  /// 点"开始"以后正在看空间（连点两下只算一次）。
+  bool _starting = false;
+
+  /// 剩余空间不太够时"开始"上面写的（BUG-11 2.2）；够的时候是 null。
+  String? _spaceText;
+
+  /// 连录像都放不下："开始"变灰。
+  bool _spaceBlocked = false;
+
+  static const int _mb = 1024 * 1024;
+
+  /// 看剩余空间够不够（打开、回来、点"开始"时各看一次）。问不到就当够。
+  Future<void> _checkSpace() async {
+    final free = await NativeBridge.freeBytes();
+    if (!mounted) return;
+    String? text;
+    var blocked = false;
+    if (free != null) {
+      final need = RecordPageSpace.needed(
+        from: _startPoint,
+        to: widget.b,
+        speed: widget.speed,
+      );
+      int mbOf(int bytes) => (bytes / _mb).round();
+      if (free < need.record + 50 * _mb) {
+        blocked = true;
+        final lack = ((need.total - free) / _mb / 10).ceil() * 10;
+        text = '手机空间不够，录不了。清出大约 $lack MB 再回来。';
+      } else if (free < need.total) {
+        text =
+            '手机空间不多了，还剩 ${mbOf(free)} MB，录这一段大约要 '
+            '${mbOf(need.total)} MB。先清出一些再录，不然可能存不下。';
+      }
+    }
+    if (text != _spaceText || blocked != _spaceBlocked) {
+      setState(() {
+        _spaceText = text;
+        _spaceBlocked = blocked;
+      });
+    }
+  }
+
+  static const String noSpaceRecording = '手机空间满了，这条没能存下来。清出一些空间，再点"重试"。';
 
   /// 这一条的日志（2.6 最后一条）：点"开始"时新建，停的时候打一行。
   _TakeLog _log = _TakeLog.none();
@@ -706,6 +755,7 @@ class _RecordPageState extends State<RecordPage>
         }
         _reopening = null;
       });
+      unawaited(_checkSpace());
     } on CameraException catch (e) {
       if (!stale()) {
         _fail(
@@ -1048,6 +1098,15 @@ class _RecordPageState extends State<RecordPage>
       _reopenAfterSourceError();
       return;
     }
+    // 点"开始"时再看一次空间（BUG-11 2.2）：连录像都放不下就不开始。
+    if (_starting) return;
+    _starting = true;
+    try {
+      await _checkSpace();
+    } finally {
+      _starting = false;
+    }
+    if (!mounted || _stage != _Stage.ready || _spaceBlocked) return;
     final attempt = ++_attempt;
     _log = _TakeLog(_clock.elapsed, walkInSec: _walkInSec);
     _leadMs = widget.soundLead?.call() ?? 0;
@@ -1173,6 +1232,11 @@ class _RecordPageState extends State<RecordPage>
       _log.cameraStart = _clock.elapsed;
       _sourceStartedAt = null;
       _resetStop(camera); // 新的一条录像，还没叫停过
+      // 录像从开始录的那一刻起就写在 App 自己的目录里（BUG-11 2.1）：清缓存可能正好发生在录的时候。
+      final path = await RecordFiles.newRecordingPath();
+      if (!current()) return;
+      RecordFiles.nextRecordingPath = path;
+      _takePath = path;
       final starting = camera.startVideoRecording();
       _cameraBusy = starting.catchError((Object _) {});
       await starting;
@@ -1206,7 +1270,12 @@ class _RecordPageState extends State<RecordPage>
       debugPrint('DanceCoach record start failed: $e');
       TestLog.instance.add(TestLog.error, '开始录制失败：$e');
       _logTake('start-failed');
-      _failAndRelease('摄像头没能开始录。请点"重试"重新准备。');
+      final full = await RecordFiles.isNoSpace(e);
+      if (!mounted) return;
+      _failAndRelease(
+        full ? noSpaceRecording : '摄像头没能开始录。请点"重试"重新准备。',
+        deletePath: _takePath,
+      );
     } finally {
       limit.cancel();
     }
@@ -1674,6 +1743,9 @@ class _RecordPageState extends State<RecordPage>
     } else if (state == AppLifecycleState.resumed && _suspended) {
       _suspended = false;
       _prepare();
+    } else if (state == AppLifecycleState.resumed && _stage == _Stage.ready) {
+      // 去清了空间再回来：不用退出这一页就恢复（BUG-11 2.2）。
+      unawaited(_checkSpace());
     }
   }
 
@@ -1805,17 +1877,28 @@ class _RecordPageState extends State<RecordPage>
       debugPrint('DanceCoach record stop failed: $e');
       TestLog.instance.add(TestLog.error, '停录失败：$e');
       _logTake('save-failed');
-      _failAndRelease('这条录像没能保存。请点"重试"重新准备。');
+      final full = await RecordFiles.isNoSpace(e);
+      if (!mounted) return;
+      _failAndRelease(
+        full ? noSpaceRecording : '这条录像没能保存。请点"重试"重新准备。',
+        deletePath: _takePath,
+      );
     }
   }
 
   /// 摄像头多半已经不能用了：放掉摄像头和播放器，写 [message]，点"重试"重新准备（2.5），
   /// 不用退出这一页。
-  void _failAndRelease(String message) {
+  void _failAndRelease(String message, {String? deletePath}) {
     _watch?.cancel();
     _engine?.dispose();
     _engine = null;
     _release(_camera, _video, _cameraBusy);
+    // 空间满了没存下来的半截文件：摄像头放掉以后删掉（BUG-11 2.3）。
+    if (deletePath != null) {
+      _releaseChain = _releaseChain.whenComplete(
+        () => deleteRecording(deletePath),
+      );
+    }
     _camera = null;
     _video = null;
     _cameraBusy = Future<void>.value();
@@ -2223,16 +2306,25 @@ class _RecordPageState extends State<RecordPage>
       VoidCallback? onPressed,
     ) = switch (_stage) {
       // 走位、打开录像、数拍时这一条收起来，"取消"在上半屏（[_countPanel]）。
-      _Stage.ready => ('开始', Icons.fiber_manual_record, _start),
+      // 连录像都放不下时变灰（BUG-11 2.2），清出空间回来自己恢复。
+      _Stage.ready => (
+        '开始',
+        Icons.fiber_manual_record,
+        _spaceBlocked ? null : _start,
+      ),
       _Stage.recording => ('提前结束', Icons.stop, () => _finish(early: true)),
       _ => (_voiding ? '正在停止…' : '正在保存录像…', Icons.hourglass_top, null),
     };
+    // 空间不够时写在最前面（BUG-11 2.2），够的时候什么都不多写。
     final hint = _stage != _Stage.ready
         ? null
-        : _notice ??
-              // 两行以内，不挡预览（第三批验收第 5 条）。
-              '站远点，拍到全身。从 ${formatTime(_startPoint)} 播到 '
-                  '${formatTime(widget.b)}（${formatSpeed(widget.speed)}）。';
+        : [
+            ?_spaceText,
+            _notice ??
+                // 两行以内，不挡预览（第三批验收第 5 条）。
+                '站远点，拍到全身。从 ${formatTime(_startPoint)} 播到 '
+                    '${formatTime(widget.b)}（${formatSpeed(widget.speed)}）。',
+          ].join('\n');
     return Positioned(
       left: 16,
       right: 16,
@@ -2306,5 +2398,28 @@ class _RecordPageState extends State<RecordPage>
         ),
       ),
     );
+  }
+}
+
+/// 录一段大约要多少空间（BUG-11 2.2）。
+class RecordPageSpace {
+  RecordPageSpace._();
+
+  static const int _mb = 1024 * 1024;
+
+  /// 按实际放多久算（起播点 [from] 到 B 点 [to] ÷ [speed]），录像还要加上开录到第一拍之间的
+  /// 几秒。录像每秒 2 MB、对比视频每秒 1 MB、存进相册又是每秒 1 MB，最后再留 100 MB。15 秒的
+  /// 段落约 170 MB，3 分钟的整首约 830 MB。**这几个数是估的**，真手机上录过以后改准。
+  /// [record] 是只算录像那一份。
+  static ({int record, int total}) needed({
+    required Duration from,
+    required Duration to,
+    required double speed,
+  }) {
+    final play = (to - from).inMilliseconds / 1000 / speed;
+    const lead = 5.0; // 开录到第一拍：走位最后 3 秒 + 数拍
+    final record = ((play + lead) * 2 * _mb).round();
+    final total = record + (play * 2 * _mb).round() + 100 * _mb;
+    return (record: record, total: total);
   }
 }

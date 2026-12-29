@@ -6,6 +6,7 @@ import 'package:dance_coach/compare/compare_math.dart';
 import 'package:dance_coach/compare/compare_page.dart';
 import 'package:dance_coach/compare/record_page.dart';
 import 'package:dance_coach/models.dart';
+import 'package:dance_coach/test_log.dart';
 import 'package:dance_coach/video_speed.dart';
 import 'package:video_player/video_player.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -284,7 +285,16 @@ void main() {
         2,
         reason: '1080×1920 失败后降到 720×1280 再试一次',
       );
-      expect(find.text('合成失败：Codec failure'), findsOneWidget);
+      // BUG-11 2.3：页面上写一句中文，英文原因进测试记录（OPT-13）。
+      expect(
+        find.text('这台手机合成时出错了。请点"重试"；还不行就点"保存我的录像"，录像还在。'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('Codec failure'), findsNothing);
+      expect(
+        TestLog.instance.recent(TestLog.error, 5).join(),
+        contains('Codec failure'),
+      );
       expect(find.text('重试'), findsOneWidget);
       expect(find.text('重录'), findsOneWidget);
 
