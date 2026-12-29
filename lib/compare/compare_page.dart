@@ -273,6 +273,8 @@ class _ComparePageState extends State<ComparePage> {
         // 只有重新打开才改回来，腾出空间再合成也是 720p（产品经理验收 2477ae9）。
         if (!_fullHd || !mounted || gen != _generation) rethrow;
         if (await RecordFiles.isNoSpace(e)) rethrow;
+        // 等查空间的时候可能离开了、又开始了新的一次合成。
+        if (!mounted || gen != _generation) rethrow;
         _fullHd = false;
         if (mounted) setState(() => _progress = 0);
         await _export(timing, out, false, gen);
@@ -821,7 +823,15 @@ class _ComparePageState extends State<ComparePage> {
                           ),
                         ),
                       ),
-                      TextButton(onPressed: _compose, child: const Text('重试')),
+                      TextButton(
+                        // 和失败页的"重试"一样先按手机本来的能力（1080p 偶尔失败过一次、又不是
+                        // 空间的原因时，不一直停在 720p，产品经理验收 e22667f）。
+                        onPressed: () {
+                          _fullHd = _canFullHd;
+                          _compose();
+                        },
+                        child: const Text('重试'),
+                      ),
                     ],
                   ),
                 ),

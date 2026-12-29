@@ -178,7 +178,7 @@ void main() {
       await finishUp(tester);
     });
 
-    testWidgets('没存成的录像文件当场删掉：保存时停录一直不回、开始录就报错（产品经理验收 2477ae9）', (
+    testWidgets('没存成的录像文件当场删掉：保存时停录一直不回（产品经理验收 2477ae9；开始录就报错的见 UT-09）', (
       tester,
     ) async {
       final f = installFakes(tester);
@@ -193,6 +193,45 @@ void main() {
       await tester.pumpWidget(const SizedBox());
       await tester.pump(const Duration(hours: 1));
     });
+
+    // 产品经理验收 e22667f：放掉摄像头以后按路径删的那几行没有用例看守。停录报错时，文件只能
+    // 靠它删（停录没成功，就没有"停好了再删"那一步）。
+    for (final (name, during) in [
+      ('录到一半切走', 'recording'),
+      ('数拍时取消', 'counting'),
+    ]) {
+      testWidgets('$name、停录报错：摄像头放完以后目录是空的', (tester) async {
+        final f = installFakes(tester);
+        seedRecordLatency(120);
+        await tester.pumpWidget(page());
+        await tapStart(tester);
+        if (during == 'recording') {
+          await pumpUntil(
+            tester,
+            () => find.text('提前结束').evaluate().isNotEmpty,
+          );
+          await tester.pump(sec(1));
+        } else {
+          await pumpUntil(tester, () => fakeTicks.length >= 2);
+        }
+        expect((await recDir()).listSync(), isNotEmpty, reason: '正在录，文件已经有了');
+        f.camera.stopFails = true;
+        if (during == 'recording') {
+          final b = tester.binding;
+          b.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+          b.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+          b.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+        } else {
+          await tester.tap(find.text('取消'));
+        }
+        await tester.pump(sec(15)); // 摄像头放完
+        await tester.pump(sec(1));
+        final left = (await recDir()).listSync();
+        expect(left, isEmpty, reason: '$left');
+        await tester.pumpWidget(const SizedBox());
+        await tester.pump(sec(15));
+      });
+    }
 
     test('UT-04 打开 App 时清掉上次留下的录像、对比视频、没下完的临时文件，不碰别的', () async {
       final base = Directory.systemTemp.createTempSync('bug11_');
@@ -301,6 +340,10 @@ void main() {
       await tester.pump();
       expect(shows('手机空间'), isFalse);
       expect(startEnabled(tester), isTrue);
+      // 没有提示以后不再一直查（UT-18）。
+      final calls = f.native.freeBytesCalls;
+      await tester.pump(sec(10));
+      expect(f.native.freeBytesCalls, calls);
       await finishUp(tester);
     });
 
@@ -411,6 +454,47 @@ void main() {
       await tester.tap(find.text('重试'));
       await pumpUntil(tester, () => f.native.exports.length >= 2);
       expect(f.native.exports.last['width'], 1080);
+      await finishUp(tester);
+    });
+
+    testWidgets('UT-17 报别的错照样退到 720 再试；失败页"重试"、更新画面失败的"重试"都先按 1080', (
+      tester,
+    ) async {
+      final f = installFakes(tester);
+      seedRecordLatency(120);
+      await tester.pumpWidget(page());
+      await tapStart(tester);
+      await pumpUntil(tester, () => find.text('提前结束').evaluate().isNotEmpty);
+      f.native.exportError = 'Codec failure';
+      await pumpUntil(tester, () => shows('这台手机合成时出错了'));
+      expect(
+        [for (final e in f.native.exports) e['width']],
+        [1080, 720],
+        reason: '不是空间的错，照样退到 720 再试一次',
+      );
+      f.native.exportError = null;
+      await tester.tap(find.text('重试'));
+      await pumpUntil(tester, () => f.native.exports.length >= 3);
+      expect(f.native.exports.last['width'], 1080, reason: '失败页的"重试"先按 1080');
+      await pumpUntil(tester, () => find.text('保存到相册').evaluate().isNotEmpty);
+      // 改微调重新合成又失败（1080、720 都失败）：横条上的"重试"也先按 1080。
+      f.native.exportError = 'Codec failure';
+      // 这一页在测试的 800×600 里，微调按钮被挤到右边外面：直接按它的处理。
+      tester
+          .widget<IconButton>(
+            find.ancestor(
+              of: find.byTooltip('录像往后挪 0.04 秒'),
+              matching: find.byType(IconButton),
+            ),
+          )
+          .onPressed!();
+      await tester.pump();
+      await pumpUntil(tester, () => shows('按新设置更新画面失败'));
+      f.native.exportError = null;
+      final n = f.native.exports.length;
+      await tester.tap(find.text('重试'));
+      await pumpUntil(tester, () => f.native.exports.length > n);
+      expect(f.native.exports.last['width'], 1080, reason: '横条上的"重试"也先按 1080');
       await finishUp(tester);
     });
 

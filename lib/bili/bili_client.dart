@@ -21,6 +21,11 @@ class BiliException implements Exception {
   String toString() => message;
 }
 
+/// 下载之前就看出空间不够（BUG-11 2.6）：下载页原样写这一句"还剩多少、要多少"。
+class BiliNoSpaceException extends BiliException {
+  BiliNoSpaceException(super.message);
+}
+
 /// 写下载的文件出错（多半是空间满了）：换备用地址也没用（BUG-11 2.6）。
 class BiliWriteError implements Exception {
   BiliWriteError(this.cause);
@@ -531,32 +536,57 @@ class BiliClient {
     void Function(int received, int total)? onProgress,
     BiliCancelToken? cancel,
   }) async {
-    final req = await _http.getUrl(Uri.parse(url));
-    _setHeaders(req);
-    // B 站 CDN 不带 Range 的请求会返回 567（防盗链），必须带上。
-    req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
-    final res = await req.close().timeout(const Duration(seconds: 30));
+    // 取消从一开始就要管用（产品经理验收 e22667f：0% 时点"取消"没用，整个视频照样下完）：
+    // 连接、等回应时点了就掐断请求，收数据时点了就停。
+    bool cancelled() => cancel?.isCancelled ?? false;
+    if (cancelled()) throw BiliException('已取消');
+    HttpClientRequest? req;
+    StreamSubscription<List<int>>? sub;
+    final done = Completer<void>();
+    // 连接阶段取消时还没人等它：先标成"有人管"，不然算没接住的错。
+    unawaited(done.future.catchError((Object _) {}));
+    // 每次尝试（包括换备用地址）各注册一个，结束时移除。
+    final removeCancel = cancel?._onCancel(() {
+      req?.abort(BiliException('已取消'));
+      sub?.cancel();
+      if (!done.isCompleted) done.completeError(BiliException('已取消'));
+    });
+    final HttpClientResponse res;
+    try {
+      req = await _http.getUrl(Uri.parse(url));
+      if (cancelled()) throw BiliException('已取消');
+      _setHeaders(req);
+      // B 站 CDN 不带 Range 的请求会返回 567（防盗链），必须带上。
+      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-');
+      res = await req.close().timeout(const Duration(seconds: 30));
+    } catch (e) {
+      removeCancel?.call();
+      if (cancelled()) throw BiliException('已取消');
+      rethrow;
+    }
+    if (cancelled()) {
+      removeCancel?.call();
+      unawaited(res.drain<void>().catchError((Object _) {}));
+      throw BiliException('已取消');
+    }
     if (res.statusCode != 200 && res.statusCode != 206) {
+      removeCancel?.call();
       await res.drain<void>();
       throw BiliException('HTTP ${res.statusCode}');
     }
     final total = res.contentLength > 0 ? res.contentLength : 0;
     await file.parent.create(recursive: true);
     final sink = file.openWrite();
+    // 马上写一下：打不开（空间满了、路径不对）的错当场就报出来，不等第一块数据（产品经理验收
+    // e22667f：测试偶尔要等到数据来了才报）。
+    sink.add(const <int>[]);
     var received = 0;
-    final done = Completer<void>();
-    late StreamSubscription<List<int>> sub;
-    // 每次尝试（包括换备用地址）各注册一个，结束时移除。
-    final removeCancel = cancel?._onCancel(() {
-      sub.cancel();
-      if (!done.isCompleted) done.completeError(BiliException('已取消'));
-    });
     // 30 秒没收到数据就算断了。
     Timer? stall;
     void armStall() {
       stall?.cancel();
       stall = Timer(const Duration(seconds: 30), () {
-        sub.cancel();
+        sub?.cancel();
         if (!done.isCompleted) done.completeError(BiliException('网络卡住了'));
       });
     }
@@ -566,7 +596,7 @@ class BiliClient {
     Object? writeError;
     sink.done.catchError((Object e) {
       writeError ??= e;
-      sub.cancel();
+      sub?.cancel();
       stall?.cancel();
       if (!done.isCompleted) done.completeError(BiliWriteError(e));
     });
@@ -591,6 +621,8 @@ class BiliClient {
     } finally {
       removeCancel?.call();
       stall?.cancel();
+      // 写错、取消、卡住时都不再收（写错可能发生在开始收之前）。
+      unawaited(sub.cancel().catchError((Object _) {}));
       try {
         await sink.close();
       } catch (e) {

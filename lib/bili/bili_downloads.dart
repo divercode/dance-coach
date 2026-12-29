@@ -110,7 +110,7 @@ class BiliDownloads {
     final free = await NativeBridge.freeBytes();
     if (free != null && free < need) {
       int mb(int b) => (b / 1024 / 1024).ceil();
-      throw BiliException(
+      throw BiliNoSpaceException(
         '手机空间不够，还剩 ${mb(free)} MB，下这个视频大约要 ${mb(need)} MB。先清出一些再下',
       );
     }

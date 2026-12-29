@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:dance_coach/bili/bili_client.dart';
@@ -6,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   downloadWriteErrorTests();
+  cancelEarlyTests();
 
   test('连不上网、超时、连接断了：下载页写中文', () {
     expect(
@@ -24,14 +26,18 @@ void main() {
   group('从文字里找视频', () {
     test('普通链接', () {
       expect(
-          BiliClient.findId('https://www.bilibili.com/video/BV1ZNfwYWEvZ/?spm_id_from=333'),
-          'BV1ZNfwYWEvZ');
+        BiliClient.findId(
+          'https://www.bilibili.com/video/BV1ZNfwYWEvZ/?spm_id_from=333',
+        ),
+        'BV1ZNfwYWEvZ',
+      );
     });
 
     test('手机 App 的分享文案（短链）', () {
       expect(
-          BiliClient.findId('【让日本观众惊掉下巴的“水之呼吸”！-哔哩哔哩】 https://b23.tv/AbCd123'),
-          'https://b23.tv/AbCd123');
+        BiliClient.findId('【让日本观众惊掉下巴的“水之呼吸”！-哔哩哔哩】 https://b23.tv/AbCd123'),
+        'https://b23.tv/AbCd123',
+      );
     });
 
     test('只有 BV 号', () {
@@ -40,8 +46,10 @@ void main() {
 
     test('av 号', () {
       expect(BiliClient.findId('av170001'), 'av170001');
-      expect(BiliClient.findId('https://www.bilibili.com/video/av170001'),
-          'av170001');
+      expect(
+        BiliClient.findId('https://www.bilibili.com/video/av170001'),
+        'av170001',
+      );
     });
 
     test('不是 B 站链接', () {
@@ -51,12 +59,15 @@ void main() {
 
     test('分 P 序号', () {
       expect(
-          BiliClient.findPart('https://www.bilibili.com/video/BV17x411w7KC?p=3'),
-          3);
+        BiliClient.findPart('https://www.bilibili.com/video/BV17x411w7KC?p=3'),
+        3,
+      );
       expect(
-          BiliClient.findPart(
-              'https://www.bilibili.com/video/BV17x411w7KC?spm=1&p=12'),
-          12);
+        BiliClient.findPart(
+          'https://www.bilibili.com/video/BV17x411w7KC?spm=1&p=12',
+        ),
+        12,
+      );
       expect(BiliClient.findPart('BV17x411w7KC'), isNull);
     });
   });
@@ -104,5 +115,49 @@ void downloadWriteErrorTests() {
     expect(error, isA<FileSystemException>(), reason: '$error');
     expect(requests, 1, reason: '写文件的错不换地址');
     expect(sw.elapsed, lessThan(const Duration(seconds: 2)), reason: '当场停');
+  });
+}
+
+// 产品经理验收 e22667f：0% 时点"取消"没用，整个视频照样下完。服务器 3 秒以后才回，
+// 0.1 秒时取消：马上报"已取消"。
+void cancelEarlyTests() {
+  test('连接、等回应时点取消：马上停', () async {
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((req) async {
+      await Future<void>.delayed(const Duration(seconds: 3));
+      try {
+        req.response.add(List.filled(1024, 0));
+        await req.response.close();
+      } catch (_) {}
+    });
+    addTearDown(() => server.close(force: true));
+    final dir = Directory.systemTemp.createTempSync('bili_cancel_');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final url = 'http://127.0.0.1:${server.port}/v.m4s';
+    final stream = BiliStream(
+      urls: [url, '$url?backup=1'],
+      id: 80,
+      codecId: 7,
+      codecs: 'avc1',
+      width: 1920,
+      height: 1080,
+      bandwidth: 1000,
+    );
+    final token = BiliCancelToken();
+    Timer(const Duration(milliseconds: 100), token.cancel);
+    final sw = Stopwatch()..start();
+    Object? error;
+    try {
+      await BiliClient().download(
+        stream,
+        File('${dir.path}/v.m4s'),
+        cancel: token,
+      );
+    } catch (e) {
+      error = e;
+    }
+    expect('$error', '已取消');
+    expect(sw.elapsed, lessThan(const Duration(seconds: 1)));
+    expect(File('${dir.path}/v.m4s').existsSync(), isFalse, reason: '没开始写');
   });
 }

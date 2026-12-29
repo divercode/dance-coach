@@ -331,6 +331,9 @@ class _PlayerScreenState extends State<PlayerScreen>
   /// 播放页在最上面，没有被面板、对话框、别的页面盖着。
   bool _onTop = true;
 
+  /// 测试记录里最后一行手动网格是哪个视频的（OPT-13：只盖同一个视频的）。
+  String? _manualGridVideo;
+
   /// 被盖着时识别完、要问"替换原来的吗"的：回到最上面再问。
   VoidCallback? _askWhenOnTop;
 
@@ -1493,10 +1496,19 @@ class _PlayerScreenState extends State<PlayerScreen>
       // 上一行也是手动调的网格就盖掉它（点 20 下不会把识别结果挤出去）。
       bool manual(String l) =>
           l.contains('DanceCoach grid') && l.contains('auto=manual');
+      // 只盖同一个视频的（上一个视频的手动节拍那一行要留着，产品经理验收 e22667f）。
+      final sameVideo =
+          _manualGridVideo != null && _manualGridVideo == _videoKey;
       if (manual(line)) {
-        TestLog.instance.addOrReplace(TestLog.detect, line, replaces: manual);
+        TestLog.instance.addOrReplace(
+          TestLog.detect,
+          line,
+          replaces: (l) => sameVideo && manual(l),
+        );
+        _manualGridVideo = _videoKey;
       } else {
         TestLog.instance.add(TestLog.detect, line);
+        _manualGridVideo = null;
       }
     }
     if (engine != null) {

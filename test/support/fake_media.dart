@@ -641,6 +641,9 @@ class FakeNative {
   /// 手机还剩多少字节（BUG-11 2.2）；默认 32 GB。
   int? freeBytes = 32 * 1024 * 1024 * 1024;
 
+  /// 查了几次剩余空间（BUG-11 UT-18：没有提示时不一直查）。
+  int freeBytesCalls = 0;
+
   /// 查剩余空间报错、一直不回（BUG-11 UT-08）。
   bool freeBytesFails = false;
   bool freeBytesNever = false;
@@ -737,6 +740,7 @@ class FakeNative {
           if (r != null && !r.isCompleted) r.completeError('cancelled');
           return null;
         case 'freeBytes':
+          freeBytesCalls++;
           if (freeBytesFails) throw PlatformException(code: 'statfs');
           if (freeBytesNever) await Completer<void>().future;
           return freeBytes;
